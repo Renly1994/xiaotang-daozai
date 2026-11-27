@@ -2679,6 +2679,8 @@ impl App {
                                 settings_hint(ui,crate::tr!("歌词和歌声对不上时调整：正数提前，负数延后；默认提前 0.35 秒。", "Use positive values to show lyrics sooner and negative values to delay them. Default: 0.35 seconds sooner."));
                             });
                         });
+                        #[cfg(feature="sdk-js")]
+                        self.plugins.settings(ui,"music",on);
                     }
                     2=>{
                         let on=self.settings_feature_header(ui,crate::app::FOCUS_PAGE,crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),|_,_|{});
