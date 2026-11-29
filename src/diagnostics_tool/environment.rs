@@ -30,7 +30,7 @@ use crate::messenger::windows::{company_name, registry_string};
 use crate::smtc::{music_log, player_process, MediaQueryError};
 
 const MESSENGERS: &[&str] = &["weixin", "wechat", "wxwork", "feishu", "dingtalk", "qq"];
-const PLAYERS: &[&str] = &["cloudmusic", "qqmusic", "kugou", "sodamusic", "kwmusic", "bodian_pc", "spotify", "applemusic"];
+const PLAYERS: &[&str] = &["cloudmusic", "qqmusic", "kugou", "sodamusic", "kwmusic", "bodian_pc", "cloudy", "spotify", "applemusic"];
 
 pub(super) fn collect() -> Map<String, Value> {
     let mut info = Map::new();

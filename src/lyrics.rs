@@ -171,6 +171,8 @@ mod soda_cache;
 pub(crate) mod kugou_cache;
 
 pub fn is_soda(source:&str)->bool {source=="汽水音乐" || source.to_ascii_lowercase().contains("sodamusic")}
+/// 直接连网易云自己的客户端：官方客户端与 Cloudy 都按网易云歌曲 ID 取词。
+fn is_netease(source:&str)->bool {source.eq_ignore_ascii_case("cloudmusic.exe") || source.eq_ignore_ascii_case("cloudy.exe")}
 
 /// 本地歌词缓存的「版本」：文件修改时间与大小都没变时不必再完整读取。目前只有汽水音乐的单文件缓存可靠适用。
 pub(crate) fn native_fingerprint(source:&str)->Option<(std::time::SystemTime,u64)> {
@@ -269,7 +271,7 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
     if source.to_ascii_lowercase().contains("kugou"){
         if let Some(lyrics)=kugou_cache::read(track,artist,duration){return Ok(lyrics);}
     }
-    if source.eq_ignore_ascii_case("cloudmusic.exe"){
+    if is_netease(source){
         if let Some(id)=song_id.filter(|id|*id>0){
             let path=crate::model::config_dir().join("lyrics").join(format!("netease-{id}.lrc"));
             if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return Ok(lyrics);}

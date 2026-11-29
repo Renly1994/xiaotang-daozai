@@ -39,7 +39,7 @@ impl PlayerStatus {
 
 pub fn display_name(exe:&str)->&'static str {
     match exe.to_ascii_lowercase().as_str() {
-        "kugou.exe"=>crate::tr!("酷狗音乐", "KuGou Music"),"cloudmusic.exe"=>crate::tr!("网易云音乐", "NetEase Cloud Music"),"bodian_pc.exe"=>crate::tr!("波点音乐", "BoDian Music"),"kwmusic.exe"=>crate::tr!("酷我音乐", "Kuwo Music"),
+        "kugou.exe"=>crate::tr!("酷狗音乐", "KuGou Music"),"cloudmusic.exe"=>crate::tr!("网易云音乐", "NetEase Cloud Music"),"cloudy.exe"=>"Cloudy","bodian_pc.exe"=>crate::tr!("波点音乐", "BoDian Music"),"kwmusic.exe"=>crate::tr!("酷我音乐", "Kuwo Music"),
         "qqmusic.exe"=>crate::tr!("QQ 音乐", "QQ Music"),"sodamusic.exe"=>crate::tr!("汽水音乐", "Soda Music"),"spotify.exe"=>"Spotify","applemusic.exe"=>"Apple Music",_=>crate::tr!("播放器", "Music player"),
     }
 }

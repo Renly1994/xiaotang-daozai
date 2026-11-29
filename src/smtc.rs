@@ -10,6 +10,9 @@ mod netease_timeline;
 #[path="netease_playback.rs"]
 mod netease_playback;
 #[cfg(windows)]
+#[path="cloudy.rs"]
+mod cloudy;
+#[cfg(windows)]
 #[path="bodian.rs"]
 pub(crate) mod bodian;
 #[cfg(windows)]
@@ -83,7 +86,7 @@ impl NowPlaying {
             return MediaKind::Video;
         }
         let source=self.source.to_lowercase();
-        if (matches!(source.as_str(),"kugou"|"kugou.exe"|"cloudmusic.exe"|"汽水音乐"|"sodamusic.exe"|"spotify"|"spotify.exe"|"kwmusic.exe"|"bodian_pc.exe") || is_qqmusic(&source) || apple_music::is_source(&source)) && self.playback_type==MediaKind::Music{return MediaKind::Music;}
+        if (matches!(source.as_str(),"kugou"|"kugou.exe"|"cloudmusic.exe"|"cloudy.exe"|"汽水音乐"|"sodamusic.exe"|"spotify"|"spotify.exe"|"kwmusic.exe"|"bodian_pc.exe") || is_qqmusic(&source) || apple_music::is_source(&source)) && self.playback_type==MediaKind::Music{return MediaKind::Music;}
         if ["chrome","msedge","firefox","brave","opera"].iter().any(|name|source.contains(name)) {
             let album=self.album.trim().to_lowercase();
             if ["youtube","bilibili","抖音","哔哩哔哩"].contains(&album.as_str()){return MediaKind::Video;}
@@ -534,6 +537,15 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
             position=current;if total>0.0{duration=total;}sampled_at=Some(std::time::Instant::now());has_position=true;
         }
     }
+    // Cloudy 自己在本地接口上报当前曲目：歌曲 ID 够按 ID 取歌词，进度也比系统会话的外推准。
+    let mut song_id=None;
+    if cloudy::is_source(&source) {
+        if let Some(state)=cloudy::state().filter(|state|state.is_track(&title)) {
+            song_id=state.song_id;
+            if state.duration>0.0{duration=state.duration;}
+            if state.ready{position=state.position;sampled_at=Some(std::time::Instant::now());has_position=true;}
+        }
+    }
     if source.to_ascii_lowercase().contains("kugou") {
         if let Some((singer,total))=artwork.kugou.get(&title,&artist,duration<=0.0) {
             artist=singer;
@@ -549,7 +561,7 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
     }
     if !has_position{sampled_at=None;}
     let playback_type=match playback_type.map(|kind|kind.0){Some(1)=>MediaKind::Music,Some(2)=>MediaKind::Video,_=>MediaKind::Unknown};
-    Some(NowPlaying { title, artist, album, source, song_id:None, playing, position, sampled_at, event_time_ms, duration, artwork:None, playback_type, volume:None })
+    Some(NowPlaying { title, artist, album, source, song_id, playing, position, sampled_at, event_time_ms, duration, artwork:None, playback_type, volume:None })
 }
 
 #[cfg(not(windows))]
@@ -615,6 +627,7 @@ pub fn control(cmd: Transport,source:&str) {
     if let Transport::Seek(seconds)=cmd {let _=seek(seconds,source);return;}
     if source.eq_ignore_ascii_case("bodian_pc.exe"){let _=bodian::control(cmd);return;}
     if source.eq_ignore_ascii_case("kwmusic.exe"){let _=kuwo::control(cmd);return;}
+    if cloudy::is_source(source) && cloudy::control(&cmd){return;}
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
     let _apartment=init_winrt();
     let session=media_result(GlobalSystemMediaTransportControlsSessionManager::RequestAsync)
@@ -657,6 +670,7 @@ pub fn seek(seconds:f64,source:&str)->bool {
     static LOCK:Mutex<()>=Mutex::new(());
     let Ok(_lock)=LOCK.lock()else{return false;};
     if source.eq_ignore_ascii_case("kwmusic.exe"){return kuwo::seek(seconds);}
+    if cloudy::is_source(source){return cloudy::seek(seconds);}
     if matches!(source.to_ascii_lowercase().as_str(),"kugou"|"kugou.exe") {
         let native=kugou_control::seek(seconds);
         music_log::state("酷狗跳转",if native{"本机接口可用"}else{"本机接口不可用，改用系统跳转"});
@@ -1904,6 +1918,26 @@ mod read_cost {
         println!("当前：{} · {} 时长{:.1}",media.source,media.title,media.duration);
         for (name,total) in ["系统会话(含酷狗/网易云补全)","网易云日志","波点","酷我"].iter().zip(cost){println!("{name}: 平均 {:?}/轮",total/rounds);}
     }
+}
+#[cfg(all(test,windows))]
+#[test]
+#[ignore="本机实测：需要 Cloudy 正在播放，验证系统会话与 Cloudy 本地接口合成后给出了歌曲 ID"]
+fn live_cloudy_song_id(){
+    let _apartment=init_winrt();
+    let mut artwork=ArtworkCache::default();
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+    let mut media=NowPlaying::default();
+    while std::time::Instant::now()<deadline {
+        media=query(&mut artwork).unwrap_or_default();
+        if cloudy::is_source(&media.source) && media.song_id.is_some() {break;}
+        std::thread::sleep(POLL_FAST);
+    }
+    println!("Cloudy：source={} 标题={} 歌手={} 时长{:.1} 进度{:.1} ID={:?} 播放={}",
+        media.source,media.title,media.artist,media.duration,media.position,media.song_id,media.playing);
+    assert!(cloudy::is_source(&media.source),"应有 Cloudy 的系统媒体会话");
+    assert!(!media.title.is_empty(),"应给出歌名");
+    assert!(media.song_id.is_some(),"应按 Cloudy 本地接口补上歌曲 ID");
+    assert!(media.duration>0.0,"应给出时长");
 }
 #[cfg(all(test,windows))]
 #[test]
