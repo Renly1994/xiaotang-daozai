@@ -2775,7 +2775,49 @@ impl App {
                         ui.add_enabled_ui(on,|ui|{
                             settings_label(ui,crate::tr!("歌词", "Lyrics"));
                             settings_card(ui,|ui|{
-                                setting_row(ui,crate::tr!("岛上歌词", "Lyrics on the Island"),crate::tr!("播放时收起的岛显示当前句，其他常驻图标暂时隐藏；无同步歌词时显示封面和歌名", "Show the current lyric while collapsed, or show artwork and the track title when synced lyrics are unavailable."),&mut self.settings.island_lyrics);
+                                setting_row(ui,"岛上歌词","播放时收起的岛显示当前句，其他常驻图标按下方开关隐藏；无同步歌词时显示封面和歌名",&mut self.settings.island_lyrics);
+                                if self.settings.island_lyrics {
+                                    ui.separator();
+                                    settings_label(ui,"歌词时保留的常驻图标");
+                                    settings_hint(ui,"关闭的图标在歌词播放时隐藏、把空间让给歌词条，播放结束后恢复。");
+                                    let mut hide=self.settings.island_lyrics_hide.clone();
+                                    hide.resize(crate::model::LYRIC_HIDE_ICONS.len(),true);
+                                    for (index,(name,_)) in crate::model::LYRIC_HIDE_ICONS.iter().enumerate() {
+                                        let mut kept=!hide[index];
+                                        setting_row(ui,name,&format!("显示{name}"),&mut kept);
+                                        if kept==hide[index] {
+                                            hide[index]=!kept;
+                                        }
+                                    }
+                                    if hide!=self.settings.island_lyrics_hide {self.settings.island_lyrics_hide=hide;self.settings.save();}
+                                    ui.separator();
+                                    settings_label(ui,"歌词胶囊的显示顺序");
+                                    settings_hint(ui,"列表从上到下对应胶囊上从左到右；用箭头移动，「歌词」也可以排到图标之间。");
+                                    let mut order=self.island_lyrics_order_items();
+                                    let mut movement=None;
+                                    for index in 0..order.len() {
+                                        let name=if order[index]==crate::model::LYRIC_ORDER_LYRIC{"歌词".to_string()}
+                                            else {crate::model::LYRIC_HIDE_ICONS.iter()
+                                                .find(|(_,slots)|slots.first()==Some(&order[index]))
+                                                .map(|(name,_)|(*name).to_string()).unwrap_or_default()};
+                                        ui.horizontal(|ui|{
+                                            ui.label(egui::RichText::new(name).size(13.0).color(settings_color(ui.ctx(),Color32::WHITE,Color32::from_rgb(30,34,41))));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                                                if ui.add_enabled(index+1<order.len(),egui::Button::new("↓").small()).clicked(){movement=Some((index,1));}
+                                                if ui.add_enabled(index>0,egui::Button::new("↑").small()).clicked(){movement=Some((index,-1));}
+                                            });
+                                        });
+                                    }
+                                    if let Some((index,delta))=movement {
+                                        let target=(index as isize+delta).clamp(0,order.len() as isize-1) as usize;
+                                        order.swap(index,target);
+                                        self.settings.island_lyrics_order=order;
+                                        self.settings.save();
+                                    }
+                                    if !self.settings.island_lyrics_order.is_empty() && ui.small_button("恢复默认顺序").clicked() {
+                                        self.settings.island_lyrics_order.clear();self.settings.save();
+                                    }
+                                }
                                 ui.separator();
                                 setting_row(ui,crate::tr!("展开时显示歌词", "Lyrics in Expanded View"),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled);
                                 self.show_lyrics=self.settings.lyrics_enabled;
