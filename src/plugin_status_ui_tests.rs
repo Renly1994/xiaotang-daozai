@@ -412,7 +412,8 @@ fn plugin_page_order_drag_persists_across_restart_and_visibility() {
     h.app.settings_tab = crate::extras::SETTINGS_TAB_PAGES;
     h.app.open_settings();
 
-    let size = egui::vec2(690.0, 1500.0);
+    // 内置页多了一页「米家」，列表更长：把画布加高，插件条目才落在可视范围内。
+    let size = egui::vec2(690.0, 1900.0);
     for _ in 0..2 {
         render_settings(&mut h, size, vec![]);
     }

@@ -73,6 +73,8 @@ chrono-tz = { version = "0.10", features = ["serde"] }
 iana-time-zone = "0.1"
 rrule = "0.14.0"
 rquickjs = "0.8"
+# 米家扫码登录：本地生成二维码，不额外发请求取图。
+qrcodegen = "1.8"
 wasmi = { version = "=0.46.0", optional = true, default-features = false, features = ["std"] }
 
 # Linux 下 winit 至少要一个后端才能编译（只用于开发/录制，正式目标是 Windows）。
