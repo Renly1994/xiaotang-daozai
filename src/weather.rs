@@ -121,6 +121,37 @@ impl SunTimes {
     }
 }
 
+/// B6：逐天解析 daily 的日出日落，供 12 小时视图跨日标注（窗口覆盖的每天各取一次）。
+fn parse_sun_days(value: &Value) -> Vec<SunTimes> {
+    use chrono::TimeZone;
+    let Some(timezone) = value["timezone"].as_str() else { return Vec::new() };
+    let Some(zone) = timezone.parse::<chrono_tz::Tz>().ok() else { return Vec::new() };
+    let daily = &value["daily"];
+    let Some(dates) = daily["time"].as_array() else { return Vec::new() };
+    let at = |time| zone.from_local_datetime(&time).earliest().map(|time| time.timestamp());
+    let mut out = Vec::new();
+    for (index, date) in dates.iter().enumerate() {
+        let Some(date) = date.as_str().and_then(|raw| chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()) else { continue };
+        let sunrise = daily["sunrise"].as_array().and_then(|list| list.get(index)).and_then(Value::as_str)
+            .and_then(|raw| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M").ok())
+            .and_then(&at);
+        let sunset = daily["sunset"].as_array().and_then(|list| list.get(index)).and_then(Value::as_str)
+            .and_then(|raw| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M").ok())
+            .and_then(&at);
+        let (Some(sunrise), Some(sunset)) = (sunrise, sunset) else { continue };
+        let bounds = (
+            date.and_hms_opt(0, 0, 0).and_then(&at),
+            date.succ_opt().and_then(|next| next.and_hms_opt(0, 0, 0)).and_then(&at),
+        );
+        if let (Some(day_start), Some(day_end)) = bounds {
+            if day_start <= sunrise && sunrise < sunset && sunset <= day_end {
+                out.push(SunTimes { day_start, day_end, sunrise, sunset, timezone: timezone.into() });
+            }
+        }
+    }
+    out
+}
+
 fn parse_sun_times(value:&Value)->Option<SunTimes> {
     use chrono::TimeZone;
     let timezone=value["timezone"].as_str()?;
@@ -133,6 +164,21 @@ fn parse_sun_times(value:&Value)->Option<SunTimes> {
     let sunrise=at(chrono::NaiveDateTime::parse_from_str(daily["sunrise"][0].as_str()?,"%Y-%m-%dT%H:%M").ok()?)?;
     let sunset=at(chrono::NaiveDateTime::parse_from_str(daily["sunset"][0].as_str()?,"%Y-%m-%dT%H:%M").ok()?)?;
     (day_start<=sunrise && sunrise<sunset && sunset<=day_end).then(||SunTimes{day_start,day_end,sunrise,sunset,timezone:timezone.into()})
+}
+
+/// 未来 12 小时逐小时数据（含当前整点；来自 Open-Meteo `hourly`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Hour {
+    /// 当地时间（Unix 秒）。
+    pub time: i64,
+    pub temp: f32,
+    pub rain: u32,
+    /// 风速（km/h）；旧缓存没有此字段。
+    #[serde(default)]
+    pub wind: Option<f32>,
+    /// 风向（度，风的来向，0 = 北）；旧缓存没有此字段。
+    #[serde(default)]
+    pub wind_dir: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -162,7 +208,13 @@ pub struct Snapshot {
     pub sunset: Option<String>,
     #[serde(default)]
     pub sun_times: Option<SunTimes>,
+    /// B6：窗口覆盖的每一天的日出日落（逐天取 daily 值，旧缓存为空时回退 `sun_times`）。
+    #[serde(default)]
+    pub sun_days: Vec<SunTimes>,
     pub days: Vec<Day>,
+    /// 需求 1：当前整点起未来 12 小时的逐小时温度、降雨概率与风；旧缓存无此字段时为空。
+    #[serde(default)]
+    pub hourly: Vec<Hour>,
     /// 取得这份数据的 Unix 时间（秒）。
     pub at: i64,
 }
@@ -426,6 +478,7 @@ fn fetch_forecast(agent: &ureq::Agent, position: Position) -> Result<Snapshot, S
         query.append_pair("longitude", &format!("{:.4}", position.lon));
         query.append_pair("current", "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m");
         query.append_pair("daily", "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset");
+        query.append_pair("hourly", "temperature_2m,precipitation_probability,wind_speed_10m,wind_direction_10m");
         query.append_pair("timezone", "auto");
         query.append_pair("forecast_days", &FORECAST_DAYS.to_string());
     }
@@ -443,6 +496,50 @@ fn day_label(index: usize, date: &str) -> String {
             .map(|d| format!("周{}", ["一", "二", "三", "四", "五", "六", "日"][d.weekday().num_days_from_monday() as usize]))
             .unwrap_or_else(|_| date.get(5..).unwrap_or("").to_string()),
     }
+}
+
+fn parse_hourly(value: &Value, now: i64) -> Vec<Hour> {
+    use chrono::TimeZone;
+    let zone = value["timezone"].as_str().and_then(|tz| tz.parse::<chrono_tz::Tz>().ok());
+    let hourly = &value["hourly"];
+    let times = match hourly["time"].as_array() {
+        Some(times) => times,
+        None => return Vec::new(),
+    };
+    let temps = hourly["temperature_2m"].as_array();
+    let rains = hourly["precipitation_probability"].as_array();
+    let winds = hourly["wind_speed_10m"].as_array();
+    let dirs = hourly["wind_direction_10m"].as_array();
+    let to_stamp = |text: &str| -> Option<i64> {
+        let parsed = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M").ok()
+            .or_else(|| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S").ok())?;
+        match &zone {
+            Some(zone) => zone.from_local_datetime(&parsed).earliest().map(|time| time.timestamp()),
+            None => chrono::FixedOffset::east_opt(8 * 3600)
+                .and_then(|offset| offset.from_local_datetime(&parsed).single())
+                .map(|time| time.timestamp()),
+        }
+    };
+    let mut hours = Vec::new();
+    for (index, time) in times.iter().enumerate() {
+        let Some(text) = time.as_str() else { continue };
+        let Some(stamp) = to_stamp(text) else { continue };
+        // 当前整点桶保留：桶的结束时刻仍在 now 之后就算「现在起」，避免刚过整点时丢掉当前小时。
+        if stamp + 3600 <= now {
+            continue;
+        }
+        hours.push(Hour {
+            time: stamp,
+            temp: temps.and_then(|list| list.get(index)).and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            rain: rains.and_then(|list| list.get(index)).and_then(Value::as_u64).unwrap_or(0) as u32,
+            wind: winds.and_then(|list| list.get(index)).and_then(Value::as_f64).map(|value| value as f32),
+            wind_dir: dirs.and_then(|list| list.get(index)).and_then(Value::as_u64).map(|value| value.min(360) as u16),
+        });
+        if hours.len() >= 12 {
+            break;
+        }
+    }
+    hours
 }
 
 pub fn parse(place: &str, value: &Value) -> Result<Snapshot, String> {
@@ -487,7 +584,9 @@ pub fn parse(place: &str, value: &Value) -> Result<Snapshot, String> {
         sunrise: hhmm(daily["sunrise"].as_array()),
         sunset: hhmm(daily["sunset"].as_array()),
         sun_times: parse_sun_times(value),
+        sun_days: parse_sun_days(value),
         days,
+        hourly: parse_hourly(value, chrono::Utc::now().timestamp()),
         at: chrono::Utc::now().timestamp(),
     })
 }
@@ -1236,6 +1335,45 @@ mod tests {
         assert_eq!(describe(53), "毛毛雨");
         assert_eq!(describe(97), "强雷阵雨");
         assert_eq!(describe(200), "多云", "未知代码退回多云");
+    }
+
+    #[test]
+    fn hourly_window_starts_at_current_hour_and_caps_at_12() {
+        use chrono::TimeZone;
+        let zone = chrono_tz::Tz::Asia__Shanghai;
+        let base = zone.with_ymd_and_hms(2026, 11, 24, 16, 0, 0).unwrap().timestamp();
+        let mk = |offset: i64| zone.timestamp_opt(base + offset * 3600, 0).unwrap().format("%Y-%m-%dT%H:%M").to_string();
+        let mut times = Vec::new();
+        let mut temps = Vec::new();
+        let mut rains = Vec::new();
+        let mut winds = Vec::new();
+        let mut dirs = Vec::new();
+        for offset in -1..=26 {
+            times.push(Value::String(mk(offset)));
+            temps.push(Value::from(10.0 + offset as f64));
+            rains.push(Value::from((offset * 3) as u64));
+            winds.push(Value::from(8.0 + offset as f64));
+            dirs.push(Value::from((180 + offset) as u64));
+        }
+        let value = json!({
+            "timezone": "Asia/Shanghai",
+            "hourly": {
+                "time": times, "temperature_2m": temps, "precipitation_probability": rains,
+                "wind_speed_10m": winds, "wind_direction_10m": dirs
+            }
+        });
+        // 16:30 取数据：16:00 这个整点桶应保留为第一列。
+        let hours = parse_hourly(&value, base + 1800);
+        assert_eq!(hours.len(), 12, "取当前整点起未来 12 个小时");
+        assert_eq!(hours[0].time, base, "当前整点桶要保留，即使已经过了半小时");
+        assert_eq!(hours[0].temp, 10.0);
+        assert_eq!(hours[0].rain, 0);
+        assert_eq!(hours[0].wind, Some(8.0));
+        assert_eq!(hours[0].wind_dir, Some(180));
+        assert_eq!(hours[11].temp, 21.0);
+        // 无 hourly 字段的旧缓存 → 空列表，不报错。
+        assert!(parse_hourly(&json!({"timezone":"Asia/Shanghai"}), base).is_empty());
+        assert!(parse_hourly(&json!({}), base).is_empty());
     }
 
     #[test]

@@ -4395,7 +4395,7 @@ impl App {
             4 => (crate::tr!("待办", "Tasks"), crate::tr!("清单", ""), theme::GREEN),
             5 => (crate::tr!("邮箱", "Mail"), "", theme::CYAN),
             6 => (crate::tr!("AI", "AI "), crate::tr!("额度", "Usage"), theme::SOFT_GREEN),
-            8 if self.weather.solar_open => (crate::tr!("日出", "Sunrise "), crate::tr!("日落", "& Sunset"), theme::YELLOW),
+            8 if self.weather.solar_open => (crate::tr!("12 小时", "12-Hour"), crate::tr!("详情", "Details"), theme::YELLOW),
             PERFORMANCE_PAGE => (crate::tr!("系统", "Performance"), crate::tr!("性能", ""), crate::performance_ui::CPU_COLOR),
             8 => (crate::tr!("当地", "Local "), crate::tr!("天气", "Weather"), theme::CYAN),
             // 详情页的标题带返回箭头，由页面自己画。

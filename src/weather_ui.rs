@@ -378,160 +378,221 @@ fn stat_tile(c: &Card, x: f32, y: f32, w: f32, label: &str, value: &str, glyph: 
     c.text(x + 27.0, y + 28.5, &c.fit(value, 11.5, W::Semibold, w - 31.0), 11.5, W::Semibold, theme::WHITE, H::Left);
 }
 
-fn weather_now(env: &Env) -> i64 {
-    use chrono::TimeZone;
-    chrono::NaiveDateTime::parse_from_str(&format!("{} {}", env.today, env.clock), "%Y-%m-%d %H:%M:%S").ok()
-        .and_then(|time| chrono::Local.from_local_datetime(&time).earliest()).map(|time| time.timestamp())
-        .unwrap_or_else(|| chrono::Utc::now().timestamp())
-}
+// ---------- 12 小时视图 ----------
 
-// ---------- 日照视图 ----------
-
-/// 日照视图：左侧倒计时，右侧太阳沿弧线滑到当前位置，底部 24 小时昼夜条。
-/// `slide` 为入场进度（0..1），太阳、亮轨与「现在」指针都随它从日出点出发。
-fn paint_sun_times(c: &Card, snapshot: &weather::Snapshot, now: i64, t: f32, slide: f32) {
-    let times = snapshot.sun_times.as_ref();
-    let progress = times.and_then(|times| times.progress(now));
-    let today = times.filter(|times| (times.day_start..times.day_end).contains(&now));
+/// 「未来 12 小时」详情：每小时一列（时间 / 气温 / 降雨概率），
+/// 下方是自然三次样条画出的温度曲线，再下面是日出日落标注与逐小时风向。
+/// 顶部保留「日出 HH:MM · 日落 HH:MM」，只有落在 12 小时窗口内的日出/日落才在曲线上画竖线。
+/// `slide` 为入场进度（0..1）：曲线随入场从左到右显现。
+fn paint_hourly(c: &Card, snapshot: &weather::Snapshot, t: f32, slide: f32) {
     let rise = snapshot.sunrise.as_deref().unwrap_or("--:--");
     let set = snapshot.sunset.as_deref().unwrap_or("--:--");
+    let hours = &snapshot.hourly;
 
-    // 顶部：返回胶囊 + 地点。
-    c.fill(34.0, 37.0, 76.0, 19.0, 9.5, Color32::from_white_alpha(14));
-    c.path(&[(46.0, 42.5), (42.5, 46.5), (46.0, 50.5)], 1.4, theme::GRAY);
-    c.text(51.0, 50.5, crate::tr!("返回天气", "Back to weather"), 10.0, W::Regular, theme::GRAY, H::Left);
+    // 顶部：返回胶囊（箭头 + 文字整体居中）+ 地点。
+    let label = "返回天气";
+    let label_w = c.text_w(label, 10.5, W::Semibold);
+    let (arrow_w, gap) = (5.0, 6.0);
+    let pill = (34.0, 36.0, 100.0, 21.0);
+    c.fill(pill.0, pill.1, pill.2, pill.3, pill.3 / 2.0, Color32::from_white_alpha(14));
+    let inner = pill.0 + (pill.2 - (arrow_w + gap + label_w)) / 2.0;
+    let center_y = pill.1 + pill.3 / 2.0;
+    let arrow_x = inner + arrow_w / 2.0;
+    c.path(&[(arrow_x + 1.7, center_y - 4.0), (arrow_x - 1.6, center_y), (arrow_x + 1.7, center_y + 4.0)], 1.4, theme::GRAY);
+    c.text(inner + arrow_w + gap, center_y + 3.8, label, 10.5, W::Semibold, theme::GRAY, H::Left);
     let place = c.fit(&snapshot.place, 10.0, W::Regular, 150.0);
     let place_w = c.text(384.0, 50.5, &place, 10.0, W::Regular, theme::GRAY, H::Right);
     location_glyph(c, 384.0 - place_w - 7.0, 46.0, theme::GRAY, Color32::BLACK);
 
-    // 左侧：倒计时与下一事件。
-    let mut target = None;
-    if let Some(times) = today {
-        if now < times.sunset {
-            let (title, event, label, index) = if now < times.sunrise { (crate::tr!("距离日出", "Until sunrise"), times.sunrise, rise, 0) } else { (crate::tr!("距离日落", "Until sunset"), times.sunset, set, 2) };
-            let minutes = ((event - now).max(0) + 59) / 60;
-            c.text(40.0, 78.0, title, 10.5, W::Regular, theme::GRAY, H::Left);
-            c.text(39.0, 111.0, &format!("{:02}:{:02}", minutes / 60, minutes % 60), 30.0, W::Bold, theme::WHITE, H::Left);
-            c.text(40.0, 124.0, crate::tr!("小时 : 分钟", "Hours : minutes"), 9.5, W::Regular, theme::DIM, H::Left);
-            let text = format!("{} {label}", if index == 0 { crate::tr!("日出", "Sunrise") } else { crate::tr!("日落", "Sunset") });
-            let w = c.text_w(&text, 10.5, W::Semibold);
-            c.fill(36.0, 133.0, w + 16.0, 19.0, 9.5, paint::alpha(SUN, 0.16));
-            c.text(44.0, 147.0, &text, 10.5, W::Semibold, SUN, H::Left);
-            target = Some(index);
+    // 顶部信息行：左「未来 12 小时」，右日出日落。
+    c.text(34.0, 74.0, "未来 12 小时", 10.5, W::Semibold, theme::WHITE, H::Left);
+    c.text(384.0, 74.0, &format!("日出 {rise} · 日落 {set}"), 10.5, W::Regular, SUN, H::Right);
+
+    if hours.is_empty() {
+        c.text(34.0, 120.0, "逐小时预报待更新", 10.5, W::Regular, WARN, H::Left);
+        return;
+    }
+
+    // 12 列：每列中心排时间、气温、降雨概率；曲线与风向共用同一组 X 坐标。
+    const COLS: usize = 12;
+    let (left, right) = (34.0, 384.0);
+    let col_w = (right - left) / COLS as f32;
+    let cx_at = |index: usize| left + (index as f32 + 0.5) * col_w;
+    let count = hours.len().min(COLS);
+    let rows = &hours[..count];
+
+    for (index, hour) in rows.iter().enumerate() {
+        let x = cx_at(index);
+        if index == 0 {
+            c.text(x, 88.0, "现在", 8.5, W::Semibold, theme::WHITE, H::Center);
         } else {
-            c.text(40.0, 78.0, crate::tr!("今日已日落", "Sun has set"), 10.5, W::Regular, theme::GRAY, H::Left);
-            c.text(39.0, 111.0, set, 30.0, W::Bold, theme::WHITE, H::Left);
-            c.text(40.0, 128.0, crate::tr!("白昼已经结束", "Daylight has ended"), 10.0, W::Regular, theme::DIM, H::Left);
+            c.text(x, 88.0, &weather::clock(hour.time), 8.5, W::Regular, theme::GRAY, H::Center);
         }
-        if let Some(progress) = progress {
-            c.text(40.0, 168.0, &crate::tr!("日照已过 {:.0}%", "{:.0}% of daylight elapsed"; progress * 100.0), 9.5, W::Regular, theme::DIM, H::Left);
+        paint_temp(c, x, 100.0, &temp_text(hour.temp), 10.5, W::Semibold, theme::WHITE, H::Center);
+        let alpha = 0.5 + 0.5 * (hour.rain.min(100) as f32 / 100.0);
+        c.text(x, 111.0, &format!("{}%", hour.rain), 8.5, W::Regular, paint::alpha(RAIN, alpha), H::Center);
+    }
+
+    // 温度曲线：自然三次样条（二阶导连续），上下各留 4px 防止「现在」白点贴边。
+    let (curve_top, curve_bottom) = (116.0, 170.0);
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for hour in rows {
+        low = low.min(hour.temp);
+        high = high.max(hour.temp);
+    }
+    if high - low < 2.0 {
+        let mid = (high + low) / 2.0;
+        low = mid - 1.0;
+        high = mid + 1.0;
+    }
+    let y_at = |temp: f32| curve_bottom - 4.0 - (temp - low) / (high - low) * (curve_bottom - curve_top - 8.0);
+    let points: Vec<(f32, f32)> = rows.iter().enumerate().map(|(index, hour)| (cx_at(index), y_at(hour.temp))).collect();
+    if points.len() >= 2 {
+        let curve = natural_spline(&points, 14);
+        // 入场：按裁剪从左到右揭开曲线，形状全程稳定，不会因重算而抖动。
+        let reveal = points[0].0 + (points[points.len() - 1].0 - points[0].0) * slide.clamp(0.0, 1.0) + 1.5;
+        let area = c.clipped(0.0, curve_top - 8.0, reveal.max(0.0), curve_bottom - curve_top + 16.0);
+        spline_area(&area, &curve, curve_bottom);
+        area.path(&curve, 2.0, theme::CYAN);
+    }
+    if let Some(&(x, y)) = points.first() {
+        // 首点即「现在」：白点带呼吸；其余小时不画小圆点。
+        let pulse = 1.0 + 0.15 * (t * 2.0).sin();
+        c.ring(x, y, 3.6 * pulse, 1.0, theme::WHITE);
+        c.circle(x, y, 1.9, theme::WHITE);
+    }
+
+    // 日出/日落：只有落在 12 小时窗口内的才画竖虚线与图下标签。
+    let first = rows[0].time;
+    let last = rows[count - 1].time + 3600;
+    let mut marks: Vec<(&str, i64)> = Vec::new();
+    if snapshot.sun_days.is_empty() {
+        if let Some(times) = snapshot.sun_times.as_ref() {
+            marks.push(("日出", times.sunrise));
+            marks.push(("日落", times.sunset));
         }
     } else {
-        c.text(40.0, 78.0, crate::tr!("日出时间", "Sunrise time"), 10.5, W::Regular, theme::GRAY, H::Left);
-        c.text(39.0, 111.0, rise, 30.0, W::Bold, theme::WHITE, H::Left);
-        c.text(40.0, 132.0, crate::tr!("日照进度待更新", "Waiting for daylight data"), 9.5, W::Regular, WARN, H::Left);
-    }
-
-    // 右侧：天空弧线。白昼按时间线性映射到半个正弦拱。
-    let (x0, x1, horizon, height) = (190.0, 380.0, 128.0, 60.0);
-    let point = |pos: f32| (x0 + pos * (x1 - x0), horizon - height * (PI * pos).sin());
-    let shown = progress.map(|p| p * ease_out(slide));
-    let samples = 60;
-    let track: Vec<_> = (0..=samples).map(|i| point(i as f32 / samples as f32)).collect();
-    // 弧下天空：已走过的部分是暖色，其余淡白，都向地平线渐隐。
-    let mut sky = egui::Mesh::default();
-    for (i, &(x, y)) in track.iter().enumerate() {
-        let lit = shown.is_some_and(|p| i as f32 / samples as f32 <= p);
-        let top = if lit { paint::alpha(SUN, 0.26) } else { Color32::from_white_alpha(4) };
-        sky.colored_vertex(c.pos(x, y), top);
-        sky.colored_vertex(c.pos(x, horizon), Color32::TRANSPARENT);
-        if i > 0 { let n = i as u32 * 2; sky.add_triangle(n - 2, n - 1, n); sky.add_triangle(n - 1, n + 1, n); }
-    }
-    c.painter.add(egui::Shape::mesh(sky));
-    let screen: Vec<_> = track.iter().map(|&(x, y)| c.pos(x, y)).collect();
-    c.painter.extend(egui::Shape::dashed_line(&screen, egui::Stroke::new(1.2 * c.s, Color32::from_white_alpha(70)), 3.0 * c.s, 3.0 * c.s));
-    if let Some(shown) = shown.filter(|p| *p > 0.0) {
-        let mut lit: Vec<_> = track.iter().take_while(|&&(x, _)| x < point(shown).0).copied().collect();
-        lit.push(point(shown));
-        c.path(&lit, 2.0, SUN);
-    }
-    c.seg((x0 - 10.0, horizon), (x1 + 10.0, horizon), 0.8, Color32::from_white_alpha(36));
-
-    let midpoint = times.map(|times| times.clock(times.midpoint())).unwrap_or_else(|| "--:--".into());
-    for (index, (pos, label, time)) in [(0.0, crate::tr!("日出", "Sunrise"), rise), (0.5, crate::tr!("白昼中点", "Solar noon"), midpoint.as_str()), (1.0, crate::tr!("日落", "Sunset"), set)].into_iter().enumerate() {
-        let (x, y) = point(pos);
-        let next = target == Some(index);
-        if index != 1 { c.circle(x, y, 2.6, if next { SUN } else { theme::GRAY }); }
-        else { c.seg((x, y - 4.0), (x, y + 2.0), 1.0, Color32::from_white_alpha(60)); }
-        c.text(x, 144.0, label, 9.5, W::Regular, if next { SUN } else { theme::GRAY }, H::Center);
-        c.text(x, 158.0, time, 11.0, W::Semibold, theme::WHITE, H::Center);
-    }
-
-    if let Some(shown) = shown {
-        let (x, y) = point(shown);
-        // 滑动中拖一串渐隐的光点，停稳后收起。
-        let moving = 1.0 - ease_out(slide);
-        // 小巧思一：入场瞬间日出点「被点亮」，一圈细环从日出标记处漾开，太阳由此出发。
-        if slide < 0.4 {
-            let k = slide / 0.4;
-            let (rx, ry) = point(0.0);
-            c.ring(rx, ry, 3.0 + 9.0 * ease_out(k), 1.2 * (1.0 - k) + 0.2, paint::alpha(SUN, 0.8 * (1.0 - k)));
+        for day in &snapshot.sun_days {
+            marks.push(("日出", day.sunrise));
+            marks.push(("日落", day.sunset));
         }
-        for k in 1..7 {
-            let back = shown - k as f32 * 0.028;
-            if back <= 0.0 { break; }
-            let (px, py) = point(back);
-            let fade = 1.0 - k as f32 / 7.0;
-            toned(c, || c.circle(px, py, 2.2 * fade + 0.4, paint::alpha(SUN_LIGHT, 0.75 * fade * moving)));
+    }
+    for (name, at) in marks {
+        if at < first || at > last {
+            continue;
         }
-        let pulse = 1.0 + 0.08 * (t * 2.2).sin();
-        // 小巧思二：太阳到位时轻轻「弹」一下再停稳。
-        let settle = ((slide - 0.82) / 0.18).clamp(0.0, 1.0);
-        let pop = 1.0 + 0.2 * (PI * settle).sin();
-        toned(c, || { c.glow(x, y, 26.0 * pulse, paint::alpha(SUN, 0.22)); sun_at(c, x, y, 8.0 * pop, t * 0.5, true); });
-    } else if today.is_some() {
-        // 夜间：月亮从弧心升起，周围星星闪烁。
-        let rise = ease_out(slide);
-        let night = c.faded(rise);
-        toned(c, || {
-            for (i, &(sx, sy, r)) in [(214.0, 82.0, 2.4), (246.0, 64.0, 1.6), (322.0, 60.0, 2.0), (352.0, 86.0, 1.5), (300.0, 104.0, 1.3), (230.0, 112.0, 1.2)].iter().enumerate() {
-                sparkle(&night, sx, sy, r, paint::alpha(MOON, 0.35 + 0.35 * (t * 1.8 + i as f32 * 1.3).sin().abs()));
+        let x = (left + ((at - first) as f32 / 3600.0 + 0.5) * col_w).clamp(left + 20.0, right - 20.0);
+        c.painter.add(egui::Shape::dashed_line(
+            &[c.pos(x, curve_top), c.pos(x, curve_bottom)],
+            egui::Stroke::new(1.0 * c.s, paint::alpha(SUN, 0.55)),
+            2.0 * c.s,
+            2.0 * c.s,
+        ));
+        c.text(x, 181.0, &format!("{name} {}", weather::clock(at)), 8.5, W::Regular, SUN, H::Center);
+    }
+
+    // 风向：箭头指向风吹去的方向（气象风向 +180°），下面只写蒲福风级。
+    if rows.iter().any(|hour| hour.wind.is_some()) {
+        for (index, hour) in rows.iter().enumerate() {
+            let x = cx_at(index);
+            if let (Some(speed), Some(dir)) = (hour.wind, hour.wind_dir) {
+                wind_arrow(c, x, 188.0, dir as f32 + 180.0);
+                c.text(x, 201.5, &format!("{}级", beaufort(speed)), 8.5, W::Regular, theme::GRAY, H::Center);
+            } else {
+                c.text(x, 201.5, "—", 8.5, W::Regular, theme::DIM, H::Center);
             }
-            night.glow(285.0, 92.0 + 10.0 * (1.0 - rise), 22.0, paint::alpha(NIGHT, 0.20));
-            moon_at(&night, 285.0, 92.0 + 10.0 * (1.0 - rise), 10.0, t, false);
-        });
-    }
-
-    // 底部：24 小时昼夜条，白昼段暖色，夜晚段深蓝，白点指向现在。
-    if let Some(times) = times {
-        let day = (times.sunset - times.sunrise).max(0) / 60;
-        let span = (times.day_end - times.day_start).max(1);
-        let night = (span / 60 - day).max(0);
-        c.text(40.0, 186.0, &crate::tr!("白昼 {}小时{:02}分", "Daylight {}h {:02}m"; day / 60, day % 60), 10.0, W::Regular, theme::GRAY, H::Left);
-        c.text(384.0, 186.0, &crate::tr!("夜晚 {}小时{:02}分", "Night {}h {:02}m"; night / 60, night % 60), 10.0, W::Regular, theme::DIM, H::Right);
-        let (bx, bw, by, bh) = (40.0, 344.0, 192.0, 7.0);
-        let frac = |at: i64| ((at - times.day_start) as f32 / span as f32).clamp(0.0, 1.0);
-        c.fill(bx, by, bw, bh, bh / 2.0, Color32::from_rgb(38, 50, 92));
-        let (a, b) = (bx + bw * frac(times.sunrise), bx + bw * frac(times.sunset));
-        let mut light = egui::Mesh::default();
-        let r = c.rect(a, by, (b - a).max(0.0), bh);
-        light.colored_vertex(r.left_top(), Color32::from_rgb(255, 140, 84));
-        light.colored_vertex(egui::pos2(r.center().x, r.top()), SUN_LIGHT);
-        light.colored_vertex(r.right_top(), Color32::from_rgb(255, 128, 92));
-        light.colored_vertex(r.left_bottom(), Color32::from_rgb(255, 140, 84));
-        light.colored_vertex(egui::pos2(r.center().x, r.bottom()), SUN_LIGHT);
-        light.colored_vertex(r.right_bottom(), Color32::from_rgb(255, 128, 92));
-        for (p, q) in [(0, 1), (1, 2)] { light.add_triangle(p, q, p + 3); light.add_triangle(q, q + 3, p + 3); }
-        c.painter.add(egui::Shape::mesh(light));
-        c.text(bx, 211.0, "0:00", 8.5, W::Regular, theme::DIM, H::Left);
-        c.text(bx + bw, 211.0, "24:00", 8.5, W::Regular, theme::DIM, H::Right);
-        if today.is_some() {
-            let x = bx + bw * frac(now) * ease_out(slide);
-            c.circle(x, by + bh / 2.0, 5.2, Color32::BLACK);
-            c.circle(x, by + bh / 2.0, 3.6, theme::WHITE);
-            c.text(x.clamp(bx + 44.0, bx + bw - 48.0), 211.0, &crate::tr!("现在 {}", "Now {}"; times.clock(now)), 8.5, W::Semibold, theme::WHITE, H::Center);
         }
     }
+}
+
+/// 等距 x 的自然三次样条：返回细分后的折线，二阶导全程连续，没有折角。
+fn natural_spline(points: &[(f32, f32)], samples: usize) -> Vec<(f32, f32)> {
+    let n = points.len();
+    if n < 3 {
+        return points.to_vec();
+    }
+    let h = points[1].0 - points[0].0;
+    // 追赶法解三对角方程：m[i-1] + 4m[i] + m[i+1] = 6(y[i-1]-2y[i]+y[i+1]) / h²，端点 m = 0（自然边界）。
+    let mut m = vec![0.0_f32; n];
+    let mut upper = vec![0.0_f32; n];
+    let mut rhs = vec![0.0_f32; n];
+    for i in 1..n - 1 {
+        let value = 6.0 * (points[i - 1].1 - 2.0 * points[i].1 + points[i + 1].1) / (h * h);
+        let denom = 4.0 - upper[i - 1];
+        upper[i] = 1.0 / denom;
+        rhs[i] = (value - rhs[i - 1]) / denom;
+    }
+    for i in (1..n - 1).rev() {
+        m[i] = rhs[i] - upper[i] * m[i + 1];
+    }
+    let samples = samples.max(1);
+    let mut out = Vec::with_capacity((n - 1) * samples + 1);
+    for i in 0..n - 1 {
+        let (x0, y0) = points[i];
+        let (x1, y1) = points[i + 1];
+        let span = x1 - x0;
+        for k in 0..samples {
+            let s = k as f32 / samples as f32;
+            let back = 1.0 - s;
+            let y = back * y0 + s * y1
+                + span * span / 6.0 * (m[i] * (back * back * back - back) + m[i + 1] * (s * s * s - s));
+            out.push((x0 + span * s, y));
+        }
+    }
+    if let Some(&last) = points.last() {
+        out.push(last);
+    }
+    out
+}
+
+/// 曲线下方的渐隐面积：顶部淡青、底部透明。
+fn spline_area(c: &Card, curve: &[(f32, f32)], base: f32) {
+    let mut mesh = egui::Mesh::default();
+    for &(x, y) in curve {
+        mesh.colored_vertex(c.pos(x, y), paint::alpha(theme::CYAN, 0.18));
+        mesh.colored_vertex(c.pos(x, base), Color32::TRANSPARENT);
+    }
+    for i in 0..curve.len().saturating_sub(1) {
+        let n = i as u32 * 2;
+        mesh.add_triangle(n, n + 1, n + 2);
+        mesh.add_triangle(n + 1, n + 3, n + 2);
+    }
+    c.painter.add(egui::Shape::mesh(mesh));
+}
+
+/// 蒲福风级（风速 km/h）。
+fn beaufort(kmh: f32) -> u8 {
+    match kmh {
+        v if v < 1.0 => 0,
+        v if v < 6.0 => 1,
+        v if v < 12.0 => 2,
+        v if v < 20.0 => 3,
+        v if v < 29.0 => 4,
+        v if v < 39.0 => 5,
+        v if v < 50.0 => 6,
+        v if v < 62.0 => 7,
+        v if v < 75.0 => 8,
+        v if v < 89.0 => 9,
+        v if v < 103.0 => 10,
+        v if v < 118.0 => 11,
+        _ => 12,
+    }
+}
+
+/// 风向箭头：`towards` 是风吹去的方向（度，0 = 北），屏幕坐标顺时针。
+fn wind_arrow(c: &Card, x: f32, y: f32, towards: f32) {
+    let angle = towards.to_radians();
+    let (dx, dy) = (angle.sin(), -angle.cos());
+    let tip = (x + dx * 4.4, y + dy * 4.4);
+    c.seg((x - dx * 4.4, y - dy * 4.4), tip, 1.25, theme::GRAY);
+    // 箭头两翼合成一条折线，转折处连续，不会像两根短线那样断开。
+    let mut head = [(0.0, 0.0); 2];
+    for (side, slot) in [-1.0_f32, 1.0].into_iter().zip(head.iter_mut()) {
+        let turn = 0.58 * side;
+        let (hx, hy) = (-dx * turn.cos() + dy * turn.sin(), -dx * turn.sin() - dy * turn.cos());
+        *slot = (tip.0 + hx * 3.0, tip.1 + hy * 3.0);
+    }
+    c.path(&[head[0], tip, head[1]], 1.25, theme::GRAY);
 }
 
 // ---------- 天气视图 ----------
@@ -1016,7 +1077,7 @@ impl App {
         }
         if mix>0.0 {
             let solar=c.faded(mix.powi(2)).scaled(209.5,128.0,0.96+0.04*mix).ghost();
-            paint_sun_times(&solar,&snapshot,weather_now(env),t,if self.weather.solar_open{slide}else{1.0});
+            paint_hourly(&solar,&snapshot,t,if self.weather.solar_open{slide}else{1.0});
         }
         if let Some((x,y,at))=self.weather.tap {
             let k=(env.t-at) as f32/TAP_FX;
