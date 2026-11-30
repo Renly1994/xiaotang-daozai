@@ -201,14 +201,54 @@ fn weather_today_opens_solar_details_and_returns_to_forecast(){
     h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"杭州".into(),temp:19.0,sunrise:Some("06:52".into()),sunset:Some("17:21".into()),sun_times:None,..Default::default()});
     h.app.show_page(8);h.hover(H::local(250.0,65.0),1.0);h.click(H::local(100.0,75.0));h.hover(H::local(100.0,75.0),0.3);
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains("返回天气"))),"点击当天区域后应进入日出日落视图");
-    for phrase in ["日出","日落","06:52","17:21","日照进度待更新"] {
-        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains(phrase))),"旧缓存日照视图缺少 {phrase}");
+    for phrase in ["日出","日落","06:52","17:21","逐小时预报待更新"] {
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains(phrase))),"24 小时视图缺少 {phrase}");
     }
     assert!(!h.app.weather.loading,"浏览日照视图不应额外发起网络请求");
     h.click(H::local(80.0,44.0));
     assert!(!h.app.weather.solar_open);
     h.hover(H::local(80.0,44.0),0.3);
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="日出 06:52")),"返回后应显示天气视图的日照入口");
+}
+
+#[test]
+fn weather_hourly_details_lay_out_twelve_columns_without_clipping(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let now=chrono::Utc::now().timestamp();
+    let hour0=now.div_euclid(3600)*3600;
+    let mut h=H::new();h.app.settings.pet=false;
+    let hours:Vec<crate::weather::Hour>=(0..12).map(|i|crate::weather::Hour{
+        time:hour0+i*3600,
+        temp:19.5-i as f32*0.6,
+        rain:(i*8) as u32,
+        wind:Some(9.0+i as f32*2.0),
+        wind_dir:Some(((200+i*12)%360) as u16),
+    }).collect();
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"杭州".into(),temp:19.0,
+        sunrise:Some("06:52".into()),sunset:Some("17:21".into()),hourly:hours,at:now,
+        sun_days:vec![crate::weather::SunTimes{day_start:hour0-12*3600,day_end:hour0+12*3600,
+            sunrise:hour0-3*3600,sunset:hour0+2*3600,timezone:"Asia/Shanghai".into()}],..Default::default()});
+    h.app.weather.solar_open=true;h.app.weather.solar_at=-5.0;
+    h.app.show_page(8);
+    for _ in 0..60 {
+        h.t+=1.0/60.0;
+        let cursor=H::local(180.0,185.0);
+        let env=Env{t:h.t,clock:"09:41:00".into(),today:"2026-11-26".into(),date:"11月26日".into(),cursor:Some(cursor),bt_ready:true,..Default::default()};
+        let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(crate::app::CANVAS_W,WIN_H))),time:Some(h.t),focused:true,
+            events:vec![egui::Event::PointerMoved(cursor)],..Default::default()};
+        h.shapes=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx,|ui|{
+            h.app.frame(ui,Rect::from_min_size(ui.max_rect().min,Vec2::new(WIN_W,WIN_H)),&env);
+        });}).shapes;
+    }
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="现在")),"第一列应标为「现在」");
+    for i in 1..12 {
+        let label=crate::weather::clock(hour0+i*3600);
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label)),"12 小时视图缺少 {label}");
+    }
+    let sunset=format!("日落 {}",crate::weather::clock(hour0+2*3600));
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==sunset)),"窗口内的日落应标注在曲线下方");
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().ends_with('级'))),"风向行应显示风级");
+    for s in &h.shapes {if let egui::Shape::Text(t)=&s.shape {assert!(s.clip_rect.contains_rect(t.visual_bounding_rect()),"文字不应裁切：{}",t.galley.text());}}
 }
 
 #[test]
@@ -259,8 +299,8 @@ fn weather_solar_view_preserves_readable_times_across_skins_and_scales(){
                 h.app.frame(ui,Rect::from_min_size(ui.max_rect().min,Vec2::new(WIN_W,WIN_H)),&env);
             });}).shapes;
         }
-        for phrase in ["返回天气","距离日落","07:40","白昼中点","12:06","06:52","17:21","白昼 10小时29分"] {
-            assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains(phrase))),"{skin:?} / {scale} 日照视图缺少 {phrase}");
+        for phrase in ["返回天气","未来 12 小时","日出","日落","06:52","17:21","逐小时预报待更新"] {
+            assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains(phrase))),"{skin:?} / {scale} 12 小时视图缺少 {phrase}");
         }
         for s in &h.shapes {if let egui::Shape::Text(t)=&s.shape {assert!(s.clip_rect.contains_rect(t.visual_bounding_rect()),"日照文字不应裁切：{}",t.galley.text());}}
     }}
@@ -270,8 +310,17 @@ fn weather_solar_view_preserves_readable_times_across_skins_and_scales(){
 #[ignore="按需导出七日预报、日照和两侧常驻天气的实际画面"]
 fn weather_foundation_preview(){
     use crate::model::{Dock,Skin};
+    use chrono::TimeZone;
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_WEATHER_PREVIEW_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
+    // 12 小时详情需要逐小时数据：从当前整点起取 14 个点（parse 会截到 12 个）。
+    let zone=chrono_tz::Tz::Asia__Shanghai;
+    let hour0=chrono::Utc::now().timestamp().div_euclid(3600)*3600;
+    let times:Vec<String>=(0..14).map(|i|zone.timestamp_opt(hour0+i*3600,0).unwrap().format("%Y-%m-%dT%H:%M").to_string()).collect();
+    let temps=[19.0,18.0,17.0,16.0,16.0,15.0,15.0,14.0,14.0,15.0,17.0,19.0,21.0,22.0];
+    let rains=[0,0,10,20,30,40,35,25,15,10,5,0,0,0];
+    let winds=[12.0,12.0,10.0,9.0,8.0,8.0,7.0,7.0,6.0,8.0,10.0,12.0,14.0,15.0];
+    let dirs=[200,210,220,230,240,250,260,270,280,290,300,310,320,330];
     for (name,dock,solar,clock,skin) in [
         ("weather-week",Dock::Top,false,"14:08:00",Skin::ALL[0]),
         ("weather-sun",Dock::Top,true,"14:08:00",Skin::ALL[0]),
@@ -287,6 +336,7 @@ fn weather_foundation_preview(){
         let mut h=H::new();h.app.settings.dock=dock;h.app.settings.skin=skin;h.app.settings.pet=false;
         let mut snapshot=crate::weather::parse("杭州",&serde_json::json!({"timezone":"Asia/Shanghai",
             "current":{"temperature_2m":19,"apparent_temperature":18,"relative_humidity_2m":58,"wind_speed_10m":12,"weather_code":2,"is_day":1},
+            "hourly":{"time":times,"temperature_2m":temps,"precipitation_probability":rains,"wind_speed_10m":winds,"wind_direction_10m":dirs},
             "daily":{"time":["2026-11-11","2026-11-12","2026-11-13","2026-11-14","2026-11-15","2026-11-16","2026-11-17"],
                 "weather_code":[2,0,3,61,80,2,0],"temperature_2m_max":[23,24,22,19,18,20,22],"temperature_2m_min":[15,16,14,13,12,12,14],
                 "precipitation_probability_max":[10,0,20,70,55,10,0],"sunrise":["2026-11-11T06:52"],"sunset":["2026-11-11T17:21"]}})).unwrap();
