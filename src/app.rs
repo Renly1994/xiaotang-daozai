@@ -46,6 +46,7 @@ pub const PERFORMANCE_PAGE: usize = 9;
 pub const BLUETOOTH_PAGE: usize = 10;
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
+pub(crate) const TODO_H: f32 = 216.0; // 待办页：左月历(6行至y176)+底部同步状态(至y207)，同月历页高
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
 pub const BAR_H: f32 = 30.0; // 收起药丸高
 pub(crate) const HUD_W: f32 = 260.0;
@@ -851,6 +852,11 @@ pub struct App {
     pub(crate) todos: model::TodoList,
     pub(crate) water: model::Water,
     pub(crate) shelf: model::Shelf,
+    /// 滴答同步句柄：工作线程由 main.rs 启动；这里只下发快照、收事件并应用到待办。
+    pub(crate) dida: crate::dida_sync::Service,
+    /// 设置页「滴答同步」的 API 口令草稿与明文显示开关。
+    pub(crate) dida_token_draft: String,
+    pub(crate) dida_token_show: bool,
 
     // 形变
     pub(crate) w: Spring,
@@ -960,6 +966,16 @@ pub struct App {
     pub(crate) buf: String,
     pub(crate) todo_input_focused: bool,
     pub(crate) todo_pop: Spring,
+    /// 待办日历视图选中的日期（YYYY-MM-DD；空 = 首次渲染取今天）。6.6 需求 3。
+    pub(crate) todo_day: String,
+    /// 清单模式选中的滴答清单 projectId；None = 日历视图。6.6 需求 3。
+    pub(crate) todo_project: Option<String>,
+    /// 「其他清单」下拉是否展开。
+    pub(crate) todo_lists_open: bool,
+    /// 月历浮层是否展开（与「其他清单」互斥）。
+    pub(crate) todo_calendar_open: bool,
+    /// 「其他清单」下拉的滚动起点（B7）。
+    pub(crate) todo_lists_first: usize,
 
     // 音乐
     pub(crate) ly: LyricsState,
@@ -1027,6 +1043,8 @@ pub struct App {
     pub(crate) t: f64,
     pub(crate) dt: f32,
     pub(crate) today: String,
+    /// 应用环境时钟（HH:MM:SS，与 today 同源）：同步给任务提醒选择器做「不早于今天/晚于此刻」判断。
+    pub(crate) clock: String,
     pub(crate) current_hour: usize,
     pub(crate) cursor_local: Option<Pos2>,
     started: bool,
@@ -1133,6 +1151,9 @@ impl App {
             todos: model::TodoList::load(),
             water: model::Water::default(),
             shelf: model::Shelf::load(),
+            dida: crate::dida_sync::Service::load(),
+            dida_token_draft: String::new(),
+            dida_token_show: false,
             w: Spring::new(bw, CLOSE.0, CLOSE.1),
             h: Spring::new(bh, CLOSE.0, CLOSE.1),
             page_height: Spring::new(PH, OPEN_H.0, OPEN_H.1),
@@ -1216,6 +1237,11 @@ impl App {
             editing: None,
             buf: String::new(),
             todo_pop: Spring::new(0.0, 500.0, 0.45),
+            todo_day: String::new(),
+            todo_project: None,
+            todo_lists_open: false,
+            todo_calendar_open: false,
+            todo_lists_first: 0,
             ly: LyricsState::default(),
             ly_worker: None,
             show_lyrics: initial_lyrics,
@@ -1242,7 +1268,7 @@ impl App {
             last_t: None,
             t: 0.0,
             dt: 0.0,
-            today: String::new(), current_hour: 0,
+            today: String::new(), clock: String::new(), current_hour: 0,
             cursor_local: None,
             started: false,
             volume_ui: None,
@@ -1291,6 +1317,74 @@ impl App {
     pub fn say(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), self.t));
         self.toast_below = false;
+    }
+
+    /// 应用工作线程回传的同步指令（INV-7：Remove 只做物理删除，绝不走 toggle/完成标记）。
+    pub(crate) fn apply_sync_op(&mut self, op: crate::dida_sync::ApplyOp) {
+        match op {
+            crate::dida_sync::ApplyOp::Upsert { local_id, title, due, project_id, create_if_missing, .. } => {
+                let created = match self.todos.items.iter_mut().find(|item| item.id == local_id) {
+                    Some(item) => {
+                        crate::dida_sync::apply_remote_to_local(item, &title, &due);
+                        item.project_id = Some(project_id);
+                        false
+                    }
+                    None => {
+                        if !create_if_missing {
+                            return; // D4：更新分支在途删除的本地项不得重建。
+                        }
+                        // 滴答侧新建：按工作线程预分配的 local_id 落本地。
+                        let mut item = model::TodoItem::new(title.as_str());
+                        item.id = local_id;
+                        item.project_id = Some(project_id);
+                        item.due = due;
+                        self.todo_pop.vel += 6.0;
+                        self.todos.items.insert(0, item);
+                        true
+                    }
+                };
+                self.todos.save();
+                if created {
+                    // B1：本地新建落盘后，工作线程才允许落盘映射。
+                    self.dida.apply_done(local_id);
+                }
+            }
+            crate::dida_sync::ApplyOp::Remove { local_id } => {
+                // 需求 7：物理删除本地任务，不进已完成区、完成计数不随之增加。
+                if let Some(index) = self.todos.items.iter().position(|item| item.id == local_id) {
+                    if let Some(editing) = self.editing.as_mut() {
+                        if index < *editing {
+                            *editing -= 1;
+                        } else if index == *editing {
+                            // D3：正在行内编辑的条目被同步移除时取消编辑，避免编辑下标悬空。
+                            self.editing = None;
+                            self.buf.clear();
+                            self.todo_input_focused = false;
+                        }
+                    }
+                    // B2：删除后其后的对话框下标整体前移，避免指向错行。
+                    if self.task_dialog.as_ref().is_some_and(|d| d.index == index) {
+                        self.task_dialog = None;
+                    } else if let Some(d) = self.task_dialog.as_mut() {
+                        if d.index > index {
+                            d.index -= 1;
+                        }
+                    }
+                    self.todos.items.remove(index);
+                    self.todo_first = self.todo_first.min(self.todo_scroll_max());
+                    self.todos.save();
+                }
+                // D2：本地删除已落盘后，工作线程才允许落盘映射。
+                self.dida.apply_done(local_id);
+            }
+            crate::dida_sync::ApplyOp::Bound { local_id, project_id } => {
+                // §5.3-4：本地新建 POST 成功后回写所属清单，清单模式可见。
+                if let Some(item) = self.todos.items.iter_mut().find(|item| item.id == local_id) {
+                    item.project_id = Some(project_id);
+                    self.todos.save();
+                }
+            }
+        }
     }
 
     pub fn messenger_unavailable(&mut self, message: impl Into<String>) {
@@ -1847,10 +1941,19 @@ impl App {
         self.system_idle.unwrap_or(self.t - self.last_input)
     }
 
+    /// 启动滴答同步后台线程（7.5 由外壳在启动时调用；网络请求不进入 UI 线程）。
+    pub fn start_dida(&mut self) {
+        self.dida.spawn();
+    }
+
     pub fn show_page(&mut self,page:usize) {
         if !self.module_on(page) {
             self.open_page_settings(page);
             return;
+        }
+        // 需求 3：窗口（页面）打开时拉一次。
+        if page == TODO_PAGE {
+            self.dida.request_round();
         }
         self.notice=None;
         self.go(page,1.0);
@@ -2409,7 +2512,7 @@ impl App {
             }
             if self.page==TODO_PAGE && self.plugins.has_card(){return PH+46.0;}
         }
-        if self.page==PERFORMANCE_PAGE {crate::performance_ui::PAGE_H}else if self.page==BLUETOOTH_PAGE {194.0}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
+        if self.page==PERFORMANCE_PAGE {crate::performance_ui::PAGE_H}else if self.page==BLUETOOTH_PAGE {194.0}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==TODO_PAGE {TODO_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
     }
 
     // ---------------------------------------------------------------
@@ -2482,6 +2585,22 @@ impl App {
         let plugin_notice_detail = self.plugin_notice_detail_open();
         #[cfg(not(windows))]
         let plugin_notice_detail = false;
+        // 滴答同步（W-3）：网络在工作线程，UI 只按 20–30 秒节奏下发快照并应用回传事件。
+        self.dida.maybe_round(&self.todos, &env.today, self.t);
+        let sync_events = self.dida.poll();
+        if !sync_events.is_empty() {
+            for event in sync_events {
+                match event {
+                    crate::dida_sync::Event::Apply(op) => self.apply_sync_op(op),
+                    crate::dida_sync::Event::State(_) => {}
+                    crate::dida_sync::Event::Notice(message) => self.say(message),
+                    // poll 已把 DirtyBack 并入本地 dirty，不会到达这里。
+                    crate::dida_sync::Event::DirtyBack(_) => {}
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(crate::dida_sync::ROUND_INTERVAL));
         let hud_active=self.notice.clone();
         if hud_active.as_ref().map(|a|&a.title)!=self.hud_notice.as_ref().map(|a|&a.title)||hud_active.is_none(){self.notice_details=false;}
         if let Some(a)=&hud_active {self.hud_notice=Some(a.clone());}
@@ -2724,10 +2843,17 @@ impl App {
                         let performance_max=if performance_list {self.performance_list_max()}else{0};
                         let clipboard_tab=self.page==3 && self.shelf_tab==1;
                         let clipboard_body=clipboard_tab && Rect::from_min_max(Pos2::new(42.0,31.0),Pos2::new(377.0,124.0)).contains(cursor);
+                        // B7：「其他清单」下拉展开时优先在其面板内滚动清单。
+                        let todo_lists_max=self.dida.status.projects.len().saturating_sub(crate::pages::TODO_LISTS_VISIBLE);
+                        let todo_max=self.todo_scroll_max();
                         let list=match self.page {
                             CALENDAR_PAGE=>self.calendar_scroll(cursor,env),
-                            4 if Rect::from_min_max(Pos2::new(196.0,31.0),Pos2::new(377.0,124.0)).contains(cursor)
-                                =>Some((&mut self.todo_first,self.todos.items.len().saturating_sub(3))),
+                            4 if self.todo_lists_open && todo_lists_max>0
+                                && Rect::from_min_max(Pos2::new(223.0,59.0),Pos2::new(383.0,195.0)).contains(cursor)
+                                =>Some((&mut self.todo_lists_first,todo_lists_max)),
+                            4 if !self.todo_calendar_open
+                                && Rect::from_min_max(Pos2::new(36.0,88.0),Pos2::new(383.0,198.0)).contains(cursor)
+                                =>Some((&mut self.todo_first,todo_max)),
                             3 if clipboard_body
                                 =>Some((&mut self.clip_first,self.clipboard.lock().items.len().saturating_sub(crate::pages::CLIP_ROWS))),
                             3 if !clipboard_tab && Rect::from_min_max(Pos2::new(36.0,28.0),Pos2::new(383.0,128.0)).contains(cursor)
@@ -4684,6 +4810,7 @@ impl App {
         });
         if seek_done {self.music_seek_ui=None;}
         if self.music_restart_at.is_some_and(|at|self.t>=at+1.5){self.music_restart_at=None;}
+        self.clock = env.clock.clone();
         if env.today != self.today {
             self.today = env.today.clone();
             self.water = model::Water::load(&env.today);
@@ -5044,10 +5171,14 @@ impl App {
         let first_focus=!self.todo_input_focused;
         self.buf=buf;
         let lost_window=ui.input(|i|i.events.iter().any(|event|matches!(event,egui::Event::WindowFocused(false))));
-        if !first_focus && !ui.ctx().viewport(|viewport|viewport.ime_owns_keys) && self.adding && self.buf.trim().is_empty() && (resp.clicked_elsewhere() || lost_window) {
-            resp.surrender_focus();
-            self.cancel_edit();
-            return;
+        if !first_focus && !ui.ctx().viewport(|viewport|viewport.ime_owns_keys) && self.adding && self.buf.trim().is_empty() {
+            // 空白草稿：在输入框之外的任何位置按下（或失焦）都退出，不依赖 egui 的点击/焦点交接时序。
+            let pressed_outside = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released()) && !resp.hovered();
+            if pressed_outside || lost_window {
+                resp.surrender_focus();
+                self.cancel_edit();
+                return;
+            }
         }
         if first_focus {
             self.todo_input_focused=true;
@@ -5058,20 +5189,41 @@ impl App {
         if submit {
             let text = self.buf.trim().to_string();
             let mut added=false;
+            let mut reminder_seed:Option<String>=None;
             if let Some(i) = self.editing {
                 if !text.is_empty() && i < self.todos.items.len() {
                     self.todos.items[i].text = text;
                     self.todos.save();
+                    self.dida.mark_dirty(self.todos.items[i].id, self.t);
                 }
             } else if !text.is_empty() {
                 self.todo_first = 0;
-                self.todos.items.insert(0, model::TodoItem::new(text));
+                let mut item = model::TodoItem::new(text);
+                // 6.6 需求 3：清单模式下新建落当前清单。
+                // 日历模式下不再替用户写死截止时间（原先会直接落「选中日 09:00」并立刻同步到滴答，
+                // 用户还没设时间滴答就已经有时间，且 `todo_day` 是粘性状态，翻过月历就会落到看不见的日期）。
+                // 选中日只作为时间轮初值，按「完成」才写盘并二次同步；按「取消/暂不提醒」保持无时间。
+                if let Some(project) = self.todo_project.clone() {
+                    item.project_id = Some(project);
+                }
+                let seed = if self.todo_project.is_none()
+                    && !self.todo_day.is_empty()
+                    && self.todo_day != self.today
+                {
+                    Some(format!("{} 09:00", self.todo_day))
+                } else {
+                    None
+                };
+                let id = item.id;
+                self.todos.items.insert(0, item);
                 self.todos.save();
+                self.dida.mark_dirty(id, self.t);
                 self.todo_pop.vel += 6.0;
                 added=true;
+                reminder_seed=seed;
             }
             self.cancel_edit();
-            if added {self.open_task_reminder(0);}
+            if added {self.open_task_reminder_at(0,reminder_seed);}
         }
     }
 }

@@ -745,6 +745,10 @@ impl Settings {
 
 #[derive(Clone, Debug, Default)]
 pub struct TodoItem {
+    /// 稳定本地 ID：todo.txt 持久化，是滴答同步映射表的锚点（不随 Vec 下标漂移）。
+    pub id: u64,
+    /// 所属滴答清单 projectId；未绑定（新建未上传/上传失败）为 None。
+    pub project_id: Option<String>,
     pub text: String,
     /// 一次性待办：完成日期；每周重复：最近一次完成的日期（只算当天）。YYYY-MM-DD
     pub done_on: Option<String>,
@@ -801,9 +805,25 @@ pub fn repeat_tag(mask: u8) -> String {
     }
 }
 
+/// 稳定本地待办 ID 分配器：进程内单调递增，起点取当前毫秒时间戳，
+/// 保证不同启动批次之间不重复。滴答同步工作线程为「远端新建」分配本地 ID 时共用它。
+pub(crate) fn next_todo_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if NEXT.load(Ordering::Relaxed) == 0 {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1)
+            .max(1);
+        let _ = NEXT.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl TodoItem {
     pub fn new(text: impl Into<String>) -> Self {
-        Self { text: text.into(), ..Self::default() }
+        Self { id: next_todo_id(), text: text.into(), ..Self::default() }
     }
 
     pub fn is_repeating(&self) -> bool { self.repeat & REPEAT_ALL != 0 }
@@ -845,6 +865,41 @@ impl TodoItem {
     }
 }
 
+/// 该行是否为「旧格式 / 中间格式 / 纯文本」行：只有 `t<repeat>` 首段是本轮新格式。
+/// D6：新格式用独立首段标记，不再依赖「第三段是数字」判定，避免与旧格式互认。
+fn legacy_todo_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !trimmed.contains('|') {
+        return true;
+    }
+    let head = trimmed.split('|').next().unwrap_or("");
+    head.strip_prefix('t').and_then(|bits| bits.parse::<u8>().ok()).is_none()
+}
+
+/// 第一轮中间格式的 id 段判定（A4-②）：10 位以上纯数字且非 0，视为毫秒时间戳 id。
+fn mid_format_id(text: &str) -> Option<u64> {
+    let digits = text.trim();
+    if digits.len() < 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|id| *id != 0)
+}
+
+/// 拆分 `@due:…|提醒|正文` 三段式尾巴；无 `@due:` 前缀时整段当正文。
+fn parse_todo_tail(raw: &str) -> (Option<String>, String, String) {
+    if let Some(rest) = raw.strip_prefix("@due:") {
+        let mut fields = rest.splitn(3, '|');
+        let due = fields.next().unwrap_or("").to_string();
+        let reminded = fields.next().unwrap_or("0").to_string();
+        (Some(due), reminded, fields.next().unwrap_or("").to_string())
+    } else {
+        (None, "0".to_string(), raw.to_string())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TodoList {
     pub items: Vec<TodoItem>,
@@ -852,44 +907,95 @@ pub struct TodoList {
 
 impl TodoList {
     pub fn load() -> Self {
-        fs::read_to_string(config_dir().join("todo.txt")).map(|text| Self::parse(&text)).unwrap_or_default()
+        let path = config_dir().join("todo.txt");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let list = Self::parse(&text);
+        if text.lines().any(legacy_todo_line) {
+            // A4-①：格式升级回写前，先把原文件字节原样备份为同目录 todo.txt.bak，
+            // 便于回滚到 v0.6.66（备份失败时照常升级，不阻塞启动）。
+            if !text.is_empty() {
+                let _ = atomic_write(&path.with_file_name("todo.txt.bak"), text.as_bytes());
+            }
+            // 旧格式行（或 id 缺失行）：回写带稳定 id 的新格式，映射表锚点跨重启不漂移。
+            list.save();
+        }
+        list
     }
 
     pub fn parse(text: &str) -> Self {
         let mut list = Self::default();
-        {
-            for line in text.lines() {
-                if line.trim().is_empty() {
-                    continue;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            // 纯文本行（无分隔符）：视为未完成待办，自动分配新 id。
+            if !line.contains('|') {
+                list.items.push(TodoItem::new(line));
+                continue;
+            }
+            let (head, rest) = line.split_once('|').unwrap();
+            // 本轮新格式（D6 独立首段标记）：t<repeat>|<完成日期或->|<id>|<project>|@due:…|提醒|正文
+            if let Some(repeat) = head.strip_prefix('t').and_then(|bits| bits.parse::<u8>().ok()).map(|r| r & REPEAT_ALL) {
+                let mut fields = rest.splitn(4, '|');
+                let when = fields.next().unwrap_or("-");
+                let third = fields.next().unwrap_or("");
+                let fourth = fields.next().unwrap_or("");
+                let raw = fields.next().unwrap_or("");
+                let mut id = third.trim().parse::<u64>().unwrap_or(0);
+                if id == 0 {
+                    id = next_todo_id();
                 }
-                // 格式：<x 或 o>|<完成日期或 ->|正文；也接受纯文本行（视为未完成）
-                if !line.contains('|') {
-                    list.items.push(TodoItem::new(line.trim()));
-                    continue;
-                }
-                // 每周重复的标记写成 `r<星期位>`（旧版本读到会当作未完成的普通待办）。
-                let mut parts = line.splitn(3, '|');
-                let flag = parts.next().unwrap_or("o");
-                let when = parts.next().unwrap_or("-");
-                let raw = parts.next().unwrap_or("").trim();
-                let repeat = flag.strip_prefix('r').and_then(|bits| bits.parse::<u8>().ok()).unwrap_or(0) & REPEAT_ALL;
-                let (due, reminded_field, text) = if let Some(rest) = raw.strip_prefix("@due:") {
-                    let mut fields = rest.splitn(3, '|');
-                    let due = fields.next().unwrap_or("").to_string();
-                    let reminded = fields.next().unwrap_or("0").to_string();
-                    (Some(due), reminded, fields.next().unwrap_or("").to_string())
-                } else { (None, "0".to_string(), raw.to_string()) };
+                let project_id = (!fourth.trim().is_empty()).then(|| fourth.trim().to_string());
+                let (due, reminded_field, text) = parse_todo_tail(raw);
                 if text.is_empty() {
                     continue;
                 }
-                let done = (flag == "x" || repeat != 0) && when != "-";
                 list.items.push(TodoItem {
-                    text, due, repeat,
+                    id,
+                    project_id,
+                    text,
+                    due,
+                    repeat,
                     reminded: repeat == 0 && reminded_field == "1",
                     reminded_on: (repeat != 0 && reminded_field.len() == 10).then_some(reminded_field),
-                    done_on: done.then(|| when.to_string()),
+                    done_on: (when != "-").then(|| when.to_string()),
                 });
+                continue;
             }
+            // 旧格式（v0.6.66）：<o|x|r<bits>>|<完成日期或->|正文
+            // 第一轮中间格式：<o|x|r<bits>>|<完成日期或->|<id>|<project>|正文
+            // 两者靠「剩余首段是否为非 0 数字」区分；解析出的中间格式行会在 save 时升级为本轮格式。
+            let (when, raw_rest) = rest.split_once('|').unwrap_or((rest, ""));
+            let (mut id, project_id, raw) = match raw_rest.split_once('|') {
+                // A4-②：只有 id 段是 10 位以上毫秒时间戳时才按中间格式解析，
+                // 避免旧格式「数字|正文」行被误判吞掉开头数字。
+                Some((id_part, tail)) if mid_format_id(id_part).is_some() => {
+                    let (project, raw) = tail.split_once('|').map(|(p, r)| (p, r)).unwrap_or_else(|| ("", tail));
+                    (mid_format_id(id_part).unwrap_or(0), (!project.trim().is_empty()).then(|| project.trim().to_string()), raw.to_string())
+                }
+                _ => (0, None, raw_rest.to_string()),
+            };
+            if id == 0 {
+                id = next_todo_id();
+            }
+            // 每周重复的标记写成 `r<星期位>`（旧版本读到会当作未完成的普通待办）。
+            let repeat = head.strip_prefix('r').and_then(|bits| bits.parse::<u8>().ok()).unwrap_or(0) & REPEAT_ALL;
+            let (due, reminded_field, text) = parse_todo_tail(&raw);
+            if text.is_empty() {
+                continue;
+            }
+            let done = (head == "x" || repeat != 0) && when != "-";
+            list.items.push(TodoItem {
+                id,
+                project_id,
+                text,
+                due,
+                repeat,
+                reminded: repeat == 0 && reminded_field == "1",
+                reminded_on: (repeat != 0 && reminded_field.len() == 10).then_some(reminded_field),
+                done_on: done.then(|| when.to_string()),
+            });
         }
         list
     }
@@ -908,16 +1014,14 @@ impl TodoList {
             .items
             .iter()
             .map(|i| {
-                let state = if i.is_repeating() {
-                    format!("r{}|{}", i.repeat & REPEAT_ALL, i.done_on.as_deref().unwrap_or("-"))
-                } else {
-                    i.done_on.as_ref().map(|d| format!("x|{d}")).unwrap_or_else(|| "o|-".into())
-                };
                 let text = i.text.replace(['\n', '\r'], " ");
                 let reminded = if i.is_repeating() { i.reminded_on.clone().unwrap_or_else(|| "0".into()) } else { (i.reminded as u8).to_string() };
+                let id = i.id.to_string();
+                let project = i.project_id.as_deref().unwrap_or("");
+                let when = i.done_on.as_deref().unwrap_or("-");
                 match &i.due {
-                    Some(due) => format!("{state}|@due:{due}|{reminded}|{text}\n"),
-                    None => format!("{state}|{text}\n"),
+                    Some(due) => format!("t{}|{when}|{id}|{project}|@due:{due}|{reminded}|{text}\n", i.repeat & REPEAT_ALL),
+                    None => format!("t{}|{when}|{id}|{project}|{text}\n", i.repeat & REPEAT_ALL),
                 }
             })
             .collect()
