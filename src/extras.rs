@@ -2775,28 +2775,28 @@ impl App {
                         ui.add_enabled_ui(on,|ui|{
                             settings_label(ui,crate::tr!("歌词", "Lyrics"));
                             settings_card(ui,|ui|{
-                                setting_row(ui,"岛上歌词","播放时收起的岛显示当前句，其他常驻图标按下方开关隐藏；无同步歌词时显示封面和歌名",&mut self.settings.island_lyrics);
+                                setting_row(ui,crate::tr!("岛上歌词", "Lyrics on the Island"),crate::tr!("播放时收起的岛显示当前句，其他常驻图标按下方开关隐藏；无同步歌词时显示封面和歌名", "Show the current lyric while collapsed; other resident icons follow the switches below. Without synced lyrics, artwork and the track title are shown."),&mut self.settings.island_lyrics);
                                 if self.settings.island_lyrics {
                                     ui.separator();
-                                    settings_label(ui,"歌词时保留的常驻图标");
-                                    settings_hint(ui,"关闭的图标在歌词播放时隐藏、把空间让给歌词条，播放结束后恢复。");
+                                    settings_label(ui,crate::tr!("歌词时保留的常驻图标", "Resident icons kept during lyrics"));
+                                    settings_hint(ui,crate::tr!("关闭的图标在歌词播放时隐藏、把空间让给歌词条，播放结束后恢复。", "Disabled icons hide while lyrics play to make room for the lyric bar, and return when playback ends."));
                                     let mut hide=self.settings.island_lyrics_hide.clone();
                                     hide.resize(crate::model::LYRIC_HIDE_ICONS.len(),true);
                                     for (index,(name,_)) in crate::model::LYRIC_HIDE_ICONS.iter().enumerate() {
                                         let mut kept=!hide[index];
-                                        setting_row(ui,name,&format!("显示{name}"),&mut kept);
+                                        setting_row(ui,name,&crate::tr!("显示{}", "Show {}"; name),&mut kept);
                                         if kept==hide[index] {
                                             hide[index]=!kept;
                                         }
                                     }
                                     if hide!=self.settings.island_lyrics_hide {self.settings.island_lyrics_hide=hide;self.settings.save();}
                                     ui.separator();
-                                    settings_label(ui,"歌词胶囊的显示顺序");
-                                    settings_hint(ui,"列表从上到下对应胶囊上从左到右；用箭头移动，「歌词」也可以排到图标之间。");
+                                    settings_label(ui,crate::tr!("歌词胶囊的显示顺序", "Lyric pill order"));
+                                    settings_hint(ui,crate::tr!("列表从上到下对应胶囊上从左到右；用箭头移动，「歌词」也可以排到图标之间。", "The list runs left to right on the pill; move rows with the arrows. \"Lyrics\" can also sit between icons."));
                                     let mut order=self.island_lyrics_order_items();
                                     let mut movement=None;
                                     for index in 0..order.len() {
-                                        let name=if order[index]==crate::model::LYRIC_ORDER_LYRIC{"歌词".to_string()}
+                                        let name=if order[index]==crate::model::LYRIC_ORDER_LYRIC{crate::tr!("歌词", "Lyrics").to_string()}
                                             else {crate::model::LYRIC_HIDE_ICONS.iter()
                                                 .find(|(_,slots)|slots.first()==Some(&order[index]))
                                                 .map(|(name,_)|(*name).to_string()).unwrap_or_default()};
@@ -2814,7 +2814,7 @@ impl App {
                                         self.settings.island_lyrics_order=order;
                                         self.settings.save();
                                     }
-                                    if !self.settings.island_lyrics_order.is_empty() && ui.small_button("恢复默认顺序").clicked() {
+                                    if !self.settings.island_lyrics_order.is_empty() && ui.small_button(crate::tr!("恢复默认顺序", "Restore default order")).clicked() {
                                         self.settings.island_lyrics_order.clear();self.settings.save();
                                     }
                                 }

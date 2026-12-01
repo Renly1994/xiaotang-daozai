@@ -2248,8 +2248,8 @@ impl App {
         let title=lyrics.is_none();
         let text=if let Some((_,line))=current {line.to_owned()}
             else if let Some(lyrics)=lyrics {
-                if lyrics.index_at(self.lyric_position()).is_none() {"前奏".to_owned()}
-                else {"间奏".to_owned()}
+                if lyrics.index_at(self.lyric_position()).is_none() {crate::tr!("前奏", "Intro").to_owned()}
+                else {crate::tr!("间奏", "Interlude").to_owned()}
             } else {self.media.title.trim().to_owned()};
         let current=current.map(|(index,_)|index);
         let ink=if current.is_some()||title{theme::WHITE}else{theme::GRAY};
