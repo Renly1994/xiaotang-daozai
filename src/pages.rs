@@ -40,8 +40,8 @@ fn cover_colors(title: &str) -> (Color32, Color32) {
 impl App {
     // ================= 音乐 =================
     pub(crate) fn page_music(&mut self, c: &Card, _env: &Env, cmds: &mut Vec<Cmd>) {
-        let np=self.media.clone();
-        let has=!np.title.is_empty();
+        let has=self.show_music();
+        let np=if has {self.media.clone()}else{Default::default()};
         let with_lyrics=has && self.show_lyrics;
         let glassy=self.glassy();
         let glass_gpu=c.live && self.glass_controls_ready();
@@ -49,7 +49,7 @@ impl App {
         let playing_t=ctx.animate_bool_with_time(egui::Id::new("np-playing"),np.playing,0.22);
         let art_size=if with_lyrics {44.0}else{62.0};
         let art_y=if with_lyrics {23.0}else{13.0};
-        if let Some((image,texture))=&self.music_artwork {
+        if let Some((image,texture))=self.music_artwork.as_ref().filter(|_|has) {
             let [w,h]=image.size;
             let (uw,vh)=if w>h {(h as f32/w as f32,1.0)}else{(1.0,w as f32/h as f32)};
             let uv=Rect::from_center_size(Pos2::new(0.5,0.5),egui::vec2(uw,vh));
@@ -108,7 +108,7 @@ impl App {
         let remaining=if has && np.duration<=0.0{"--:--".into()}else{format!("-{}",mmss((np.duration-position).max(0.0)))};
         c.text(right,time_y,&remaining,time_size,W::Regular,tc,H::Right);
         let (bh,_)=c.hover_t(&bar);
-        let bh=if has {bh}else{0.0};
+        let bh=if has && np.duration>0.0 {bh}else{0.0};
         let th=lerp(3.5,5.0,bh);
         if glassy && has {
             paint::glass_groove(c,bx,by-th/2.0,bw,th);
@@ -167,12 +167,13 @@ impl App {
         paint::play_pause(&play_card,211.0,y,if glassy {12.5}else{15.0},playing_t,ic);
         let (next,next_card)=btn(258.0,30.0,"m-next",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Next);
         paint::skip(&next_card,258.0,y,1.0,ic);
-        let (volume_button,volume_card)=btn(367.0,26.0,"m-volume",has&&self.music_volume_ui.is_some(),#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Volume);
-        let (volume,muted)=self.music_volume_ui.unwrap_or((0,false));
-        paint::speaker(&volume_card,367.0,y,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
-        let hint=if self.music_volume_ui.is_some(){crate::tr!("音乐应用音量 {volume}%{mute} · 点击展开 · 滚轮调节", "Music volume {volume}%{mute} · Click for controls · Scroll to adjust"; mute=if muted{crate::tr!("（已静音）", " (muted)")}else{""})}else{crate::tr!("暂无可调节的音乐音频会话", "No music session to adjust").into()};
+        let volume_available=has && self.music_volume_ui.is_some();
+        let (volume_button,volume_card)=btn(367.0,26.0,"m-volume",volume_available,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Volume);
+        let (volume,muted)=if volume_available {self.music_volume_ui.unwrap_or((0,false))}else{(0,false)};
+        paint::speaker(&volume_card,367.0,y,muted,if volume_available{ic}else{theme::GRAY});
+        let hint=if volume_available{crate::tr!("音乐应用音量 {volume}%{mute} · 点击展开 · 滚轮调节", "Music volume {volume}%{mute} · Click for controls · Scroll to adjust"; mute=if muted{crate::tr!("（已静音）", " (muted)")}else{""})}else{crate::tr!("暂无可调节的音乐音频会话", "No music session to adjust").into()};
         let volume_button=volume_button.on_hover_text(hint);
-        if c.live && has && self.music_volume_ui.is_some() {
+        if c.live && volume_available {
             if volume_button.clicked(){self.music_volume_open=!self.music_volume_open;}
             if volume_button.hovered(){
                     let delta=c.ui.ctx().input(|i|i.raw_scroll_delta.y);

@@ -68,7 +68,7 @@ mod platform {
         System::{Com::{CoCreateInstance,CoInitializeEx,CLSCTX_ALL,COINIT_MULTITHREADED},Threading::{OpenProcess,PROCESS_QUERY_LIMITED_INFORMATION}},
     }};
 
-    fn matches(pid:u32,source:&str)->bool {
+    pub(super) fn matches(pid:u32,source:&str)->bool {
         if source.eq_ignore_ascii_case("kwmusic.exe") && crate::smtc::player_process::image_is(pid,"KwService.exe"){return crate::smtc::kuwo::is_service(pid);}
         if let Some(exe)=super::executable(source){return crate::smtc::player_process::image_is(pid,&exe);}
         if pid==0 || !source.contains('!'){return false;}
@@ -112,6 +112,9 @@ mod platform {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) fn matches_source(pid:u32,source:&str)->bool {platform::matches(pid,source)}
 
 #[cfg(windows)]
 pub fn read(source:&str)->Option<(u32,bool)> {

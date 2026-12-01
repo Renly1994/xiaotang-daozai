@@ -575,9 +575,8 @@ enum SongChange {
 
 fn song_change(previous:&LyricSong,media:&NowPlaying)->SongChange {
     if !previous.source.eq_ignore_ascii_case(&media.source) {return SongChange::Different;}
-    match (previous.song_id,media.song_id) {
-        (Some(old),Some(new))=>return if old==new {SongChange::Same}else{SongChange::Different},
-        _=>{}
+    if matches!((previous.song_id,media.song_id),(Some(old),Some(new)) if old!=new) {
+        return SongChange::Different;
     }
     // 同名的不同版本（现场版、伴奏等）时长通常不同：两边都已知且相差超过 3 秒视为不同歌曲。
     if previous.duration>0.0 && media.duration>0.0 && (previous.duration-media.duration).abs()>3.0 {return SongChange::Different;}
@@ -591,7 +590,7 @@ fn song_change(previous:&LyricSong,media:&NowPlaying)->SongChange {
 /// 等待旧请求结束后再发起的在线查询（同一时间只保留一个网络线程）。
 pub(crate) struct LyricsJob {
     source:String,title:String,artist:String,duration:f64,song_id:Option<u64>,
-    cached:Option<lyrics::Lyrics>,native_only:bool,manual:bool,
+    cached:Option<lyrics::Lyrics>,native_only:bool,manual:bool,confirmed:bool,
 }
 
 #[derive(Default)]
@@ -966,8 +965,10 @@ pub struct App {
     pub(crate) ly_worker: Option<std::thread::JoinHandle<()>>,
     pub(crate) show_lyrics: bool,
     island_lyric_layout: Option<std::sync::Arc<egui::Galley>>,
-    media_anchor: (String, f64, f64, bool),
+    // 上次上报位置、锚点处本地进度、单调界面时间。
+    pub(crate) media_anchor: (f64, f64, f64),
     pub(crate) media: NowPlaying,
+    confirmed_song: Option<LyricSong>,
     pub(crate) music_artwork: Option<(std::sync::Arc<egui::ColorImage>,egui::TextureHandle)>,
 
     forced_open_until:f64,
@@ -1072,6 +1073,10 @@ pub struct App {
 }
 
 impl App {
+    pub(crate) fn show_music(&self) -> bool {
+        self.media.is_music() || self.confirmed_song.is_some()
+    }
+
     pub fn new(ctx: &egui::Context, opts: Options) -> Self {
         theme::load_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
@@ -1218,8 +1223,9 @@ impl App {
             ly_worker: None,
             show_lyrics: initial_lyrics,
             island_lyric_layout: None,
-            media_anchor: (String::new(), 0.0, 0.0, false),
+            media_anchor: (0.0, 0.0, 0.0),
             media: NowPlaying::default(),
+            confirmed_song: None,
             music_artwork: None,
             #[cfg(feature="sdk-js")]
             settings_plugin:None,
@@ -2179,7 +2185,7 @@ impl App {
 
     fn island_lyrics_active(&self)->bool {
         if self.side() {return false;}
-        self.settings.island_lyrics && self.settings.visible_pages[0] && self.media.is_music() && self.media.playing
+        self.settings.island_lyrics && self.settings.visible_pages[0] && self.show_music() && self.media.playing
             && !self.browser_minimal_active
     }
     pub(crate) fn compact_notices(&self)->bool {
@@ -2190,8 +2196,26 @@ impl App {
         self.island_lyrics_active()&&!self.open&&!self.notice.as_ref().is_some_and(|a|a.meeting.is_some()||self.settings.notification_preview&&matches!(a.source,crate::extras::AlertSource::External(_)))
     }
 
-    /// 换句、分段和展开高亮共用时间调整；正数延后，负数提前。
-    pub(crate) fn lyric_position(&self)->f32 {(self.media.position-self.settings.lyric_delay_ms as f64/1000.0)as f32}
+    /// 换句、分段和展开高亮共用时间调整；正数延后，负数提前。刚松手等待播放器回读时直接跟随目标位置，避免歌词滞后。
+    pub(crate) fn lyric_position(&self)->f32 {
+        let pos=self.music_seek_ui.as_ref().filter(|(_,title)|*title==self.media.title).map_or(self.media.position,|(target,_)|*target);
+        (pos-self.settings.lyric_delay_ms as f64/1000.0)as f32
+    }
+
+    pub fn finish_seek(&mut self,success:bool) {
+        if success {
+            if self.media.sampled_at.is_none() {
+                if let Some((target,title))=&self.music_seek_ui {
+                    if *title==self.media.title {
+                        self.media_anchor=(self.media_anchor.0,*target,self.t);
+                        self.media.position=*target;
+                    }
+                }
+            }
+        } else {
+            self.music_seek_ui=None;
+        }
+    }
 
     /// 当前歌曲没有进度采样且备用读取不可用时，岛上显示歌名。
     pub(crate) fn music_lyrics_limited(&self)->bool {
@@ -2446,9 +2470,12 @@ impl App {
         self.notice_width.target=notice_target;
         if self.compact_notices(){self.notice_width.step(dt);}else{self.notice_width.snap(0.0);self.notice_details=false;}
         self.update_media(env,&ctx);
+        if self.opts.fetch_lyrics {
+            self.poll_lyrics();
+        }
         let bell=self.notification_bell().is_some()&&!self.compact_notices();
         self.resident_power=(env.battery,env.charging);
-        let mut layout=Layout::new(self.settings.show_battery&&env.battery.is_some(),self.quota_bar_indices().len(),self.media.is_music()&&!bell,self.pomo.running,bell,self.pet_enabled(),self.weather_pill().is_some());
+        let mut layout=Layout::new(self.settings.show_battery&&env.battery.is_some(),self.quota_bar_indices().len(),self.show_music()&&!bell,self.pomo.running,bell,self.pet_enabled(),self.weather_pill().is_some());
         let performance_bar=self.performance_on_bar();
         let performance_visible=!env.fullscreen_hidden && !env.screen_locked &&
             (if self.open {self.page==PERFORMANCE_PAGE} else {performance_bar && self.notice.is_none() && !self.island_lyrics_active()});
@@ -2523,9 +2550,6 @@ impl App {
         }
         let centered=!self.island_lyrics_active() && (self.notice.is_none() || self.open);
         self.resident.step(layout,dt,ctx.style().animation_time>0.0&&bar::animations_enabled(),centered);
-        if self.opts.fetch_lyrics {
-            self.poll_lyrics();
-        }
         self.update_island_lyric_layout(&ctx);
 
         // 胶囊皮肤悬浮在屏幕顶边下方。
@@ -2780,17 +2804,19 @@ impl App {
         }
         if !self.glassy() && self.effective_skin()==model::Skin::Fluid {
             self.fluid_origin=body.min;
-            let art=self.music_artwork.as_ref().map(|(_,texture)|texture.id());
-            if art!=self.fluid_art || self.media.title!=self.fluid_title {
-                let tint=if self.media.title.is_empty(){crate::fluid::Fluid::neutral()}
-                    else if let Some((image,_))=&self.music_artwork{crate::fluid::Fluid::tint_from_image(image)}
-                    else{crate::fluid::Fluid::tint_from_title(&self.media.title)};
+            let title=if self.show_music(){self.media.title.as_str()}else{""};
+            let art=self.music_artwork.as_ref().filter(|_|self.show_music()).map(|(_,texture)|texture.id());
+            if art!=self.fluid_art || title!=self.fluid_title {
+                let tint=if title.is_empty(){crate::fluid::Fluid::neutral()}
+                    else if let Some((image,_))=self.music_artwork.as_ref().filter(|_|self.show_music()){crate::fluid::Fluid::tint_from_image(image)}
+                    else{crate::fluid::Fluid::tint_from_title(title)};
                 self.fluid.set_tint(tint);
                 self.fluid_art=art;
-                self.fluid_title.clone_from(&self.media.title);
+                self.fluid_title.clear();
+                self.fluid_title.push_str(title);
             }
             self.fluid.set_cursor(env.cursor.filter(|p|body.contains(*p)).map(|p|(p.x-body.left(),p.y-body.top())));
-            if !self.open || self.page!=0 || self.media.title.is_empty(){self.fluid.set_seek(None,0.0);}
+            if !self.open || self.page!=0 || title.is_empty(){self.fluid.set_seek(None,0.0);}
             self.fluid.advance(env.t,dt);
         }
         if !self.glassy() { self.paint_body(&painter, body, flare, flare_h, radius, feather); }
@@ -2804,7 +2830,7 @@ impl App {
                     egui::Stroke::new(1.0, Color32::from_white_alpha(80)), egui::StrokeKind::Inside,
                 ))
             } else { egui::Shape::Noop };
-            crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref(), fallback)
+            crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref().filter(|_|self.show_music()), fallback)
         });
         if lifted > 0.01 {self.paint_lift_halo(&painter, body, flare, flare_h, radius, lifted.min(1.0));}
         let arrival=1.0-smoothstep(0.0,0.12,(self.t-self.crossed_at) as f32);
@@ -3045,7 +3071,7 @@ impl App {
             || !self.notice_width.settled(1.0);
         let pet_visible=self.pet_a>0.01 && !self.open && !minimal_pill;
         let ambient=!self.glassy() && self.effective_skin()==model::Skin::Fluid && self.fluid.animating() || self.pomo.running && (self.open && self.page==1 || !self.open && !minimal_pill && self.notice.is_none() && bar::animations_enabled())
-            || self.media.playing && (self.open && self.page==0 || !self.open && !minimal_pill && self.notice.is_none() && self.media.is_music())
+            || self.media.playing && self.show_music() && (self.open && self.page==0 || !self.open && !minimal_pill && self.notice.is_none())
             || self.notice.as_ref().is_some_and(|notice|notice.meeting.is_some())
             || self.wireless_animating();
         #[cfg(feature="sdk-js")]
@@ -3969,7 +3995,7 @@ impl App {
         let hd = gx + battery_space*fit;
         let hc = hd + (date_w + 8.0)*fit;
         // 药丸起点布局
-        let has_music=self.media.is_music();
+        let has_music=self.show_music();
         let layout=self.resident.current();
         let pb=(local_cx+layout.x[bar::BATTERY].unwrap_or(0.0),15.0);
         let pcx=layout.x[bar::CLOCK].map_or(hc,|x|{
@@ -4152,12 +4178,12 @@ impl App {
     }
 
     pub(crate) fn header_music_shift(&self)->f32 {
-        if self.media.is_music() {28.0*smoothstep(0.0,0.65,self.hold_slot)}else{0.0}
+        if self.show_music() {28.0*smoothstep(0.0,0.65,self.hold_slot)}else{0.0}
     }
 
     fn draw_hold_open(&mut self,c:&Card) {
         // 声波先让出位置，再显示图钉；收回时按相反顺序。
-        let alpha=smoothstep(if self.media.is_music(){0.65}else{0.0},1.0,self.hold_slot);
+        let alpha=smoothstep(if self.show_music(){0.65}else{0.0},1.0,self.hold_slot);
         if alpha<=0.001 {return;}
         let Some(button)=c.edge_control(354.0,5.0,25.0,26.0) else{return;};
         let visible=self.shows_hold_open();
@@ -4747,44 +4773,65 @@ impl App {
         }
     }
 
-    /// 媒体进度在两次 SMTC 刷新之间按时间外推，进度条才会连续走动。
+    /// 媒体进度在两次 SMTC 刷新之间按时间外推，进度条才会连续走动；缺少系统时间轴时按播放状态做本地计时估算。
     fn update_media(&mut self, env: &Env, ctx: &egui::Context) {
         let m = &env.media;
-        if !self.module_on(MUSIC_PAGE) || !m.is_music() {
+        if !self.module_on(MUSIC_PAGE) || m.kind()==crate::smtc::MediaKind::Video || m.title.trim().is_empty() {
             self.music_seek_ui=None;
             self.music_restart_at=None;
             self.music_volume_ui=None;
             self.music_volume_quiet_until=0.0;
             self.music_volume_open=false;
             self.media=NowPlaying::default();
-            self.media_anchor=(String::new(),0.0,0.0,false);
+            self.media_anchor=(0.0,0.0,0.0);
             self.music_artwork=None;
             self.ly=LyricsState::default();
+            self.confirmed_song=None;
             return;
         }
-        let a = &self.media_anchor;
-        if a.0 != m.title || (a.1 - m.position).abs() > 0.01 || a.3 != m.playing {
-            self.media_anchor = (m.title.clone(), m.position, env.t, m.playing);
-        }
+        // 网易云的 song_id 只来自本机日志，SMTC 那一路没有；None 与 Some 之间来回不是换歌，不能每次都清空歌词重查。
+        let other_song=matches!((self.media.song_id,m.song_id),(Some(old),Some(new)) if old!=new);
+        let album_changed=!self.media.album.trim().is_empty() && !m.album.trim().is_empty() && self.media.album!=m.album;
+        let identity_changed=self.media.title.is_empty()
+            || other_song
+            || song_change(&LyricSong::of(&self.media),m)==SongChange::Different
+            || album_changed;
         let mut np = m.clone();
         if self.media.source!=m.source || m.volume.is_none(){self.music_volume_open=false;}
         if self.media.source!=m.source || self.t>=self.music_volume_quiet_until || m.volume.is_none() {
             self.music_volume_ui=m.volume;
         }
-        if m.playing {
-            let (_, pos, _, _) = &self.media_anchor;
-            np.position = if let Some(sampled)=m.sampled_at {m.position+sampled.elapsed().as_secs_f64()}
-                else {*pos};
-            if m.duration>0.0 {np.position=np.position.min(m.duration);}
+        if let Some(sampled)=m.sampled_at {
+            if m.playing {np.position+=sampled.elapsed().as_secs_f64();}
+            self.media_anchor=(m.position,np.position,env.t);
+        } else {
+            let (reported,position,at)=self.media_anchor;
+            let timeline_lost=self.media.sampled_at.is_some() && m.position==0.0;
+            if identity_changed || (reported-m.position).abs()>0.01 && !timeline_lost {
+                self.media_anchor=(m.position,m.position,env.t);
+            } else if m.playing!=self.media.playing || self.media.sampled_at.is_some() {
+                // 缺少时间轴时暂停冻结已累计的进度，恢复后续走；真实时间轴暂缺时从最后位置继续。
+                let elapsed=if self.media.playing {(env.t-at).max(0.0)}else{0.0};
+                self.media_anchor=(m.position,position+elapsed,env.t);
+            }
+            let (_,position,at)=self.media_anchor;
+            np.position=position+if m.playing {(env.t-at).max(0.0)}else{0.0};
         }
-        // 网易云的 song_id 只来自本机日志，SMTC 那一路没有；None 与 Some 之间来回不是换歌，不能每次都清空歌词重查。
-        let other_song=matches!((self.media.song_id,np.song_id),(Some(old),Some(new)) if old!=new);
+        if m.duration>0.0 {np.position=np.position.min(m.duration);}
+        if let Some(confirmed)=&self.confirmed_song {
+            let change=song_change(confirmed,&np);
+            let needs_duration_recheck=!np.is_music() && confirmed.duration<=0.0 && np.duration>0.0;
+            if other_song || album_changed || change==SongChange::Different || needs_duration_recheck {
+                self.confirmed_song=None;
+            }
+        }
         if self.media.source != np.source || other_song { self.ly=LyricsState::default(); }
         self.media = np;
+        if !self.show_music() {self.music_volume_open=false;}
         // 播放器版本比已适配的旧、歌词无法同步：岛下浮出一句提示（与网易云不支持跳转的提示同一样式），同一播放器版本只提醒一次。
         #[cfg(windows)]
         if let Some(message)=crate::smtc::music_compat::take_update_notice() {self.say(message);self.toast_below=true;}
-        if let Some(image)=&self.media.artwork {
+        if let Some(image)=self.media.artwork.as_ref().filter(|_|self.show_music()) {
             if !self.music_artwork.as_ref().is_some_and(|(old,_)|std::sync::Arc::ptr_eq(old,image)) {
                 self.music_artwork=Some((image.clone(),ctx.load_texture("music-artwork",image.clone(),egui::TextureOptions::LINEAR)));
             }
@@ -4792,23 +4839,33 @@ impl App {
     }
 
     fn poll_lyrics(&mut self) {
-        if !self.media.is_music(){self.ly=LyricsState::default();return;}
-        if !self.show_lyrics && !self.settings.island_lyrics {self.ly=LyricsState::default();return;}
+        if self.media.kind()==crate::smtc::MediaKind::Video {self.ly=LyricsState::default();return;}
+        if !self.show_lyrics && !self.settings.island_lyrics && self.show_music() {self.ly=LyricsState::default();return;}
         let np = &self.media;
         if np.title.is_empty(){self.ly=LyricsState::default();return;}
+        if !self.show_music() && np.artist.trim().is_empty() {
+            self.ly=LyricsState::default();
+            return;
+        }
         let key = format!("{}|{}|{:.0}", np.title, np.artist, np.duration);
         let id_arrived=key==self.ly.key && !self.ly.loading && self.ly.song_id.is_none() && np.song_id.is_some()
             && !self.ly.lyrics.as_ref().is_some_and(|lyrics|lyrics.synced);
         if key != self.ly.key {
             let change=self.ly.song.as_ref().map_or(SongChange::Different,|song|song_change(song,np));
             let synced=self.ly.lyrics.as_ref().is_some_and(|lyrics|lyrics.synced);
+            let unverified_unknown=!np.is_music() && self.ly.song.as_ref().is_some_and(|s|s.duration<=0.0) && np.duration>0.0;
             match change {
-                // 时长、写法补全：已有同步歌词就沿用，不清空、不重查。
-                SongChange::Same if synced=>{self.ly.key=key;self.ly.song=Some(LyricSong::of(np));}
+                // 时长、写法补全：已有同步歌词就沿用，不清空、不重查；未知来源首次补上总时长时仍按真实曲长核对。
+                SongChange::Same if synced && !unverified_unknown=>{
+                    self.ly.key=key;self.ly.song=Some(LyricSong::of(np));
+                    if self.ly.lyrics.as_ref().is_some_and(|l|l.lines.iter().any(|line|!line.text.trim().is_empty())) {
+                        self.confirmed_song=Some(LyricSong::of(np));
+                    }
+                }
                 // 换歌：立即切换显示状态，旧歌词和迟到的旧结果都不再显示。
                 SongChange::Different=>self.start_lyrics(key,None,false),
-                // 同一首的补全：重新查询，期间继续显示已有歌词。
-                _=>{let keep=self.ly.lyrics.take();self.start_lyrics(key,keep,false);}
+                // 同一首的补全：重新查询，已确认曲目继续显示已有歌词。
+                _=>{let keep=if self.show_music(){self.ly.lyrics.take()}else{None};self.start_lyrics(key,keep,false);}
             }
         } else if id_arrived || self.ly.retry_at.is_some_and(|at|self.t>=at) {
             self.start_lyrics(key,None,true);
@@ -4818,6 +4875,9 @@ impl App {
             let mut found=None;
             while let Ok(result)=rx.try_recv(){if result.is_some(){found=result;}}
             if let Some(lyrics)=found {
+                if lyrics.synced && lyrics.lines.iter().any(|line|!line.text.trim().is_empty()) {
+                    self.confirmed_song=Some(LyricSong::of(&self.media));
+                }
                 self.ly.lyrics=Some(lyrics);self.ly.loading=false;self.ly.error=None;
                 // 本机歌词已到：排队中的在线查询不再需要，进行中的结果也丢弃。
                 self.ly.retry_at=None;self.ly.rx=None;self.ly.native_rx=None;self.ly.pending=None;
@@ -4830,13 +4890,22 @@ impl App {
                     Ok((l,waiting_native)) => {
                         self.ly.error=None;
                         self.ly.retry_at=None;
-                        if (waiting_native || lyrics::is_soda(&self.media.source) && !l.synced) && self.ly.attempts<NATIVE_RETRIES {self.ly.retry_at=Some(self.t+5.0);}
+                        let retry_native=(waiting_native || lyrics::is_soda(&self.media.source) && !l.synced) && self.ly.attempts<NATIVE_RETRIES;
+                        if retry_native {self.ly.retry_at=Some(self.t+5.0);}
+                        if l.synced && l.lines.iter().any(|line|!line.text.trim().is_empty()) {
+                            self.confirmed_song=Some(LyricSong::of(&self.media));
+                        } else if !self.media.is_music() && !retry_native && self.ly.native_rx.is_none() {
+                            crate::smtc::mark_unknown_rejected(&self.media.source,&self.media.title,&self.media.artist);
+                        }
                         self.ly.lyrics = Some(l);
                     },
                     Err(error) => {
                         let native=lyrics::is_soda(&self.media.source) || self.media.source.to_ascii_lowercase().contains("kugou") && error==lyrics::FetchError::NotFound;
                         if native {if self.ly.attempts<NATIVE_RETRIES{self.ly.retry_at=Some(self.t+5.0);}}
                         else if matches!(error,lyrics::FetchError::Unavailable(_)|lyrics::FetchError::InvalidResponse(_)) && self.ly.attempts<NETWORK_RETRIES {self.ly.retry_at=Some(self.t+30.0);}
+                        else if !self.media.is_music() && self.ly.native_rx.is_none() {
+                            crate::smtc::mark_unknown_rejected(&self.media.source,&self.media.title,&self.media.artist);
+                        }
                         self.ly.error = Some(error);
                     },
                 }
@@ -4891,7 +4960,8 @@ impl App {
             // 快速切歌时本机轮询线程已满：不留空通道，之后的定时重试会再次启动。
             if native.is_none(){self.ly.native_rx=None;}
         }
-        self.ly.pending=Some(LyricsJob{source,title,artist,duration:dur,song_id,cached,native_only,manual});
+        let confirmed=self.show_music();
+        self.ly.pending=Some(LyricsJob{source,title,artist,duration:dur,song_id,cached,native_only,manual,confirmed});
     }
 
     /// 旧请求结束后再发起排队的在线查询：歌曲信息抖动或快速切歌时不会叠加网络线程，
@@ -4903,10 +4973,10 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.ly.rx = Some(rx);
         self.ly_worker=lease.spawn(move || {
-            let LyricsJob{source,title,artist,duration,song_id,cached,native_only,manual}=job;
+            let LyricsJob{source,title,artist,duration,song_id,cached,native_only,manual,confirmed}=job;
             let result=if native_only {
                 lyrics::kugou_cache::read(&title,&artist,duration).map(|lyrics|(lyrics,false)).ok_or(lyrics::FetchError::NotFound)
-            }else{lyrics::fetch_for_display_with(&source, &title, &artist, duration, song_id, cached, manual)};
+            }else{lyrics::fetch_for_confirmation(&source, &title, &artist, duration, song_id, cached, manual, confirmed)};
             let _ = tx.send(result);
         });
         if self.ly_worker.is_none(){self.ly.rx=None;self.ly.loading=false;self.ly.key.clear();}

@@ -1457,6 +1457,8 @@ struct H {
     bt: Vec<crate::bt::Device>,
     receivers: Vec<crate::bt::Device>,
     media: crate::smtc::NowPlaying,
+    /// 画面与分段测试需要把曲目停在声明秒数时开启，每帧刷新采样时刻。
+    fixed_media_position: bool,
     power: (Option<u8>, bool),
     network: Option<bool>,
     system_idle: Option<f64>,
@@ -1482,9 +1484,10 @@ impl H {
         std::env::set_var("DAOZAI_DATA_DIR", &dir);
         let ctx = egui::Context::default();
         let app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 1e9 });
-        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
+        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),fixed_media_position:false,power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
+        if self.fixed_media_position { self.media.sampled_at = Some(std::time::Instant::now()); }
         self.t += 1.0 / 60.0;
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::app::CANVAS_W, WIN_H))),
@@ -2311,11 +2314,61 @@ fn music_clients_keep_lyrics_across_two_repeat_cycles(){
 }
 
 #[test]
-fn music_without_a_timeline_does_not_invent_elapsed_time(){
+fn music_without_a_timeline_advances_lyrics_and_preserves_pause_position(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (source,duration) in [("foobar2000.exe",0.0),("MusicBee.exe",210.0),("com.example.player",0.0)] {
+        let mut h=H::new();
+        h.app.settings.island_lyrics=true;
+        h.media=crate::smtc::NowPlaying{source:source.into(),title:"歌曲".into(),artist:"歌手".into(),duration,playing:true,
+            playback_type:crate::smtc::MediaKind::Music,..Default::default()};
+        h.frame(vec![]);
+        h.app.set_lyrics("歌曲","歌手",duration,crate::lyrics::parse_lrc("[00:00]作词：歌手\n[00:05]第一句\n[00:20]第二句"));
+        h.t+=6.0;h.frame(vec![]);
+        assert!((6.0..6.1).contains(&h.app.media.position),"{source} 缺少系统时间轴时仍需推进歌词时钟");
+        assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("第一句"));
+        assert_eq!(h.media.position,0.0,"不得修改播放器原始进度");
+        assert_eq!(h.app.media.duration,duration,"总时长保持原始上报值，不得凭歌词编造");
+        h.media.playing=false;h.frame(vec![]);let paused=h.app.media.position;
+        h.t+=30.0;h.frame(vec![]);assert_eq!(h.app.media.position,paused,"{source} 暂停期间停止本地计时");
+        h.media.playing=true;h.frame(vec![]);assert_eq!(h.app.media.position,paused,"{source} 恢复时不能跳回零或算入暂停时间");
+        h.t+=15.0;h.frame(vec![]);
+        assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("第二句"));
+    }
+}
+
+#[test]
+fn music_without_a_timeline_resets_on_identity_change_and_accepts_real_seek(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
-    h.media=crate::smtc::NowPlaying{source:"QQMusic.exe".into(),title:"歌曲".into(),playing:true,playback_type:crate::smtc::MediaKind::Music,..Default::default()};
-    for _ in 0..240{h.frame(vec![]);}
-    assert_eq!(h.app.media.title,"歌曲");assert_eq!(h.app.media.position,0.0);assert_eq!(h.app.media.duration,0.0);
+    h.media=crate::smtc::NowPlaying{source:"foobar2000.exe".into(),title:"歌曲".into(),playing:true,
+        playback_type:crate::smtc::MediaKind::Music,..Default::default()};
+    // 同一首歌稍后补上歌手与专辑时不能重置已累计的本地计时。
+    h.frame(vec![]);h.t+=5.0;h.frame(vec![]);
+    h.media.artist="歌手".into();h.media.album="原专辑".into();h.media.song_id=Some(1);h.frame(vec![]);
+    assert!((5.0..5.2).contains(&h.app.media.position),"异步补全歌手或专辑不能把已播秒数清零");
+    for change in 0..6 {
+        h.frame(vec![]);h.t+=10.0;h.frame(vec![]);assert!(h.app.media.position>=10.0);
+        match change {
+            0=>h.media.source="MusicBee.exe".into(),
+            1=>h.media.artist="另一歌手".into(),
+            2=>h.media.album="另一专辑".into(),
+            3=>h.media.title="新歌".into(),
+            4=>h.media.song_id=Some(123),
+            _=>h.media.song_id=Some(456),
+        }
+        h.frame(vec![]);assert_eq!(h.app.media.position,0.0,"切歌或同名歌曲切来源必须重置本地计时");
+    }
+    h.t+=10.0;h.frame(vec![]);
+    h.media.position=45.0;h.media.sampled_at=Some(std::time::Instant::now());h.frame(vec![]);
+    assert!((45.0..45.2).contains(&h.app.media.position),"真实时间轴出现时必须替代估算");
+    h.media.position=0.0;h.media.sampled_at=Some(std::time::Instant::now());h.frame(vec![]);
+    assert!(h.app.media.position<0.2,"真实跳转到开头必须生效");
+    h.media.position=12.0;h.media.sampled_at=Some(std::time::Instant::now());h.frame(vec![]);
+    h.media.sampled_at=None;h.media.position=0.0;h.frame(vec![]);
+    assert!((12.0..12.2).contains(&h.app.media.position),"时间轴暂时消失时从最后真实位置继续计时");
+    h.media=Default::default();h.frame(vec![]);
+    h.media=crate::smtc::NowPlaying{source:"foobar2000.exe".into(),title:"歌曲".into(),playing:true,
+        playback_type:crate::smtc::MediaKind::Music,..Default::default()};
+    h.frame(vec![]);assert_eq!(h.app.media.position,0.0,"会话退出后重开必须清除旧进度");
 }
 
 #[test]
@@ -2460,6 +2513,146 @@ fn transient_lyric_failures_retry_but_missing_songs_do_not_loop(){
         assert!(!h.app.ly.loading);
         if let Some(at)=h.app.ly.retry_at {assert!((at-h.t-30.0).abs()<0.001,"网络恢复重试应有间隔");}
     }
+}
+
+#[test]
+#[ignore="按需导出通用媒体时间轴文档示例图"]
+fn open_media_timeline_preview(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_OPEN_MEDIA_PREVIEW_DIR").expect("需指定预览目录"));
+    std::fs::create_dir_all(&dest).unwrap();
+    for (name,duration,reported_pos) in [("estimated-timeline",0.0,None),("reported-timeline",180.0,Some(65.0))] {
+        let mut h=H::new();
+        h.app.settings.pet=false;
+        h.app.show_lyrics=true;
+        h.app.settings.island_lyrics=false;
+        h.media=crate::smtc::NowPlaying{
+            source:"foobar2000.exe".into(),title:"示例歌曲".into(),artist:"示例歌手".into(),
+            duration,playing:true,volume:Some((60,false)),playback_type:crate::smtc::MediaKind::Music,..Default::default()
+        };
+        let cursor=Pos2::new(WIN_W/2.0,20.0);
+        let mut raster=crate::preview_raster::Raster::new(1280,540);
+        let total=if reported_pos.is_some() {90}else{430};
+        for frame in 0..total {
+            let t=frame as f64/60.0;
+            if frame==1 {
+                h.app.set_lyrics("示例歌曲","示例歌手",duration,crate::lyrics::parse_lrc("[00:00]示例歌词：开头\n[00:30]示例歌词：中段\n[01:00]示例歌词：后段"));
+            }
+            if let Some(pos)=reported_pos {
+                h.media.position=pos;
+                h.media.sampled_at=Some(std::time::Instant::now());
+            }
+            let env=Env{t,clock:"09:41:00".into(),today:"2026-11-11".into(),date:"11月11日 周三".into(),cursor:Some(cursor),media:h.media.clone(),..Default::default()};
+            let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H))),time:Some(t),focused:true,
+                events:vec![egui::Event::PointerMoved(cursor)],
+                viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(2.0),..Default::default()})).collect(),..Default::default()};
+            let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
+                let win=ui.max_rect();h.app.frame(ui,win,&env);
+            });});
+            raster.update_textures(&output.textures_delta);
+            if frame==total-1 {
+                raster.buf.fill([0.95,0.96,0.98,1.0]);
+                raster.draw(&h.ctx.tessellate(output.shapes,output.pixels_per_point),output.pixels_per_point);
+                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+                let image=image::RgbaImage::from_raw(1280,540,rgba).unwrap();
+                image::imageops::crop_imm(&image,220,0,840,320).to_image().save(dest.join(format!("{name}.png"))).unwrap();
+            }
+            raster.free_textures(&output.textures_delta);
+        }
+    }
+}
+
+#[test]
+fn unknown_media_is_shown_only_after_synced_lyrics_confirm_it(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    crate::smtc::clear_unknown_rejected();
+    let mut h=H::new();
+    h.app.show_lyrics=true;
+    h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),source:"Chrome".into(),duration:120.0,playback_type:crate::smtc::MediaKind::Music,..Default::default()};
+    h.frame(vec![]);
+    assert_eq!(h.app.media.kind(),crate::smtc::MediaKind::Unknown);
+    assert!(!h.app.show_music(),"查词反证完成前不能提前显示未知内容");
+    h.app.ly.key="Track|Artist|120".into();
+    h.app.ly.song=Some(crate::app::LyricSong{source:"Chrome".into(),title:"Track".into(),artist:"Artist".into(),duration:120.0,song_id:None});
+    let (tx,rx)=std::sync::mpsc::channel();
+    h.app.ly.rx=Some(rx);h.app.ly.loading=true;
+    tx.send(Ok((crate::lyrics::parse_lrc("[00:01.00]第一句\n[00:05.00]第二句"),false))).unwrap();
+    h.app.show_lyrics=false;h.app.settings.island_lyrics=false;
+    h.app.opts.fetch_lyrics=true;
+    h.frame(vec![]);
+    assert!(h.app.show_music(),"严格匹配到同步歌词后应确认音乐");
+    // 关闭两个歌词开关后，时长舍入抖动与合唱署名补全均应保留确认，并始终对比最初确认时的基准曲长。
+    h.media.duration=120.8;h.media.artist="Artist、Guest".into();
+    h.app.opts.fetch_lyrics=false;
+    h.frame(vec![]);
+    assert!(h.app.show_music(),"同曲秒数舍入或署名补全不能撤销已确认状态");
+    h.media.duration=123.5;h.frame(vec![]);
+    assert!(!h.app.show_music(),"偏离初始确认曲长超过阈值后必须重新确认");
+}
+
+#[test]
+fn unknown_media_plain_empty_or_missing_lyrics_never_confirm_and_demote_session(){
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());
+    crate::smtc::clear_unknown_rejected();
+    for (idx,result) in [
+        Ok((crate::lyrics::from_plain("纯文本"),false)),
+        Ok((crate::lyrics::parse_lrc("[00:01.00]"),false)),
+        Err(crate::lyrics::FetchError::NotFound),
+    ].into_iter().enumerate() {
+        let title=format!("RejectedVideo{idx}");
+        let mut h=H::new();
+        h.media=crate::smtc::NowPlaying{title:title.clone(),artist:"Creator".into(),source:"Chrome".into(),playing:true,duration:120.0,playback_type:crate::smtc::MediaKind::Music,..Default::default()};
+        h.frame(vec![]);
+        h.app.ly.key=format!("{title}|Creator|120");
+        let (tx,rx)=std::sync::mpsc::channel();
+        h.app.ly.rx=Some(rx);h.app.ly.loading=true;
+        tx.send(result).unwrap();
+        h.app.opts.fetch_lyrics=true;
+        h.frame(vec![]);h.frame(vec![]);
+        assert!(!h.app.show_music());
+        assert!(h.app.ly_worker.is_none(),"结果已处理，不得重复发起无效请求");
+    }
+    crate::smtc::clear_unknown_rejected();
+}
+
+#[test]
+fn unknown_media_hides_controls_volume_artwork_and_discards_on_source_switch(){
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());
+    crate::smtc::clear_unknown_rejected();
+    let mut h=H::new();
+    h.app.settings.skin=crate::model::Skin::Fluid;
+    h.app.music_volume_open=true;
+    let cover=std::sync::Arc::new(egui::ColorImage::new([4,4],egui::Color32::from_rgb(240,20,20)));
+    h.media=crate::smtc::NowPlaying{
+        title:"Unconfirmed track".into(),artist:"Artist".into(),source:"Chrome".into(),
+        playing:true,duration:120.0,volume:Some((50,true)),artwork:Some(cover),..Default::default()
+    };
+    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+    assert!(!h.app.show_music());
+    assert!(!h.app.music_volume_open,"未确认曲目不能保留或打开音量浮条");
+    assert!(h.app.music_artwork.is_none(),"未确认曲目不能加载封面或染色岛体");
+    assert!(h.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()=="暂无音乐")));
+    h.click(H::local(210.5,118.0));
+    h.click(H::local(367.0,118.0));
+    assert!(!h.app.music_volume_open);
+    assert!(!h.cmds.iter().any(|command|matches!(command,crate::app::Cmd::Media(_))));
+
+    let (sender,receiver)=std::sync::mpsc::channel();
+    h.app.ly.key="Unconfirmed track|Artist|120".into();h.app.ly.rx=Some(receiver);
+    h.media.source="msedge".into();h.frame(vec![]);
+    assert!(sender.send(Ok((crate::lyrics::parse_lrc("[00:01.00]旧来源"),false))).is_err());
+    assert!(!h.app.show_music());
+}
+
+#[test]
+fn unknown_media_without_artist_does_not_start_a_lyrics_request(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.opts.fetch_lyrics=true;h.app.show_lyrics=true;
+    h.media=crate::smtc::NowPlaying{title:"Unknown title".into(),source:"SomePlayer.exe".into(),playing:true,..Default::default()};
+    h.frame(vec![]);
+    assert!(!h.app.show_music());
+    assert!(h.app.ly_worker.is_none(),"缺少歌手时不应发起严格匹配必然失败的请求");
 }
 
 #[test]
@@ -2617,17 +2810,18 @@ fn music_lyrics_island_toggle_is_independent_and_persistent() {
 fn music_lyric_timing_follows_saved_delay_and_preserves_playback_position(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
+    h.fixed_media_position=true;
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:9.8,duration:120.0,playing:true,..Default::default()};
     h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc("[00:00]第一句\n[00:05]当前歌词\n[00:10]下一句"));
     h.frame(vec![]);
     assert_eq!(h.app.settings.lyric_delay_ms,-350,"未设置时应保留原有提前 0.35 秒的预设");
-    assert!((h.app.lyric_position()-10.15).abs()<0.001,"默认应提前 0.35 秒显示，且只应用一次");
+    assert!((h.app.lyric_position() as f64-h.app.media.position-0.35).abs()<0.001,"默认应提前 0.35 秒显示，且只应用一次");
     for (delay,position,expected) in [(500,10.2,Some("当前歌词")),(-500,9.8,Some("下一句")),(0,9.8,Some("当前歌词")),(500,0.2,None),(500,0.6,Some("第一句"))]{
         std::fs::write(crate::model::config_dir().join("settings.txt"),format!("lyric_delay_ms={delay}\nisland_lyrics=1\n")).unwrap();
         h.app.settings=crate::model::Settings::load();
         h.media.position=position;h.frame(vec![]);
         assert_eq!(h.app.island_lyric().map(|(_,line)|line),expected,"延时 {delay} ms，播放位置 {position}");
-        assert!((h.app.media.position-position).abs()<0.001,"调整歌词不应改变播放进度");
+        assert!((0.0..0.03).contains(&(h.app.media.position-position)),"播放进度只应增加新采样到绘制之间的时间");
         h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
         for text in ["第一句","当前歌词","下一句"]{
             let active=h.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()==text && t.galley.job.sections[0].format.font_id.size==12.0));
@@ -2780,6 +2974,7 @@ fn island_lyrics_center_segments_in_a_fixed_height(){
 fn island_lyric_segments_follow_playback_pause_and_seek(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.island_lyrics=true;
+    h.fixed_media_position=true;
     let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光";
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:6.0,duration:120.0,playing:true,..Default::default()};
     h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
@@ -5452,6 +5647,7 @@ fn timer_keeps_the_existing_lyric_segments_and_content_bounds(){
     let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光";
     for pet in [true,false] {
         let mut h=H::new();h.app.settings.island_lyrics=true;h.app.settings.pet=pet;
+        h.fixed_media_position=true;
         h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:6.0,duration:120.0,playing:true,..Default::default()};
         h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
         let shown=|h:&H|h.shapes.iter().find_map(|s|match &s.shape {
@@ -5592,6 +5788,8 @@ fn music_seek_drag_previews_and_commits_on_release(){
         let (x,w,y)=if lyrics{(44.0,176.0,82.0)}else{(96.0,221.0,92.6)};
         let press=H::local(x+w*0.1,y);h.cursor=Some(press);
         h.frame(vec![egui::Event::PointerMoved(press)]);
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="00:12")),"{source} 应直接显示 mm:ss 时间且不带约等于前缀");
+        assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().starts_with('≈'))),"{source} 不应显示约等于标记");
         h.frame(vec![egui::Event::PointerButton{pos:press,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()}]);
         let to=H::local(x+w*0.75,y);h.cursor=Some(to);
         h.frame(vec![egui::Event::PointerMoved(to)]);
@@ -5599,6 +5797,8 @@ fn music_seek_drag_previews_and_commits_on_release(){
         assert!(!h.cmds.iter().any(|c|matches!(c,crate::app::Cmd::Media(crate::smtc::Transport::Seek(_)))),"拖动中不应反复发送跳转");
         h.frame(vec![egui::Event::PointerButton{pos:to,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()}]);
         assert!(h.cmds.iter().any(|c|matches!(c,crate::app::Cmd::Media(crate::smtc::Transport::Seek(t)) if (*t-90.0).abs()<0.1)),"释放应提交目标进度");
+        h.frame(vec![]);
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="01:30")),"{source} 释放等待播放器回读期间应保持目标时间");
     }
 }
 
