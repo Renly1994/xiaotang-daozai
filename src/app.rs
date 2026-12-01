@@ -2276,10 +2276,10 @@ impl App {
             }
         };
         #[cfg(feature="sdk-js")]
-        if let Some((index,_))=current.filter(|_|text.len()<=crate::lyrics_style::STYLED_TEXT_LIMIT && self.settings.island_lyric_style && self.plugins.lyrics_surface(true).is_some()) {
+        if let Some(index)=current.filter(|_|text.len()<=crate::lyrics_style::STYLED_TEXT_LIMIT && self.settings.island_lyric_style && self.plugins.lyrics_surface(true).is_some()) {
             let font=theme::font(11.0,W::Semibold);
             let max=LYRIC_BAR_W-80.0;
-            let (mut job,mut map)=crate::lyrics_style::job(text,font.clone(),ink,max,|s|
+            let (mut job,mut map)=crate::lyrics_style::job(&text,font.clone(),ink,max,|s|
                 ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x));
             job.halign=egui::Align::Center;
             job.wrap.break_anywhere=true;
