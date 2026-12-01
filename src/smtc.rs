@@ -25,6 +25,12 @@ mod kugou_control;
 #[path="player_seek.rs"]
 mod player_seek;
 #[cfg(windows)]
+#[path="player_identity.rs"]
+pub(crate) mod player_identity;
+#[cfg(windows)]
+#[path="player_progress.rs"]
+mod player_progress;
+#[cfg(windows)]
 #[path="player_process.rs"]
 pub(crate) mod player_process;
 #[cfg(windows)]
@@ -73,23 +79,56 @@ pub struct NowPlaying {
     pub volume: Option<(u32,bool)>,
 }
 
+fn is_browser_or_video_container(source:&str)->bool {
+    [
+        "chrome","msedge","firefox","brave","opera","vivaldi","arc","zen","waterfox","librewolf",
+        "floorp","thorium","yandex","centbrowser","qqbrowser","quark","360se","360chrome",
+        "sogouexplorer","ucbrowser","maxthon","liebao","twinkstar",
+        "wechat","weixin","bilibili","douyin",
+    ].iter().any(|name|source.contains(name))
+}
+
+static REJECTED_UNKNOWN:Mutex<std::collections::VecDeque<(String,String,String)>>=Mutex::new(std::collections::VecDeque::new());
+
+pub(crate) fn mark_unknown_rejected(source:&str,title:&str,artist:&str) {
+    if source.trim().is_empty() || title.trim().is_empty() {return;}
+    let key=(source.trim().to_lowercase(),title.trim().to_owned(),artist.trim().to_owned());
+    let mut rejected=REJECTED_UNKNOWN.lock().unwrap_or_else(|e|e.into_inner());
+    if rejected.contains(&key) {return;}
+    if rejected.len()>=16 {rejected.pop_front();}
+    rejected.push_back(key);
+}
+
+fn is_unknown_rejected(media:&NowPlaying)->bool {
+    let source=media.source.trim().to_lowercase();
+    let title=media.title.trim();
+    let artist=media.artist.trim();
+    REJECTED_UNKNOWN.lock().unwrap_or_else(|e|e.into_inner())
+        .iter().any(|(s,t,a)|s==&source && t==title && a==artist)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_unknown_rejected() {
+    REJECTED_UNKNOWN.lock().unwrap_or_else(|e|e.into_inner()).clear();
+}
+
 impl NowPlaying {
     pub fn kind(&self)->MediaKind {
         if self.title.trim().is_empty(){return MediaKind::Unknown;}
         if self.playback_type==MediaKind::Video {return MediaKind::Video;}
-        // 部分浏览器把所有媒体都上报为音乐，补充识别明确的视频页面标题。
+        // 部分浏览器或客户端把所有媒体都上报为音乐，补充识别明确的视频页面标题与视频平台专辑。
         let title=self.title.trim().to_lowercase();
         if [" - 抖音"," - youtube","_哔哩哔哩_bilibili"," - 哔哩哔哩"].iter().any(|suffix|title.ends_with(suffix)) {
             return MediaKind::Video;
         }
-        let source=self.source.to_lowercase();
-        if (matches!(source.as_str(),"kugou"|"kugou.exe"|"cloudmusic.exe"|"汽水音乐"|"sodamusic.exe"|"spotify"|"spotify.exe"|"kwmusic.exe"|"bodian_pc.exe") || is_qqmusic(&source) || apple_music::is_source(&source)) && self.playback_type==MediaKind::Music{return MediaKind::Music;}
-        if ["chrome","msedge","firefox","brave","opera"].iter().any(|name|source.contains(name)) {
-            let album=self.album.trim().to_lowercase();
-            if ["youtube","bilibili","抖音","哔哩哔哩"].contains(&album.as_str()){return MediaKind::Video;}
-            // 视频作者也可能被放进 Artist；浏览器缺少专辑信息时不自动认作歌曲。
-            if album.is_empty(){return MediaKind::Unknown;}
+        let album=self.album.trim().to_lowercase();
+        if ["youtube","bilibili","抖音","哔哩哔哩"].contains(&album.as_str()){return MediaKind::Video;}
+        let source=self.source.trim().to_lowercase();
+        if is_browser_or_video_container(&source) {
+            // 视频作者也可能被放进 Artist；浏览器或综合容器缺少专辑或歌手信息时不直接认作歌曲。
+            if album.is_empty() || self.artist.trim().is_empty(){return MediaKind::Unknown;}
         }
+        if !source.is_empty() && self.playback_type==MediaKind::Music{return MediaKind::Music;}
         if self.artist.trim().is_empty(){MediaKind::Unknown}else{MediaKind::Music}
     }
 
@@ -327,19 +366,43 @@ fn choose_media(system:Option<NowPlaying>,native:Option<NowPlaying>)->Option<Now
             return Some(media);
         }
     }
-    if system.as_ref().is_some_and(|m|m.playing && m.is_music()){system}
-    else if native.as_ref().is_some_and(|m|m.playing && m.is_music()){native}
-    else if system.as_ref().is_some_and(NowPlaying::is_music){system}
-    else{native.or(system)}
+    match (system,native) {
+        (Some(system),Some(native))=>Some(if media_rank(&system)<=media_rank(&native){system}else{native}),
+        (system,native)=>system.or(native),
+    }
 }
 
 fn media_rank(media:&NowPlaying)->u8{
-    match (media.is_music(),media.playing){(true,true)=>0,(true,false)=>1,(false,true)=>2,_=>3}
+    match (media.kind(),media.playing){
+        (MediaKind::Music,true)=>0,
+        (MediaKind::Unknown,true) if !media.artist.trim().is_empty() && !is_unknown_rejected(media)=>1,
+        (MediaKind::Music,false)=>2,
+        (MediaKind::Unknown,_)=>3,
+        (MediaKind::Video,true)=>4,
+        (MediaKind::Video,false)=>5,
+    }
+}
+
+#[cfg(any(windows,test))]
+fn select_system_session<T>(sessions:&[(T,NowPlaying)])->Option<usize> {
+    let (first,(_,preferred))=sessions.iter().enumerate().min_by_key(|(_,(_,media))|media_rank(media))?;
+    if preferred.sampled_at.is_some() || preferred.kind()==MediaKind::Video {
+        return Some(first);
+    }
+    // 同一播放器的内置会话可能缺少时间轴，而插件或辅助会话上报了同一首歌的真实进度。
+    let timed=sessions.iter().position(|(_,candidate)|{
+        candidate.sampled_at.is_some()
+            && candidate.source.eq_ignore_ascii_case(&preferred.source)
+            && media_rank(candidate)==media_rank(preferred)
+            && crate::lyrics::same_song(&preferred.title,&preferred.artist,&candidate.title,&candidate.artist)
+            && (preferred.album.is_empty() || candidate.album.is_empty() || preferred.album==candidate.album)
+    });
+    Some(timed.unwrap_or(first))
 }
 
 fn choose_media_for_source(system:Option<NowPlaying>,native:Option<NowPlaying>,previous:&str,native_pending:bool)->Option<NowPlaying>{
-    // 暂停或载入下一首时保留控制对象，其他客户端开始播放则照常切换。
-    if previous.eq_ignore_ascii_case("cloudmusic.exe") && !system.as_ref().is_some_and(|m|m.playing && m.is_music())
+    // 暂停或载入下一首时保留控制对象，其他客户端开始播放可识别或待确认曲目时则照常切换。
+    if previous.eq_ignore_ascii_case("cloudmusic.exe") && !system.as_ref().is_some_and(|m|media_rank(m)<=1)
         && (native.is_some() || native_pending) {
         if native.is_some() && system.as_ref().is_some_and(|m|m.source.eq_ignore_ascii_case(previous)){return choose_media(system,native);}
         return native;
@@ -429,12 +492,80 @@ impl MediaEvents {
 #[cfg(windows)]
 impl Drop for MediaEvents {fn drop(&mut self){self.release();}}
 
+fn should_probe_uia(source:&str)->bool {
+    let lower=source.trim().to_lowercase();
+    if lower.is_empty() || is_browser_or_video_container(&lower) || is_qqmusic(&lower) || apple_music::is_source(&lower) {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "kugou" | "kugou.exe" | "cloudmusic.exe" | "bodian_pc.exe" | "kwmusic.exe"
+            | "sodamusic.exe" | "汽水音乐" | "spotify" | "spotify.exe"
+    )
+}
+
+#[cfg(windows)]
+fn fill_player_timeline(media:&mut NowPlaying) {fill_player_timeline_with(media,false);}
+
+#[cfg(windows)]
+fn fill_player_timeline_with(media:&mut NowPlaying,confirming_seek:bool) {
+    if media.kind()==MediaKind::Video || (!confirming_seek && !should_probe_uia(&media.source)) {
+        return;
+    }
+    let smtc_missing=media.sampled_at.is_none();
+    let prefer_uia=player_progress::preferred(media);
+    let log_topic=media.is_music().then(||format!("无障碍进度 · {}",media.source));
+    let miss=match player_progress::read_detail(media) {
+        Ok((position,duration))=>{
+            let stale_smtc=!smtc_missing
+                && (media.duration<=0.0 || (duration-media.duration).abs()<2.0)
+                && (position-media.position).abs()>2.5;
+            if smtc_missing || confirming_seek || prefer_uia || stale_smtc {
+                media.position=position;
+                if duration>0.0 {media.duration=duration;}
+                media.sampled_at=Some(std::time::Instant::now());
+                media.event_time_ms=None;
+                if let Some(topic)=&log_topic {music_log::state(topic,"已读取无障碍进度控件");}
+            }
+            return;
+        }
+        Err(miss)=>miss,
+    };
+    if smtc_missing || prefer_uia {
+        if let Some((position,duration))=player_progress::remembered(media) {
+            media.position=position;
+            if duration>0.0 {media.duration=duration;}
+            media.sampled_at=None;
+            media.event_time_ms=None;
+            if let Some(topic)=&log_topic {
+                let msg=match miss {
+                    player_progress::ReadError::WindowHiddenOrMinimized=>"窗口最小化或隐藏，沿用最近确认进度",
+                    player_progress::ReadError::NoControl=>"暂未读到进度控件，沿用最近确认进度",
+                };
+                music_log::state(topic,msg);
+            }
+            return;
+        }
+        if smtc_missing {
+            if let Some(topic)=&log_topic {
+                let msg=match miss {
+                    player_progress::ReadError::WindowHiddenOrMinimized=>"窗口最小化或隐藏，使用本地估算",
+                    player_progress::ReadError::NoControl=>"未发现无障碍进度控件，使用本地估算",
+                };
+                music_log::state(topic,msg);
+            }
+        }
+    }
+}
+
 /// 系统事件可用时的定时检查间隔：系统会话的变化由事件即时唤醒，只需低频兜底；
-/// 进度靠读播放器内存的来源（酷狗、网易云、波点、酷我）没有事件，仍按原间隔读取。
-fn event_interval(requested:u32,idle:bool,source:&str)->u32 {
+/// 进度靠读播放器内存或无障碍控件（缺少 SMTC 时间戳）的来源没有进度事件，仍按原间隔读取。
+fn event_interval(requested:u32,idle:bool,source:&str,smtc_event_timed:bool)->u32 {
     if idle {return idle_interval(requested).max(3000);}
     let memory=matches!(source.to_ascii_lowercase().as_str(),"kugou"|"kugou.exe"|"cloudmusic.exe"|"bodian_pc.exe"|"kwmusic.exe");
-    if memory {requested}else{requested.max(1000)}
+    if !smtc_event_timed && should_probe_uia(source) {requested.min(250)}
+    else if memory {requested}
+    else {requested.max(1000)}
 }
 
 #[cfg(windows)]
@@ -457,15 +588,17 @@ fn query_system(artwork:&mut ArtworkCache) -> Result<Option<NowPlaying>,()> {
     // 先比较全部会话；视频不能遮挡音乐，封面只为最终选中的会话读取。
     let previous=artwork.system.as_ref().map(|(media,_)|media.source.clone());
     let mut unreadable_previous=false;
-    let (session,mut media)=sessions.iter().filter_map(|session|{
+    let mut candidates:Vec<_>=sessions.iter().filter_map(|session|{
         let media=read_session(session,artwork);
         if media.is_none() && session.SourceAppUserModelId().ok().is_some_and(|id|previous.as_deref()==Some(id.to_string().as_str())){unreadable_previous=true;}
         media.map(|media|(session,media))
-    })
-        .min_by_key(|(_,media)|media_rank(media)).ok_or(())?;
+    }).collect();
+    let index=select_system_session(&candidates).ok_or(())?;
+    let (session,mut media)=candidates.swap_remove(index);
     music_log::player(&media.source);
     // 当前播放器正在重载时，不把暂停中的另一客户端当成用户切换了播放源。
-    if media_rank(&media)>0 && unreadable_previous{return Err(());}
+    if media_rank(&media)>1 && unreadable_previous{return Err(());}
+    fill_player_timeline(&mut media);
     let key=format!("{}|{}|{}|{}",media.source,media.title,media.artist,media.album);
     let session=session.clone();
     let title=media.title.clone();
@@ -527,11 +660,11 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
         }
     }
     let source=media_text(session.SourceAppUserModelId())?;
-    let mut has_position=position>0.0 || duration>0.0 || event_time_ms.is_some();
+    let mut has_position=position>0.0 || event_time_ms.is_some();
     if source.eq_ignore_ascii_case("cloudmusic.exe") && duration<=0.0 {
         if let Some((current,total))=netease_timeline::timeline(playing) {
             // 自动适配的版本只有进度，时长由网易云本机数据补齐。
-            position=current;if total>0.0{duration=total;}sampled_at=Some(std::time::Instant::now());has_position=true;
+            position=current;if total>0.0{duration=total;}sampled_at=Some(std::time::Instant::now());event_time_ms=None;has_position=true;
         }
     }
     if source.to_ascii_lowercase().contains("kugou") {
@@ -540,7 +673,7 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
             if duration<=0.0{duration=total;}
         }
         if let Some(current)=netease_timeline::kugou_position(playing) {
-            position=current;sampled_at=Some(std::time::Instant::now());has_position=true;
+            position=current;sampled_at=Some(std::time::Instant::now());event_time_ms=None;has_position=true;
         }
     }
     let mut album=media_text(props.AlbumTitle())?;
@@ -607,6 +740,35 @@ impl ControlWorker {
     }
 }
 
+#[cfg(windows)]
+fn find_source_session(source:&str)->Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    };
+    let mgr=media_result(Manager::RequestAsync)?;
+    let mut sessions=mgr.GetCurrentSession().ok().into_iter().collect::<Vec<_>>();
+    if let Ok(all)=mgr.GetSessions() {
+        for session in all {if !sessions.contains(&session){sessions.push(session);}}
+    }
+    // 仅使用进程内同步快照排序，避免在控制线程触发慢会话的异步属性查询而进入退避。
+    sessions.into_iter()
+        .filter(|s|s.SourceAppUserModelId().ok().is_some_and(|id|id.to_string().eq_ignore_ascii_case(source)))
+        .enumerate()
+        .min_by_key(|(order,session)|{
+            let info=session.GetPlaybackInfo().ok();
+            let video=info.as_ref().and_then(|i|i.PlaybackType().ok()).and_then(|k|k.Value().ok()).is_some_and(|k|k.0==2);
+            let playing=info.as_ref().and_then(|i|i.PlaybackStatus().ok())==Some(Status::Playing);
+            let timed=session.GetTimelineProperties().ok().is_some_and(|tl|{
+                tl.Position().ok().is_some_and(|p|p.Duration>0)
+                    || tl.EndTime().ok().is_some_and(|e|e.Duration>0)
+                    || tl.LastUpdatedTime().ok().is_some_and(|at|at.UniversalTime>116444736000000000)
+            });
+            (video,!playing,!timed,*order)
+        })
+        .map(|(_,session)|session)
+}
+
 /// 控制当前媒体会话（播放/暂停、上一首、下一首）。
 #[cfg(windows)]
 pub fn control(cmd: Transport,source:&str) {
@@ -615,10 +777,8 @@ pub fn control(cmd: Transport,source:&str) {
     if let Transport::Seek(seconds)=cmd {let _=seek(seconds,source);return;}
     if source.eq_ignore_ascii_case("bodian_pc.exe"){let _=bodian::control(cmd);return;}
     if source.eq_ignore_ascii_case("kwmusic.exe"){let _=kuwo::control(cmd);return;}
-    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
     let _apartment=init_winrt();
-    let session=media_result(GlobalSystemMediaTransportControlsSessionManager::RequestAsync)
-        .and_then(|mgr|mgr.GetSessions().ok()).and_then(|sessions|sessions.into_iter().find(|session|session.SourceAppUserModelId().ok().is_some_and(|id|id.to_string()==source)));
+    let session=find_source_session(source);
     let Some(session)=session else{
         if source.eq_ignore_ascii_case("cloudmusic.exe"){netease_playback::control(cmd);}
         return;
@@ -664,11 +824,10 @@ pub fn seek(seconds:f64,source:&str)->bool {
         if native{return true;}
     }
     let _apartment=init_winrt();
-    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
-    let session=media_result(Manager::RequestAsync).and_then(|mgr|mgr.GetSessions().ok())
-        .and_then(|sessions|sessions.into_iter().find(|s|s.SourceAppUserModelId().ok().is_some_and(|id|id.to_string().eq_ignore_ascii_case(source))));
+    let session=find_source_session(source);
     if apple_music::is_source(source){return session.as_ref().is_some_and(|session|seek_apple(session,source,seconds));}
     let native=is_qqmusic(source);
+    if !native{return session.as_ref().is_some_and(|session|seek_standard(session,seconds));}
     let timeline=||->Option<(f64,f64)>{
         let tl=session.as_ref()?.GetTimelineProperties().ok()?;
         Some((tl.Position().ok()?.Duration as f64/10_000_000.0,tl.EndTime().ok()?.Duration as f64/10_000_000.0))
@@ -680,7 +839,6 @@ pub fn seek(seconds:f64,source:&str)->bool {
     let paused_qq=native && session.as_ref().and_then(|s|s.GetPlaybackInfo().ok())
         .and_then(|info|info.PlaybackStatus().ok()).is_some_and(|status|status!=windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     let accepted=(!native || enabled) && session.as_ref().and_then(|s|media_result(||s.TryChangePlaybackPositionAsync((target*10_000_000.0)as i64)))==Some(true);
-    if !native{return accepted;}
     // 依次尝试：系统接口 → QQ 音乐自带的 /seekto 命令 → 点击界面进度条（旧版）。每一级都回读位置确认。
     for stage in 0..3 {
         match stage {
@@ -708,6 +866,50 @@ pub fn seek(seconds:f64,source:&str)->bool {
         }
     }
     false
+}
+
+#[cfg(windows)]
+fn seek_standard(session:&windows::Media::Control::GlobalSystemMediaTransportControlsSession,seconds:f64)->bool {
+    let mut cache=ArtworkCache::default();
+    let Some(mut before)=read_session(session,&mut cache) else{return false;};
+    if before.kind()==MediaKind::Video{return false;}
+    let before_has_smtc_timeline=before.sampled_at.is_some();
+    let before_event=before.event_time_ms;
+    fill_player_timeline(&mut before);
+    let prefer_uia=player_progress::preferred(&before);
+    let can_probe_uia=should_probe_uia(&before.source);
+    let target=if before.duration>0.0{seconds.min(before.duration)}else{seconds};
+    let smtc_seek_enabled=session.GetPlaybackInfo().ok().and_then(|i|i.Controls().ok())
+        .and_then(|c|c.IsPlaybackPositionEnabled().ok()).unwrap_or(false);
+    // 仅当播放器确实上报了 SMTC 时间轴且声明支持进度控制（或不属于通用无障碍探测范围）时才先尝试系统跳转，避免在无 SMTC 时间轴的播放器上空等 800ms。
+    let try_smtc=!can_probe_uia || (smtc_seek_enabled && before_has_smtc_timeline && !prefer_uia);
+    let accepted=try_smtc && media_result(||session.TryChangePlaybackPositionAsync((target*10_000_000.0) as i64))==Some(true);
+    if accepted && !can_probe_uia {
+        return true;
+    }
+    if accepted {
+        let started=std::time::Instant::now();
+        while started.elapsed()<Duration::from_millis(350) {
+            std::thread::sleep(Duration::from_millis(35));
+            let Some(mut current)=read_session(session,&mut cache) else{continue;};
+            if !crate::lyrics::same_song(&before.title,&before.artist,&current.title,&current.artist){return false;}
+            let smtc_updated=current.event_time_ms.is_some() && current.event_time_ms!=before_event;
+            if smtc_updated && seek_arrived(current.position,target,started.elapsed().as_secs_f64()) {return true;}
+            fill_player_timeline_with(&mut current,true);
+            if before.duration>0.0 && current.duration>0.0 && (before.duration-current.duration).abs()>3.0{return false;}
+            if current.sampled_at.is_some() && seek_arrived(current.position,target,started.elapsed().as_secs_f64()){return true;}
+        }
+    }
+    if !can_probe_uia || !player_progress::seek(&before,target){return accepted && before_has_smtc_timeline && !prefer_uia;}
+    if before.playing {return true;}
+    // 原本处于暂停时，部分播放器点按进度条后会自动续播；短等一次确认并在必要时恢复暂停，播放中不额外阻塞。
+    std::thread::sleep(Duration::from_millis(80));
+    let Some(current)=read_session(session,&mut cache) else{return true;};
+    if !crate::lyrics::same_song(&before.title,&before.artist,&current.title,&current.artist){return false;}
+    if current.playing {
+        return media_result(||session.TryPauseAsync())==Some(true);
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -834,21 +1036,88 @@ pub(crate) fn diagnostic_sessions() -> Result<Vec<serde_json::Value>, MediaQuery
 #[cfg(not(windows))]
 fn init_winrt() {}
 
-// 音乐客户端可能重复上报同一播放位置，保留该位置首次采样的时间。
+// 音乐客户端可能重复上报同一播放位置，或在暂停/续播时未更新系统时间轴；统一维护采样时刻与暂停基准。
 #[derive(Default)]
-struct PlaybackClock { previous: Option<NowPlaying> }
+struct PlaybackClock {
+    previous: Option<NowPlaying>,
+    frozen_timeline: Option<(u64, f64, Option<std::time::Instant>)>,
+}
 impl PlaybackClock {
     fn update(&mut self, media: &mut NowPlaying) {
-        if !media.is_music() || media.sampled_at.is_none() {
+        let Some(now) = media.sampled_at else {
+            self.previous = None;
+            self.frozen_timeline = None;
+            return;
+        };
+        self.update_at(media, now);
+    }
+
+    fn update_at(&mut self, media: &mut NowPlaying, now: std::time::Instant) {
+        if media.kind()==MediaKind::Video || media.title.trim().is_empty() || media.sampled_at.is_none() {
             self.previous=None;
+            self.frozen_timeline=None;
             return;
         }
-        if let Some(previous)=&self.previous {
-            if media.playing && previous.playing && media.source==previous.source
+        let same_track=self.previous.as_ref().is_some_and(|previous|{
+            media.source==previous.source
                 && media.title==previous.title && media.artist==previous.artist && media.album==previous.album
                 && media.song_id==previous.song_id
-                && media.position==previous.position && previous.sampled_at.is_some() {
-                media.sampled_at=previous.sampled_at;
+        });
+        if !same_track {
+            self.frozen_timeline=None;
+        }
+        if let Some((stamp,base,running_since))=self.frozen_timeline {
+            if media.event_time_ms==Some(stamp) {
+                let mut pos=base+running_since.map_or(0.0,|since|now.saturating_duration_since(since).as_secs_f64());
+                if media.duration>0.0 {pos=pos.min(media.duration);}
+                if media.playing {
+                    if let Some(since)=running_since {
+                        media.position=base;
+                        media.sampled_at=Some(since);
+                    } else {
+                        self.frozen_timeline=Some((stamp,pos,Some(now)));
+                        media.position=pos;
+                        media.sampled_at=Some(now);
+                    }
+                } else {
+                    self.frozen_timeline=Some((stamp,pos,None));
+                    media.position=pos;
+                    media.sampled_at=Some(now);
+                }
+                self.previous=Some(media.clone());
+                return;
+            }
+            self.frozen_timeline=None;
+        }
+        if same_track {
+            if let Some(previous)=&self.previous {
+                if previous.playing && !media.playing && media.event_time_ms.is_some() && media.event_time_ms==previous.event_time_ms {
+                    if let (Some(stamp),Some(prev_sampled))=(media.event_time_ms,previous.sampled_at) {
+                        let mut paused_pos=previous.position+now.saturating_duration_since(prev_sampled).as_secs_f64();
+                        if media.duration>0.0 {paused_pos=paused_pos.min(media.duration);}
+                        if (paused_pos-media.position).abs()>0.5 {
+                            self.frozen_timeline=Some((stamp,paused_pos,None));
+                            media.position=paused_pos;
+                            media.sampled_at=Some(now);
+                            self.previous=Some(media.clone());
+                            return;
+                        }
+                    }
+                }
+                if !previous.playing && media.playing && media.event_time_ms.is_some() && media.event_time_ms==previous.event_time_ms {
+                    if let Some(stamp)=media.event_time_ms {
+                        // 暂停期间未变动的 LastUpdatedTime 所经过的墙钟时间全为暂停时长，续播从暂停位置重新起算。
+                        self.frozen_timeline=Some((stamp,previous.position,Some(now)));
+                        media.position=previous.position;
+                        media.sampled_at=Some(now);
+                        self.previous=Some(media.clone());
+                        return;
+                    }
+                }
+                if media.playing && previous.playing
+                    && media.position==previous.position && previous.sampled_at.is_some() {
+                    media.sampled_at=previous.sampled_at;
+                }
             }
         }
         self.previous=Some(media.clone());
@@ -970,11 +1239,15 @@ pub const POLL_BACKGROUND:Duration=Duration::from_millis(1000);
 fn idle_interval(requested:u32)->u32{requested.saturating_mul(4).clamp(1000,2000)}
 impl Poller {
     pub fn store(&self,enabled:bool,order:std::sync::atomic::Ordering){self.enabled.store(enabled,order);}
+    /// 立即唤醒后台采样线程补查一次，使刚完成的播放控制或跳转马上回写到界面。
+    pub fn wake(&self){
+        if let Some(worker)=&self.worker{worker.thread().unpark();}
+    }
     /// 调整采样间隔；变快时立即唤醒采样线程补查一次，展开音乐页或点控制按钮后马上看到最新状态。
     pub fn set_interval(&self,interval:Duration){
         let ms=interval.as_millis().clamp(50,10_000) as u32;
         let previous=self.interval_ms.swap(ms,std::sync::atomic::Ordering::Relaxed);
-        if ms<previous {if let Some(worker)=&self.worker{worker.thread().unpark();}}
+        if ms<previous {self.wake();}
     }
 }
 impl Drop for Poller {
@@ -1040,10 +1313,21 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
             if idle {
                 artwork.clear(true);
             }
+            let smtc_event_timed=np.event_time_ms.is_some();
             if let Ok(mut cur) = state.lock() {
+                let now_check=std::time::Instant::now();
+                let extrapolate=|m:&NowPlaying| {
+                    let extra=match (m.playing,m.sampled_at) {(true,Some(at))=>now_check.saturating_duration_since(at).as_secs_f64(),_=>0.0};
+                    let pos=m.position+extra;
+                    if m.duration>0.0 {pos.min(m.duration)} else {pos}
+                };
+                let jumped=cur.sampled_at.is_some() && np.sampled_at.is_some()
+                    && (extrapolate(&cur)-extrapolate(&np)).abs()>1.0;
                 let changed=cur.title!=np.title || cur.artist!=np.artist || cur.playing!=np.playing
                     || cur.source!=np.source || cur.song_id!=np.song_id || cur.duration!=np.duration || cur.volume!=np.volume
                     || cur.sampled_at.is_some()!=np.sampled_at.is_some()
+                    || jumped
+                    || (!np.playing && (cur.position-np.position).abs()>0.05)
                     || cur.artwork.as_ref().zip(np.artwork.as_ref()).map_or(cur.artwork.is_some()!=np.artwork.is_some(),|(old,new)|!Arc::ptr_eq(old,new));
                 *cur = np;
                 if changed{ctx.request_repaint();}
@@ -1053,7 +1337,7 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
             let evented=artwork.events.as_ref().is_some_and(MediaEvents::active);
             #[cfg(not(windows))]
             let evented=false;
-            let wait=if evented{event_interval(wait,idle,&selected_source)}else if idle{idle_interval(wait)}else{wait};
+            let wait=if evented{event_interval(wait,idle,&selected_source,smtc_event_timed)}else if idle{idle_interval(wait)}else{wait};
             std::thread::park_timeout(Duration::from_millis(wait.into()));
         }
     });
@@ -1063,6 +1347,165 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlisted_music_players_are_recognised_across_exe_packaged_and_custom_aumids() {
+        for source in [
+            "foobar2000.exe", "AIMP.exe", "MusicBee.exe", "lx-music.exe", "listen1.exe",
+            "YesPlayMusic.exe", "PotPlayer.exe", "vlc.exe", "Muyu.exe",
+            "UnlistedVendor.MusicPlayer_8wekyb3d8bbwe!App", "com.example.desktop.player",
+            "spotify.exe", "kwmusic.exe", "cloudmusic.exe", "QQMusic.exe", "Tencent.QQMusic",
+        ] {
+            let np = NowPlaying {
+                title: "测试曲目".into(),
+                source: source.into(),
+                playback_type: MediaKind::Music,
+                playing: true,
+                ..Default::default()
+            };
+            assert_eq!(np.kind(), MediaKind::Music, "{source} 声明 Music 时应直接识别为音乐");
+        }
+    }
+
+    #[test]
+    fn multi_session_player_prefers_the_timed_session_for_the_same_track() {
+        for source in ["foobar2000.exe", "MusicBee.exe", "Chrome"] {
+            let metadata = NowPlaying {
+                source: source.into(), title: "Track".into(), artist: "Artist".into(), album: "Album".into(),
+                playback_type: MediaKind::Music, playing: true, ..Default::default()
+            };
+            let timed = NowPlaying {
+                position: 86.0, duration: 240.0, sampled_at: Some(std::time::Instant::now()), ..metadata.clone()
+            };
+            assert_eq!(select_system_session(&[(0, metadata.clone()), (1, timed.clone())]), Some(1));
+            assert_eq!(select_system_session(&[(0, timed.clone()), (1, metadata.clone())]), Some(0));
+            for unrelated in [
+                NowPlaying { source: "OtherPlayer.exe".into(), ..timed.clone() },
+                NowPlaying { title: "Other track".into(), ..timed.clone() },
+                NowPlaying { artist: "Other artist".into(), ..timed.clone() },
+                NowPlaying { playing: false, ..timed },
+            ] {
+                assert_eq!(select_system_session(&[(0, metadata.clone()), (1, unrelated)]), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn playing_confirmable_unknown_session_is_not_blocked_by_paused_player_while_artistless_or_rejected_yields() {
+        clear_unknown_rejected();
+        let confirmable = NowPlaying { title: "Track".into(), artist: "Artist".into(), source: "Chrome".into(), playing: true, ..Default::default() };
+        let artistless = NowPlaying { title: "Untitled page".into(), source: "SomeApp.exe".into(), playing: true, ..Default::default() };
+        let paused = NowPlaying { title: "Paused track".into(), artist: "Artist".into(), source: "cloudmusic.exe".into(), playback_type: MediaKind::Music, ..Default::default() };
+        let video = NowPlaying { title: "Video".into(), playing: true, playback_type: MediaKind::Video, ..Default::default() };
+        assert!(media_rank(&confirmable) < media_rank(&paused));
+        assert!(media_rank(&paused) < media_rank(&artistless), "缺少歌手的未知会话无法严格查词确认，不应遮挡暂停中的音乐");
+        assert!(media_rank(&artistless) < media_rank(&video));
+        assert_eq!(choose_media_for_source(Some(confirmable.clone()), Some(paused.clone()), "cloudmusic.exe", false).unwrap().source, "Chrome");
+        assert_eq!(choose_media_for_source(Some(artistless), Some(paused.clone()), "cloudmusic.exe", false).unwrap().source, "cloudmusic.exe");
+
+        // 严格查词否定后，未知网页视频自动让回给暂停中的音乐播放器；换歌后重新获得核验资格。
+        mark_unknown_rejected("Chrome", "Track", "Artist");
+        assert!(media_rank(&paused) < media_rank(&confirmable), "已否定的未知会话不能继续遮挡暂停中的音乐");
+        assert_eq!(choose_media_for_source(Some(confirmable), Some(paused.clone()), "cloudmusic.exe", false).unwrap().source, "cloudmusic.exe");
+        let next_song = NowPlaying { title: "Next Song".into(), artist: "Artist".into(), source: "Chrome".into(), playing: true, ..Default::default() };
+        assert!(media_rank(&next_song) < media_rank(&paused));
+        clear_unknown_rejected();
+    }
+
+    #[test]
+    fn browser_and_video_containers_require_both_album_and_artist_and_exclude_video_platforms() {
+        for container in [
+            "Chrome", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
+            "qqbrowser.exe", "quark.exe", "360chrome.exe", "WeChatAppEx.exe", "bilibili.exe", "douyin.exe",
+        ] {
+            let mut np = NowPlaying {
+                title: "内容标题".into(), source: container.into(),
+                playback_type: MediaKind::Music, ..Default::default()
+            };
+            assert_eq!(np.kind(), MediaKind::Unknown, "{container} 无歌手与专辑时不能直接当作歌曲");
+            np.artist = "创作者".into();
+            assert_eq!(np.kind(), MediaKind::Unknown, "{container} 缺少专辑时应先待查词确认");
+            np.album = "专辑".into();
+            assert_eq!(np.kind(), MediaKind::Music);
+            np.artist.clear();
+            assert_eq!(np.kind(), MediaKind::Unknown, "{container} 缺少歌手时不能直接认作歌曲");
+            np.artist = "UP主".into();
+            for album in ["YouTube", "bilibili", "抖音", "哔哩哔哩"] {
+                np.album = album.into();
+                assert_eq!(np.kind(), MediaKind::Video, "{container} 专辑 {album} 应排除为视频");
+            }
+        }
+    }
+
+    #[test]
+    fn playback_clock_preserves_unknown_media_and_handles_unupdated_pause_timeline() {
+        let mut clock = PlaybackClock::default();
+        let start = std::time::Instant::now();
+        // 待确认的浏览器媒体在查词期间也要保持采样基准。
+        let mut unknown = NowPlaying {
+            source: "Chrome".into(), title: "Track".into(), artist: "Artist".into(),
+            playback_type: MediaKind::Music, position: 10.0, duration: 120.0,
+            playing: true, sampled_at: Some(start), ..Default::default()
+        };
+        assert_eq!(unknown.kind(), MediaKind::Unknown);
+        clock.update(&mut unknown);
+        unknown.sampled_at = Some(start + Duration::from_secs(2));
+        clock.update(&mut unknown);
+        assert_eq!(unknown.sampled_at, Some(start));
+
+        // 第三方播放器仅在开播时写入一次 LastUpdatedTime，暂停与续播未刷新 TimelineProperties：
+        // 暂停时不应跳回 0 秒，续播后也不应把暂停时长算进进度；一旦播放器真正刷新时间轴则立即接管。
+        let mut clock = PlaybackClock::default();
+        let mut third_party = NowPlaying {
+            source: "DesktopPlayer.exe".into(), title: "Song".into(), artist: "Singer".into(),
+            playback_type: MediaKind::Music, position: 0.0, duration: 200.0,
+            playing: true, sampled_at: Some(start), event_time_ms: Some(1_700_000_000_000),
+            ..Default::default()
+        };
+        clock.update_at(&mut third_party, start);
+
+        let pause_at = start + Duration::from_secs(30);
+        let mut paused = NowPlaying { playing: false, position: 0.0, sampled_at: Some(pause_at), ..third_party.clone() };
+        clock.update_at(&mut paused, pause_at);
+        assert!((paused.position - 30.0).abs() < 0.01, "未更新系统时间轴的暂停不能回退到 0 秒");
+
+        let still_paused = pause_at + Duration::from_secs(20);
+        let mut paused_poll = NowPlaying { sampled_at: Some(still_paused), ..paused.clone() };
+        clock.update_at(&mut paused_poll, still_paused);
+        assert!((paused_poll.position - 30.0).abs() < 0.01, "暂停期间位置保持冻结");
+
+        let resume_at = pause_at + Duration::from_secs(20);
+        // 模拟 read_session 按旧 LastUpdatedTime 外推了 50 秒（含 20 秒暂停时长）。
+        let mut resumed = NowPlaying { playing: true, position: 50.0, sampled_at: Some(resume_at), ..third_party.clone() };
+        clock.update_at(&mut resumed, resume_at);
+        assert!((resumed.position - 30.0).abs() < 0.01, "续播不能把暂停的 20 秒算进进度");
+        assert_eq!(resumed.sampled_at, Some(resume_at));
+
+        let five_later = resume_at + Duration::from_secs(5);
+        let mut advancing = NowPlaying { playing: true, position: 55.0, sampled_at: Some(five_later), ..third_party.clone() };
+        clock.update_at(&mut advancing, five_later);
+        let live = advancing.position + five_later.duration_since(advancing.sampled_at.unwrap()).as_secs_f64();
+        assert!((live - 35.0).abs() < 0.01, "续播 5 秒后应位于 35 秒，实际 {live}");
+
+        // 播放器真正执行了跳转并刷新 LastUpdatedTime（例如暂停中拖回 0 秒，再静置 10 秒后续播且未刷新时间戳）：
+        let paused_seek_at = five_later + Duration::from_secs(1);
+        let mut paused_seek = NowPlaying {
+            playing: false, position: 0.0, sampled_at: Some(paused_seek_at),
+            event_time_ms: Some(1_700_000_056_000), ..third_party.clone()
+        };
+        clock.update_at(&mut paused_seek, paused_seek_at);
+        assert_eq!(paused_seek.position, 0.0);
+
+        let resume_after_seek = paused_seek_at + Duration::from_secs(10);
+        // 模拟 read_session 把暂停等待的 10 秒外推到了 position=10.0。
+        let mut resumed_after_seek = NowPlaying {
+            playing: true, position: 10.0, sampled_at: Some(resume_after_seek),
+            event_time_ms: Some(1_700_000_056_000), ..third_party
+        };
+        clock.update_at(&mut resumed_after_seek, resume_after_seek);
+        assert_eq!(resumed_after_seek.position, 0.0, "暂停跳转后续播不能把暂停等待时间算进播放进度");
+        assert_eq!(resumed_after_seek.sampled_at, Some(resume_after_seek));
+    }
     #[test]
     fn qqmusic_is_recognised_by_old_and_new_session_names(){
         for source in ["QQMusic.exe","qqmusic","Tencent.QQMusic"] {
@@ -1296,13 +1739,18 @@ mod tests {
     #[test]
     fn event_mode_slows_only_sources_that_send_system_events(){
         let fast=POLL_FAST.as_millis() as u32;
-        assert_eq!(event_interval(fast,false,"QQMusic.exe"),1000,"系统会话的变化由事件唤醒，定时检查只需兜底");
-        assert_eq!(event_interval(fast,false,"汽水音乐"),1000);
+        assert_eq!(event_interval(fast,false,"QQMusic.exe",true),1000,"系统会话的变化由事件唤醒，定时检查只需兜底");
+        assert_eq!(event_interval(fast,false,"汽水音乐",false),1000);
+        assert_eq!(event_interval(fast,false,"Chrome",false),1000);
         for source in ["kugou","cloudmusic.exe","bodian_pc.exe","kwmusic.exe"] {
-            assert_eq!(event_interval(fast,false,source),fast,"{source} 的进度靠读内存，没有事件，保持原间隔");
+            assert_eq!(event_interval(fast,false,source,true),fast,"{source} 的进度靠读内存，没有事件，保持原间隔");
         }
-        assert_eq!(event_interval(2000,false,"QQMusic.exe"),2000,"本来就更慢的不变快");
-        assert_eq!(event_interval(fast,true,""),3000,"没在播放时播放器开始放歌也会发事件");
+        for source in ["Muyu.exe","foobar2000.exe","lx-music.exe"] {
+            assert_eq!(event_interval(fast,false,source,false),fast,"{source} 缺少 SMTC 时间戳时靠 UIA 回读，保持原间隔");
+            assert_eq!(event_interval(fast,false,source,true),1000,"有 SMTC 时间戳时按事件兜底间隔");
+        }
+        assert_eq!(event_interval(2000,false,"QQMusic.exe",true),2000,"本来就更慢的不变快");
+        assert_eq!(event_interval(fast,true,"",false),3000,"没在播放时播放器开始放歌也会发事件");
     }
 
     #[test]

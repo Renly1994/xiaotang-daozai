@@ -207,6 +207,11 @@ pub fn fetch_for_display(source:&str,track:&str,artist:&str,duration:f64,song_id
 
 /// `manual`：用户手动重试，跳过近期「没有歌词」的记录。网络失败仍不会被记成没有歌词。
 pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>,cached:Option<Lyrics>,manual:bool)->Result<(Lyrics,bool),FetchError>{
+    fetch_for_confirmation(source,track,artist,duration,song_id,cached,manual,true)
+}
+
+/// `confirmed` 为假时表示待确认的未知媒体：按隐私约定，未确认为同步歌词前不在诊断日志记录标题与创作者。
+pub(crate) fn fetch_for_confirmation(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>,cached:Option<Lyrics>,manual:bool,confirmed:bool)->Result<(Lyrics,bool),FetchError>{
     take_trace();
     let _skip=SkipNegative::set(manual);
     let started=std::time::Instant::now();
@@ -229,10 +234,16 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
         fetch_for_source(source,track,artist,duration,song_id).map(|lyrics|(lyrics,false))
     })();
     let summary=outcome(&result.as_ref().map(|(lyrics,_)|lyrics.clone()).map_err(Clone::clone));
-    let id=song_id.map(|id|format!(" ID={id}")).unwrap_or_default();
-    let line=format!("{} {source} · {track} - {artist}{id} → {} → 结果:{summary} 用时{}ms\n",
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
-        take_trace().join(" → "),started.elapsed().as_millis());
+    let synced_match=result.as_ref().is_ok_and(|(l,_)|l.synced && l.lines.iter().any(|line|!line.text.trim().is_empty()));
+    let now_secs=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let trace_text=take_trace().join(" → ");
+    let elapsed_ms=started.elapsed().as_millis();
+    let line=if confirmed || synced_match {
+        let id=song_id.map(|id|format!(" ID={id}")).unwrap_or_default();
+        format!("{now_secs} {source} · {track} - {artist}{id} → {trace_text} → 结果:{summary} 用时{elapsed_ms}ms\n")
+    } else {
+        format!("{now_secs} {source} · 待确认媒体 → 结果:{summary} 用时{elapsed_ms}ms\n")
+    };
     // 测试时不写，免得把模拟数据混进用户的真实诊断日志。
     if !cfg!(test) {crate::resources::append_log(&crate::model::config_dir().join("diagnostics"),"lyrics.log",&line);}
     result
@@ -515,20 +526,41 @@ fn search_terms(track:&str,artist:&str)->(String,String) {
     (split_feature(&clean_title(track)).0.to_owned(),split_feature(artist).0.to_owned())
 }
 
-/// 候选的歌名和歌手是否对得上。`lead_only` 为假时要求歌手集合完全相同；
-/// 为真时是严格匹配落空后的第二轮：播放器（如网易云的系统媒体会话）常只上报主艺人，
-/// 播放侧只有一位歌手、歌名不含 feat 时，允许候选为包含这位主艺人的合唱署名（#202）。
-fn credit_match(played:&(String,Vec<String>),track:&str,candidate:&(String,Vec<String>),lead_only:bool)->bool {
+fn primary_artist(artist:&str)->String {
+    split_feature(artist).0.split(['/', '、', ',', '，', '&', ';', '；']).map(normalized).find(|s|!s.is_empty()).unwrap_or_default()
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum CreditMode {Exact,SingleLead,SharedPrimary}
+
+/// 候选的歌名和歌手是否对得上：
+/// 1. `Exact`：歌手集合完全相同；
+/// 2. `SingleLead`：播放器只报一位主艺人且歌名不含 feat 时，允许包含该主艺人的合唱署名（#202）；
+/// 3. `SharedPrimary`：跨平台多艺人曲目的合作方/团体署名写法常有差异（如「浮萍草 / 东北宣传部」与「浮萍草 / 东北宣传队」），
+///    歌名不含显式 feat 且双方首位主艺人完全一致时作为第三顺位候选，仍受歌名版本与时长严格约束。
+fn credit_match_mode(
+    played:&(String,Vec<String>),played_primary:&str,track:&str,
+    candidate:&(String,Vec<String>),candidate_primary:&str,mode:CreditMode,
+)->bool {
     if played.1.is_empty() || played.0!=candidate.0 {return false;}
-    if !lead_only {return played.1==candidate.1;}
-    played.1.len()==1 && split_feature(&clean_title(track)).1.is_empty() && candidate.1.contains(&played.1[0])
+    match mode {
+        CreditMode::Exact=>played.1==candidate.1,
+        CreditMode::SingleLead=>played.1.len()==1 && split_feature(&clean_title(track)).1.is_empty() && candidate.1.contains(&played.1[0]),
+        CreditMode::SharedPrimary=>{
+            split_feature(&clean_title(track)).1.is_empty()
+                && (played.1.len()>1 || candidate.1.len()>1)
+                && !played_primary.is_empty()
+                && played_primary==candidate_primary
+        }
+    }
 }
 
 fn netease_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration:f64)->Vec<u64> {
     let title=normalized(track);
     let identity=song_identity(track,artist);
+    let played_primary=primary_artist(artist);
     let mut matches=Vec::new();
-    for lead_only in [false,true] {
+    for mode in [CreditMode::Exact,CreditMode::SingleLead,CreditMode::SharedPrimary] {
     if !matches.is_empty() {break;}
     for item in items {
         let Some(id)=item.get("id").and_then(|v|v.as_u64()) else{continue;};
@@ -537,7 +569,7 @@ fn netease_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration
         let artists=item.get("artists").or_else(||item.get("ar")).and_then(|v|v.as_array());
         let Some(artists)=artists else{continue;};
         let names=artists.iter().filter_map(|a|a.get("name")?.as_str()).collect::<Vec<_>>().join("、");
-        if !credit_match(&identity,track,&song_identity(name,&names),lead_only){continue;}
+        if !credit_match_mode(&identity,&played_primary,track,&song_identity(name,&names),&primary_artist(&names),mode){continue;}
         let candidate_duration=item.get("duration").or_else(||item.get("dt")).and_then(|v|v.as_f64()).unwrap_or_default()/1000.0;
         let difference=if duration>0.0 {(candidate_duration-duration).abs()}else{0.0};
         if duration>0.0 && difference>(duration*0.03).max(10.0){continue;}
@@ -619,13 +651,30 @@ fn qq_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration:f64)
 fn fetch_qqmusic(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,FetchError> {
     if track.trim().is_empty() || artist.trim().is_empty(){return Err(FetchError::IncompleteMetadata);}
     let (query_title,query_artist)=search_terms(track,artist);
-    let query=urlencode(&format!("{query_title} {query_artist}"));
-    let result=request_json_with_retry(&format!("{base}/soso/fcgi-bin/client_search_cp?w={query}&format=json&p=1&n=12"),"https://y.qq.com/",true)?;
-    if result["code"].as_i64()!=Some(0){return Err(FetchError::Unavailable("QQ 音乐搜索未成功".into()));}
-    let items=result.pointer("/data/song/list").and_then(|v|v.as_array()).ok_or_else(||FetchError::InvalidResponse("QQ 音乐未返回歌曲列表".into()))?;
+    let mut queries=vec![format!("{query_title} {query_artist}")];
+    if artist_set(artist).len()>1 {queries.push(query_title.clone());}
+    let mut mids=Vec::new();
+    for (i,q) in queries.into_iter().enumerate() {
+        let query=urlencode(&q);
+        let result=match request_json_with_retry(&format!("{base}/soso/fcgi-bin/client_search_cp?w={query}&format=json&p=1&n=12"),"https://y.qq.com/",true) {
+            Ok(result)=>result,
+            Err(error) if i==0=>return Err(error),
+            Err(_)=>break,
+        };
+        if result["code"].as_i64()!=Some(0){
+            if i==0{return Err(FetchError::Unavailable("QQ 音乐搜索未成功".into()));}
+            break;
+        }
+        let Some(items)=result.pointer("/data/song/list").and_then(|v|v.as_array()) else {
+            if i==0{return Err(FetchError::InvalidResponse("QQ 音乐未返回歌曲列表".into()));}
+            break;
+        };
+        mids=qq_candidates(items,track,artist,duration);
+        if !mids.is_empty(){break;}
+    }
     let mut plain=None;
     let mut failure=FetchError::NotFound;
-    for mid in qq_candidates(items,track,artist,duration) {
+    for mid in mids {
         let result=match request_json_with_retry(&format!("{base}/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={mid}&format=json&nobase64=1"),"https://y.qq.com/",true) {
             Ok(result)=>result,
             Err(error)=>{failure=error;continue;},
@@ -675,20 +724,30 @@ fn fetch_from(base:&str,track:&str,artist:&str,duration_secs:f64)->Result<Lyrics
         return Err(FetchError::NotFound);
     }
     let identity=song_identity(track,artist);
+    let played_primary=primary_artist(artist);
     let (query_title,query_artist)=search_terms(track,artist);
     let items=search(base,&query_title,&query_artist)?;
-    lyrics_from_items(&lrclib_matches(items,track,&identity),track,duration_secs)
+    lyrics_from_items(&lrclib_matches_with_primary(items,track,&identity,&played_primary),track,duration_secs)
 }
 
-/// LRCLIB 候选：先要求歌手完全相同，没有时再允许「播放器只报主艺人」的合唱署名。
+#[cfg(test)]
 fn lrclib_matches(items:Vec<serde_json::Value>,track:&str,identity:&(String,Vec<String>))->Vec<serde_json::Value> {
-    let pick=|lead_only|items.iter().filter(|item|{
+    let primary=identity.1.first().map_or("",String::as_str);
+    lrclib_matches_with_primary(items,track,identity,primary)
+}
+
+/// LRCLIB 候选：依次匹配完整歌手集合、单主艺人补全合唱、以及跨平台同首位主艺人合作署名。
+fn lrclib_matches_with_primary(items:Vec<serde_json::Value>,track:&str,identity:&(String,Vec<String>),played_primary:&str)->Vec<serde_json::Value> {
+    let pick=|mode|items.iter().filter(|item|{
         let name=item.get("trackName").and_then(|v|v.as_str()).unwrap_or_default();
         let singer=item.get("artistName").and_then(|v|v.as_str()).unwrap_or_default();
-        credit_match(identity,track,&song_identity(name,singer),lead_only)
+        credit_match_mode(identity,played_primary,track,&song_identity(name,singer),&primary_artist(singer),mode)
     }).cloned().collect::<Vec<_>>();
-    let strict=pick(false);
-    if strict.is_empty(){pick(true)}else{strict}
+    for mode in [CreditMode::Exact,CreditMode::SingleLead,CreditMode::SharedPrimary] {
+        let found=pick(mode);
+        if !found.is_empty(){return found;}
+    }
+    Vec::new()
 }
 
 fn search(base:&str,track:&str,artist:&str)->Result<Vec<serde_json::Value>,FetchError> {
@@ -1342,6 +1401,18 @@ mod tests {
         let path=std::env::temp_dir().join(format!("daozai-roman-{}.lrc",std::process::id()));
         write_cache(&path,&parse_lrc("[00:01.00]Hoksi ireon na ttaeme himdeureonni\n[00:04.00]Amu daedap eomneun neo\n[00:07.00]Babocheoreom wae neoreul jiuji mothae"));
         assert!(read_cache(&path).filter(|lyrics|!romanized(title,lyrics)).is_none());std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shared_primary_artist_matches_variant_collaborator_credits_without_accepting_covers() {
+        let items=serde_json::json!([
+            {"id":1,"name":"松花","artists":[{"name":"慕远"}],"duration":214412},
+            {"id":2,"name":"松花","artists":[{"name":"浮萍草"},{"name":"东北宣传队"}],"duration":212210},
+            {"id":3,"name":"松花 (Live)","artists":[{"name":"浮萍草"},{"name":"东北宣传队"}],"duration":212210}
+        ]);
+        assert_eq!(netease_candidates(items.as_array().unwrap(),"松花","浮萍草 / 东北宣传部",212.0),vec![2]);
+        assert!(netease_candidates(items.as_array().unwrap(),"松花","东北宣传部 / 别人",212.0).is_empty());
+        assert!(netease_candidates(items.as_array().unwrap(),"松花 (feat. 东北宣传部)","浮萍草",212.0).is_empty());
     }
 
     #[test]

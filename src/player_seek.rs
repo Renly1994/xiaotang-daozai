@@ -3,15 +3,15 @@ use windows::{core::{Interface,VARIANT},Win32::{Foundation::*,System::{Com::*,Th
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext,DPI_AWARENESS_CONTEXT,DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
-struct DpiContext(DPI_AWARENESS_CONTEXT);
+pub(super) struct DpiContext(pub(super) DPI_AWARENESS_CONTEXT);
 impl Drop for DpiContext{fn drop(&mut self){if !self.0.0.is_null(){unsafe{SetThreadDpiAwarenessContext(self.0);}}}}
 
-fn seconds(text:&str)->Option<f64>{
+pub(super) fn seconds(text:&str)->Option<f64>{
     let parts=text.trim().split(':').map(str::parse::<u32>).collect::<Result<Vec<_>,_>>().ok()?;
     match parts.as_slice(){[m,s] if *s<60=>Some((m*60+s)as f64),[h,m,s] if *m<60&&*s<60=>Some((h*3600+m*60+s)as f64),_=>None}
 }
 
-fn point(rect:RECT,position:f64,duration:f64,inset:f64)->Option<POINT>{
+pub(super) fn point(rect:RECT,position:f64,duration:f64,inset:f64)->Option<POINT>{
     let width=(rect.right-rect.left)as f64;
     if !position.is_finite() || !duration.is_finite() || duration<=0.0 || position<0.0 || position>duration
         || width<=inset*2.0+10.0 || rect.bottom<=rect.top{return None;}
@@ -60,7 +60,7 @@ unsafe fn qq_bar(ui:&IUIAutomation,root:&IUIAutomationElement,duration:f64)->Opt
     None
 }
 
-unsafe fn automation()->Option<IUIAutomation>{
+pub(super) unsafe fn automation()->Option<IUIAutomation>{
     let ui:IUIAutomation=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER).ok()?;
     if let Ok(timed)=ui.cast::<IUIAutomation2>(){let _=timed.SetConnectionTimeout(800);let _=timed.SetTransactionTimeout(800);}
     Some(ui)

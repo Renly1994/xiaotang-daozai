@@ -54,6 +54,7 @@ impl Media {
         if t - self.polled_at >= 1.0 {
             self.polled_at = t;
             self.np.position = self.truth(t);
+            self.np.sampled_at = Some(std::time::Instant::now());
         }
     }
     fn apply(&mut self, cmd: Transport, t: f64) {
@@ -64,6 +65,7 @@ impl Media {
                 self.anchor_pos = s;
                 self.anchor_t = t;
                 self.np.position = s;
+                self.np.sampled_at = Some(std::time::Instant::now());
                 return;
             }
             _ => {}
@@ -298,7 +300,7 @@ fn main() {
     let lrc = "[00:58.00]把今天折成纸船\n[01:03.50]放进晚风里慢慢走\n[01:08.80]海面亮起一盏灯\n[01:13.60]像谁在远处等候\n[01:19.00]我们不必急着靠岸\n[01:24.40]月光会替我回头\n[01:30.00]把心事交给潮汐\n[01:35.50]明天也会温柔\n[01:41.00]晚风吹过 你的名字\n[01:46.50]轻轻落在 海的尽头\n[01:52.00]每一朵浪花 都在说\n[01:57.50]别害怕 慢慢走\n[02:03.00]我们不必急着靠岸\n[02:08.40]月光会替我回头\n[02:14.00]风停在你的窗口\n[02:19.60]灯火一盏一盏亮透\n[02:25.20]我们沿着海岸线\n[02:30.80]把夏天慢慢走旧\n[02:36.40]晚风吹过 你的名字\n[02:42.00]轻轻落在 海的尽头\n[02:47.60]每一朵浪花 都在说\n[02:53.20]别害怕 慢慢走\n[03:00.00]（间奏）\n[03:20.00]把今天折成纸船\n";
     app.set_lyrics(title, artist, dur, lyrics::parse_lrc(lrc));
     let mut media = Media {
-        np: NowPlaying { title: title.into(), artist: artist.into(), playing: false, position: 63.0, duration: dur, ..Default::default() },
+        np: NowPlaying { title: title.into(), artist: artist.into(), playing: false, position: 63.0, duration: dur, sampled_at: Some(std::time::Instant::now()), ..Default::default() },
         anchor_t: 0.0,
         anchor_pos: 63.0,
         polled_at: 0.0,
