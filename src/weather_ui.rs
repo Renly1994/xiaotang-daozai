@@ -390,7 +390,7 @@ fn paint_hourly(c: &Card, snapshot: &weather::Snapshot, t: f32, slide: f32) {
     let hours = &snapshot.hourly;
 
     // 顶部：返回胶囊（箭头 + 文字整体居中）+ 地点。
-    let label = "返回天气";
+    let label = crate::tr!("返回天气", "Back to weather");
     let label_w = c.text_w(label, 10.5, W::Semibold);
     let (arrow_w, gap) = (5.0, 6.0);
     let pill = (34.0, 36.0, 100.0, 21.0);
@@ -405,11 +405,11 @@ fn paint_hourly(c: &Card, snapshot: &weather::Snapshot, t: f32, slide: f32) {
     location_glyph(c, 384.0 - place_w - 7.0, 46.0, theme::GRAY, Color32::BLACK);
 
     // 顶部信息行：左「未来 12 小时」，右日出日落。
-    c.text(34.0, 74.0, "未来 12 小时", 10.5, W::Semibold, theme::WHITE, H::Left);
-    c.text(384.0, 74.0, &format!("日出 {rise} · 日落 {set}"), 10.5, W::Regular, SUN, H::Right);
+    c.text(34.0, 74.0, crate::tr!("未来 12 小时", "Next 12 hours"), 10.5, W::Semibold, theme::WHITE, H::Left);
+    c.text(384.0, 74.0, &crate::tr!("日出 {} · 日落 {}", "Sunrise {} · Sunset {}"; rise, set), 10.5, W::Regular, SUN, H::Right);
 
     if hours.is_empty() {
-        c.text(34.0, 120.0, "逐小时预报待更新", 10.5, W::Regular, WARN, H::Left);
+        c.text(34.0, 120.0, crate::tr!("逐小时预报待更新", "Hourly forecast not updated yet"), 10.5, W::Regular, WARN, H::Left);
         return;
     }
 
@@ -424,7 +424,7 @@ fn paint_hourly(c: &Card, snapshot: &weather::Snapshot, t: f32, slide: f32) {
     for (index, hour) in rows.iter().enumerate() {
         let x = cx_at(index);
         if index == 0 {
-            c.text(x, 88.0, "现在", 8.5, W::Semibold, theme::WHITE, H::Center);
+            c.text(x, 88.0, crate::tr!("现在", "Now"), 8.5, W::Semibold, theme::WHITE, H::Center);
         } else {
             c.text(x, 88.0, &weather::clock(hour.time), 8.5, W::Regular, theme::GRAY, H::Center);
         }
@@ -468,13 +468,13 @@ fn paint_hourly(c: &Card, snapshot: &weather::Snapshot, t: f32, slide: f32) {
     let mut marks: Vec<(&str, i64)> = Vec::new();
     if snapshot.sun_days.is_empty() {
         if let Some(times) = snapshot.sun_times.as_ref() {
-            marks.push(("日出", times.sunrise));
-            marks.push(("日落", times.sunset));
+            marks.push((crate::tr!("日出", "Sunrise"), times.sunrise));
+            marks.push((crate::tr!("日落", "Sunset"), times.sunset));
         }
     } else {
         for day in &snapshot.sun_days {
-            marks.push(("日出", day.sunrise));
-            marks.push(("日落", day.sunset));
+            marks.push((crate::tr!("日出", "Sunrise"), day.sunrise));
+            marks.push((crate::tr!("日落", "Sunset"), day.sunset));
         }
     }
     for (name, at) in marks {
@@ -497,7 +497,7 @@ fn paint_hourly(c: &Card, snapshot: &weather::Snapshot, t: f32, slide: f32) {
             let x = cx_at(index);
             if let (Some(speed), Some(dir)) = (hour.wind, hour.wind_dir) {
                 wind_arrow(c, x, 188.0, dir as f32 + 180.0);
-                c.text(x, 201.5, &format!("{}级", beaufort(speed)), 8.5, W::Regular, theme::GRAY, H::Center);
+                c.text(x, 201.5, &crate::tr!("{}级", "Force {}"; beaufort(speed)), 8.5, W::Regular, theme::GRAY, H::Center);
             } else {
                 c.text(x, 201.5, "—", 8.5, W::Regular, theme::DIM, H::Center);
             }
