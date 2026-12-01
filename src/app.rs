@@ -966,15 +966,15 @@ pub struct App {
     pub(crate) buf: String,
     pub(crate) todo_input_focused: bool,
     pub(crate) todo_pop: Spring,
-    /// 待办日历视图选中的日期（YYYY-MM-DD；空 = 首次渲染取今天）。6.6 需求 3。
+    /// 待办日历视图选中的日期（YYYY-MM-DD；空 = 首次渲染取今天）。
     pub(crate) todo_day: String,
-    /// 清单模式选中的滴答清单 projectId；None = 日历视图。6.6 需求 3。
+    /// 清单模式选中的滴答清单 projectId；None = 日历视图。
     pub(crate) todo_project: Option<String>,
     /// 「其他清单」下拉是否展开。
     pub(crate) todo_lists_open: bool,
     /// 月历浮层是否展开（与「其他清单」互斥）。
     pub(crate) todo_calendar_open: bool,
-    /// 「其他清单」下拉的滚动起点（B7）。
+    /// 「其他清单」下拉的滚动起点。
     pub(crate) todo_lists_first: usize,
 
     // 音乐
@@ -1319,7 +1319,7 @@ impl App {
         self.toast_below = false;
     }
 
-    /// 应用工作线程回传的同步指令（INV-7：Remove 只做物理删除，绝不走 toggle/完成标记）。
+    /// 应用工作线程回传的同步指令（Remove 只做物理删除，绝不走 toggle/完成标记）。
     pub(crate) fn apply_sync_op(&mut self, op: crate::dida_sync::ApplyOp) {
         match op {
             crate::dida_sync::ApplyOp::Upsert { local_id, title, due, project_id, create_if_missing, .. } => {
@@ -1350,7 +1350,7 @@ impl App {
                 }
             }
             crate::dida_sync::ApplyOp::Remove { local_id } => {
-                // 需求 7：物理删除本地任务，不进已完成区、完成计数不随之增加。
+                // 物理删除本地任务，不进已完成区、完成计数不随之增加。
                 if let Some(index) = self.todos.items.iter().position(|item| item.id == local_id) {
                     if let Some(editing) = self.editing.as_mut() {
                         if index < *editing {
@@ -1951,7 +1951,7 @@ impl App {
             self.open_page_settings(page);
             return;
         }
-        // 需求 3：窗口（页面）打开时拉一次。
+        // 窗口（页面）打开时拉一次。
         if page == TODO_PAGE {
             self.dida.request_round();
         }
@@ -2585,7 +2585,7 @@ impl App {
         let plugin_notice_detail = self.plugin_notice_detail_open();
         #[cfg(not(windows))]
         let plugin_notice_detail = false;
-        // 滴答同步（W-3）：网络在工作线程，UI 只按 20–30 秒节奏下发快照并应用回传事件。
+        // 滴答同步：网络在工作线程，UI 只按 20–30 秒节奏下发快照并应用回传事件。
         self.dida.maybe_round(&self.todos, &env.today, self.t);
         let sync_events = self.dida.poll();
         if !sync_events.is_empty() {
@@ -5199,7 +5199,7 @@ impl App {
             } else if !text.is_empty() {
                 self.todo_first = 0;
                 let mut item = model::TodoItem::new(text);
-                // 6.6 需求 3：清单模式下新建落当前清单。
+                // 清单模式下新建落当前清单。
                 // 日历模式下不再替用户写死截止时间（原先会直接落「选中日 09:00」并立刻同步到滴答，
                 // 用户还没设时间滴答就已经有时间，且 `todo_day` 是粘性状态，翻过月历就会落到看不见的日期）。
                 // 选中日只作为时间轮初值，按「完成」才写盘并二次同步；按「取消/暂不提醒」保持无时间。

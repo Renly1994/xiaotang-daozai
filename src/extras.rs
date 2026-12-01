@@ -1128,8 +1128,8 @@ impl App {
         let repeat=self.task_dialog.as_ref().map(|d|d.repeat).unwrap_or(0);
         let quick=if repeat==crate::model::REPEAT_ALL{crate::tr!("不重复", "No Repeat")}else{crate::tr!("每天", "Daily")};
         if setting_button(c,289.0,81.0,77.0,quick,false,"task-repeat-all"){
-            // 决策 1：不在岛仔创建/修改重复任务；点击只提醒去滴答添加。
-            self.say("请在滴答清单添加重复任务");
+            // 不在岛仔创建/修改重复任务；点击只提醒去滴答添加。
+            self.say(crate::tr!("请在滴答清单添加重复任务", "Add recurring tasks in Dida"));
         }
         if let Some(d)=&self.task_dialog {
             let summary=if d.repeat!=0{crate::model::repeat_label(d.repeat)}else{crate::tr!("只做一次", "Once").into()};
@@ -1157,7 +1157,7 @@ impl App {
         // 新建内容与下一步共用这一帧，避免同一次回车又提交了空提醒。
         if !first_focus && ui.input(|i|i.key_pressed(egui::Key::Enter)){self.save_task_editor();}
     }
-    /// 七个星期按钮（一…日）。决策 1：重复任务不参与同步，岛仔不创建/修改重复任务，
+    /// 七个星期按钮（一…日）。重复任务不参与同步，岛仔不创建/修改重复任务，
     /// 点击只提醒去滴答添加；已有重复任务的本地数据原样保留（不同步）。
     fn task_repeat_chips(&mut self,c:&Card,x:f32,y:f32,w:f32,h:f32,step:f32){
         let repeat=self.task_dialog.as_ref().map(|d|d.repeat).unwrap_or(0);
@@ -2890,43 +2890,43 @@ impl App {
                         let _=on;
                         #[cfg(feature="sdk-js")] self.plugins.settings(ui,"tasks",on);
                         // 滴答清单：口令入口从待办页浮层迁到这里，常规输入框可直接粘贴。
-                        settings_label(ui,"滴答清单同步");
+                        settings_label(ui,crate::tr!("滴答清单同步", "Dida sync"));
                         let dida_status=self.dida.status.clone();
                         settings_card(ui,|ui|{
                             let ctx=&ui.ctx().clone();
                             let gray=settings_color(ctx,Color32::from_gray(185),Color32::from_gray(82));
                             let (state,color)=if !dida_status.connected{
-                                ("未连接".to_string(),gray)
+                                (crate::tr!("未连接", "Not connected").to_string(),gray)
                             }else if let Some(error)=&dida_status.error{
                                 (error.clone(),Color32::from_rgb(230,150,40))
                             }else if dida_status.syncing{
-                                ("同步中…".to_string(),gray)
+                                (crate::tr!("同步中…", "Syncing…").to_string(),gray)
                             }else if dida_status.pending>0{
-                                (format!("{} 项待上传",dida_status.pending),gray)
+                                (crate::tr!("{} 项待上传", "{} pending upload"; dida_status.pending),gray)
                             }else if !dida_status.last_sync.is_empty(){
-                                (format!("已连接 · 最后同步 {}",dida_status.last_sync),gray)
+                                (crate::tr!("已连接 · 最后同步 {}", "Connected · last synced {}"; dida_status.last_sync),gray)
                             }else{
-                                ("已连接 · 等待首次同步".to_string(),gray)
+                                (crate::tr!("已连接 · 等待首次同步", "Connected · waiting for first sync").to_string(),gray)
                             };
                             ui.add(egui::Label::new(egui::RichText::new(state).size(12.5).color(color)).wrap());
                             if dida_status.connected {
-                                ui.horizontal(|ui|{if ui.button("断开").clicked(){self.dida.disconnect();}});
-                                settings_hint(ui,"断开后删除保存在 Windows 凭据管理器中的口令；本地待办和滴答上的任务都不会被删除。");
+                                ui.horizontal(|ui|{if ui.button(crate::tr!("断开", "Disconnect")).clicked(){self.dida.disconnect();}});
+                                settings_hint(ui,crate::tr!("断开后删除保存在 Windows 凭据管理器中的口令；本地待办和滴答上的任务都不会被删除。", "Disconnecting removes the token stored in Windows Credential Manager; local tasks and tasks on Dida are kept."));
                             }else{
                                 let input_width=(ui.available_width()-64.0-48.0-2.0*ui.spacing().item_spacing.x).max(100.0);
-                                settings_control_row(ui,"API 口令",64.0,|ui|{
-                                    let field=ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.dida_token_draft).vertical_align(egui::Align::Center).password(!self.dida_token_show).hint_text("粘贴滴答 API 口令"));
-                                    if ui.add_sized([48.0,30.0],egui::Button::new(if self.dida_token_show{"隐藏"}else{"显示"})).clicked(){self.dida_token_show=!self.dida_token_show;}
+                                settings_control_row(ui,crate::tr!("API 口令", "API token"),64.0,|ui|{
+                                    let field=ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.dida_token_draft).vertical_align(egui::Align::Center).password(!self.dida_token_show).hint_text(crate::tr!("粘贴滴答 API 口令", "Paste your Dida API token")));
+                                    if ui.add_sized([48.0,30.0],egui::Button::new(if self.dida_token_show{crate::tr!("隐藏", "Hide")}else{crate::tr!("显示", "Show")})).clicked(){self.dida_token_show=!self.dida_token_show;}
                                     field
                                 });
                                 ui.horizontal(|ui|{
-                                    if ui.add_enabled(!self.dida_token_draft.trim().is_empty(),egui::Button::new("连接")).clicked(){
+                                    if ui.add_enabled(!self.dida_token_draft.trim().is_empty(),egui::Button::new(crate::tr!("连接", "Connect"))).clicked(){
                                         let token=self.dida_token_draft.trim().to_string();
                                         self.dida.set_token(&token);
                                         self.dida_token_draft.clear();
                                     }
                                 });
-                                settings_hint(ui,"在 滴答清单 → 设置 → 开发者 → API 口令 生成后粘贴到这里；口令只保存在 Windows 凭据管理器中。");
+                                settings_hint(ui,crate::tr!("在 滴答清单 → 设置 → 开发者 → API 口令 生成后粘贴到这里；口令只保存在 Windows 凭据管理器中。", "Generate a token in Dida → Settings → Developer → API token, then paste it here. The token is only stored in Windows Credential Manager."));
                             }
                         });
                         ui.add_space(12.0);

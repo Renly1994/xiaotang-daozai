@@ -1,9 +1,9 @@
-//! 滴答清单 Open API 双向同步（W-4：接在待办模块，不是新的日历来源）。
+//! 滴答清单 Open API 双向同步（接在待办模块，不是新的日历来源）。
 //!
-//! - 网络请求全部在后台工作线程（W-3：不进 UI `update()`），经 `std::sync::mpsc` 回传；
+//! - 网络请求全部在后台工作线程（不进 UI `update()`），经 `std::sync::mpsc` 回传；
 //! - 工作线程独占映射表 `Mapping`（dida_sync.json），UI 线程独占 `TodoList`；
 //! - 双方通过 `Msg`（本地快照 / 用户删除 / API 口令）与 `Event`（状态 / 本地增删改指令）交换；
-//! - 周期计数由工作线程维护（INV-2），每个周期由 UI 在 20–30 秒节奏下发起 `Msg::Round`。
+//! - 周期计数由工作线程维护，每个周期由 UI 在 20–30 秒节奏下发起 `Msg::Round`。
 
 mod mapping;
 
@@ -17,14 +17,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 国内版 Base；不要用 api.ticktick.com（数据不互通）。
 const BASE: &str = "https://api.dida365.com/open/v1";
-/// 凭据走 Windows 凭据管理器（W-5，复用 keyring crate）。
+/// 凭据走 Windows 凭据管理器（复用 keyring crate）。
 const SERVICE: &str = "Daozai.Dida";
 /// 固定时区：不带 `timeZone:"Asia/Shanghai"` 会差 8 小时。
 const OFFSET_SECONDS: i32 = 8 * 3600;
 /// 限流：约 100 req/min/token（滚动 60 秒窗口）；留余量，接近上限时等窗口滑出。
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const RATE_SOFT_LIMIT: usize = 90;
-/// 界面内刷新周期（需求 3：每 20–30 秒一轮）。
+/// 界面内刷新周期（每 20–30 秒一轮）。
 pub const ROUND_INTERVAL: f64 = 25.0;
 /// 本地变更后的立即同步防抖（秒）。
 pub const DIRTY_DEBOUNCE: f64 = 5.0;
@@ -42,23 +42,23 @@ fn now_text() -> String {
 // ---------------------------------------------------------------
 
 fn token_entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, "token").map_err(|_| "无法打开 Windows 凭据管理器".into())
+    keyring::Entry::new(SERVICE, "token").map_err(|_| crate::tr!("无法打开 Windows 凭据管理器", "Cannot open Windows Credential Manager").into())
 }
 
 pub fn load_token() -> Option<String> {
     token_entry().ok().and_then(|entry| entry.get_password().ok()).filter(|token| !token.trim().is_empty())
 }
 
-/// API 口令仅写入系统凭据管理器；不建 .env、不写明文（W-5/AC-17）。
+/// API 口令仅写入系统凭据管理器；不建 .env、不写明文。
 fn save_token(token: &str) -> Result<(), String> {
-    token_entry()?.set_password(token.trim()).map_err(|_| "无法保存 API 口令到凭据管理器".into())
+    token_entry()?.set_password(token.trim()).map_err(|_| crate::tr!("无法保存 API 口令到凭据管理器", "Cannot save the API token to Credential Manager").into())
 }
 
 /// 断开时删除凭据；不存在视为已删除（幂等）。
 fn delete_token() -> Result<(), String> {
     match token_entry()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err("无法从凭据管理器删除 API 口令".into()),
+        Err(_) => Err(crate::tr!("无法从凭据管理器删除 API 口令", "Cannot delete the API token from Credential Manager").into()),
     }
 }
 
@@ -120,9 +120,9 @@ fn agent_for(proxy: Option<&str>) -> ureq::Agent {
 
 #[derive(Debug)]
 enum ApiError {
-    /// 401：整轮中止，不重试（INV-5），提示重新生成口令。
+    /// 401：整轮中止，不重试，提示重新生成口令。
     Unauthorized,
-    /// 500 + exceed_query_limit：等满 60 秒再重试（AC-11），不当成功空列表。
+    /// 500 + exceed_query_limit：等满 60 秒再重试，不当成功空列表。
     RateLimit,
     /// 404：重新 GET /project 取 ID。
     NotFound,
@@ -137,15 +137,15 @@ fn read_json(response: ureq::Response) -> Result<Value, String> {
         .into_reader()
         .take(8 * 1024 * 1024)
         .read_to_end(&mut buf)
-        .map_err(|_| "响应读取失败".to_string())?;
+        .map_err(|_| crate::tr!("响应读取失败", "Failed to read the response").to_string())?;
     // complete / delete 等端点成功时可能返回 200 空 body（无 JSON 载荷），
     // 或纯空白 body（`\n`/空格）。统一视为 null 而非解析失败——
-    // 否则勾选（需求 9）与删除会被误判失败。GLM 复审存疑 1：空白 body 若不判空，
+    // 否则勾选与删除会被误判失败。空白 body 若不判空，
     // from_slice 会报 "EOF while parsing"，原 bug 以低概率复活。
     if buf.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Value::Null);
     }
-    serde_json::from_slice(&buf).map_err(|_| "响应 JSON 无效".into())
+    serde_json::from_slice(&buf).map_err(|_| crate::tr!("响应 JSON 无效", "Invalid JSON response").into())
 }
 
 fn map_error(error: ureq::Error) -> ApiError {
@@ -160,9 +160,9 @@ fn map_error(error: ureq::Error) -> ApiError {
         ureq::Error::Status(404, _) => ApiError::NotFound,
         ureq::Error::Status(code, _) => ApiError::Status(code),
         ureq::Error::Transport(error) => ApiError::Network(match error.kind() {
-            ureq::ErrorKind::Dns => "域名解析失败".into(),
-            ureq::ErrorKind::ConnectionFailed => "网络连接失败，请检查网络或代理".into(),
-            _ => "网络连接失败，请检查网络或代理".into(),
+            ureq::ErrorKind::Dns => crate::tr!("域名解析失败", "DNS lookup failed").into(),
+            ureq::ErrorKind::ConnectionFailed => crate::tr!("网络连接失败，请检查网络或代理", "Network connection failed. Check your network or proxy.").into(),
+            _ => crate::tr!("网络连接失败，请检查网络或代理", "Network connection failed. Check your network or proxy.").into(),
         }),
     }
 }
@@ -175,7 +175,7 @@ fn request_with(agent: &ureq::Agent, token: &str, url: &str, method: &str, body:
     // 本仓库 vendored ureq 未启用 json feature：手动序列化后 send_string。
     let result = match body {
         Some(body) => {
-            let text = serde_json::to_string(body).map_err(|_| ApiError::Body("请求 JSON 序列化失败".into()))?;
+            let text = serde_json::to_string(body).map_err(|_| ApiError::Body(crate::tr!("请求 JSON 序列化失败", "Failed to serialize the request JSON").into()))?;
             request.set("Content-Type", "application/json").send_string(&text)
         }
         None => request.call(),
@@ -254,7 +254,7 @@ impl Client {
 
     fn get_projects(&mut self) -> Result<Vec<Project>, ApiError> {
         let value = self.call("GET", "/project", None)?;
-        let list = value.as_array().ok_or(ApiError::Body("清单列表不是数组".into()))?;
+        let list = value.as_array().ok_or(ApiError::Body(crate::tr!("清单列表不是数组", "The list response is not an array").into()))?;
         let mut projects = Vec::new();
         for item in list {
             if item["closed"].as_bool().unwrap_or(false) {
@@ -272,7 +272,7 @@ impl Client {
     /// 任务在 `tasks` 数组（收件箱 `/project/inbox/data` 无 `project` 字段，同样只取 `tasks`）。
     fn get_tasks(&mut self, path: &str) -> Result<Vec<RemoteTask>, ApiError> {
         let value = self.call("GET", path, None)?;
-        let list = value["tasks"].as_array().ok_or(ApiError::Body("清单数据缺少 tasks 数组".into()))?;
+        let list = value["tasks"].as_array().ok_or(ApiError::Body(crate::tr!("清单数据缺少 tasks 数组", "The list data is missing the tasks array").into()))?;
         let mut tasks = Vec::new();
         for item in list {
             if let Some(task) = RemoteTask::parse(item) {
@@ -283,17 +283,17 @@ impl Client {
     }
 
     fn create_task(&mut self, project_id: &str, title: &str, due: Option<&str>) -> Result<RemoteTask, ApiError> {
-        // AC-12：到期日字段用 dueDate（实测 dueDate 为主字段），形如 2026-11-25T19:00:00+0800 且带 timeZone。
+        // 到期日字段用 dueDate（实测 dueDate 为主字段），形如 2026-11-25T19:00:00+0800 且带 timeZone。
         let mut body = serde_json::json!({ "title": title, "projectId": project_id, "timeZone": "Asia/Shanghai" });
         match due.and_then(due_to_remote) {
             Some(due) => { body["dueDate"] = Value::String(due); }
             None => { body["dueDate"] = Value::Null; }
         }
         let value = self.call("POST", "/task", Some(body))?;
-        RemoteTask::parse(&value).ok_or(ApiError::Body("新建任务响应缺少 id".into()))
+        RemoteTask::parse(&value).ok_or(ApiError::Body(crate::tr!("新建任务响应缺少 id", "The create-task response is missing an id").into()))
     }
 
-    /// 2.3：更新 body 必须带 projectId。
+    /// 更新 body 必须带 projectId。
     fn update_task(&mut self, task_id: &str, project_id: &str, title: &str, due: Option<&str>) -> Result<(), ApiError> {
         let mut body = serde_json::json!({ "title": title, "projectId": project_id, "timeZone": "Asia/Shanghai" });
         match due.and_then(due_to_remote) {
@@ -332,13 +332,13 @@ pub struct ItemView {
 pub enum Msg {
     /// 触发一轮同步；`dirty` 为本地修改时间（Unix 秒，本地后写覆盖依据）。
     Round { items: Vec<ItemView>, dirty: HashMap<u64, i64> },
-    /// 用户在界面主动删除（INV-1 的用户路径入口）。
+    /// 用户在界面主动删除（用户的主动删除入口）。
     UserDeleted { local_id: u64 },
     /// 用户在设置页填入口令。
     SetToken { token: String },
     /// 用户主动断开：删除系统凭据并清空当前连接。
     Disconnect,
-    /// UI 确认已物理删除本地条目（D2）：收到后映射才允许落盘。
+    /// UI 确认已物理删除本地条目：收到后映射才允许落盘。
     ApplyDone { local_id: u64 },
 }
 
@@ -346,11 +346,11 @@ pub enum Msg {
 #[derive(Clone, Debug)]
 pub enum ApplyOp {
     /// 滴答侧新增或更新 → 字段级合并（白名单）；`local_id` 不存在时由 UI 新建本地项。
-    /// `create_if_missing` 仅「滴答侧新建」为 true；更新分支在途期间用户已删的项不得重建（D4）。
+    /// `create_if_missing` 仅「滴答侧新建」为 true；更新分支在途期间用户已删的项不得重建。
     Upsert { local_id: u64, title: String, due: Option<String>, project_id: String, remote_modified: i64, create_if_missing: bool },
-    /// INV-2/需求 7：滴答侧消失（被勾选或被删）→ UI 物理删除本地任务，不进已完成区。
+    /// 滴答侧消失（被勾选或被删）→ UI 物理删除本地任务，不进已完成区。
     Remove { local_id: u64 },
-    /// 本地新建 POST 成功后回写所属清单 projectId（清单模式据此可见，§5.3-4）。
+    /// 本地新建 POST 成功后回写所属清单 projectId（清单模式据此可见）。
     Bound { local_id: u64, project_id: String },
 }
 
@@ -358,7 +358,7 @@ pub enum Event {
     Apply(ApplyOp),
     State(SyncStatus),
     Notice(String),
-    /// 轮次失败：把未消费的本地修改时间戳发回 UI 侧重新并入，下轮重发（INV-8）。
+    /// 轮次失败：把未消费的本地修改时间戳发回 UI 侧重新并入，下轮重发。
     DirtyBack(std::collections::HashMap<u64, i64>),
 }
 
@@ -379,7 +379,7 @@ pub struct SyncStatus {
 // 同步判定（纯逻辑，便于单测）
 // ---------------------------------------------------------------
 
-/// INV-1/INV-7：由「滴答查不到该任务」触发的移除，只清本地映射。
+/// 由「滴答查不到该任务」触发的移除，只清本地映射。
 /// 函数体内不出现任何 HTTP 写方法、不接收 client 参数；映射条目与
 /// 待确认标记在同一 value 里，删条目 = 两者原子地同时消失。
 fn remove_by_sync(map: &mut Mapping, local_id: u64) -> ApplyOp {
@@ -393,9 +393,9 @@ fn skip_push(local_id: u64, removed: &std::collections::HashSet<u64>, pending_re
     removed.contains(&local_id) || pending_remove.contains(&local_id)
 }
 
-/// INV-2/INV-4/INV-6/INV-7：全量消失判定（仅当本轮全部清单都 200 后调用）。
+/// 全量消失判定（仅当本轮全部清单都 200 后调用）。
 /// `remote` 为全账号 taskId → projectId 集合。
-/// 判定移除的 local_id 记入 `removed`（由调用方在 UI 确认删除后统一落盘，D2）。
+/// 判定移除的 local_id 记入 `removed`（由调用方在 UI 确认删除后统一落盘）。
 fn disappear_verdict(
     map: &mut Mapping,
     remote: &HashMap<String, String>,
@@ -408,17 +408,17 @@ fn disappear_verdict(
             continue; // 用户删除的远端确认由删除路径重试，不走消失判定。
         }
         if entry.task_id.is_empty() {
-            continue; // INV-3：pending 新建不因「滴答没有」被移除。
+            continue; // pending 新建不因「滴答没有」被移除。
         }
-        // 决策 1：重复任务不参与同步——其映射已在同步环开头拆除，这里不会出现；
-        // 其余（普通任务）统一按需求 7 消失即物理删除，无重复任务例外（AC-21）。
+        // 重复任务不参与同步——其映射已在同步环开头拆除，这里不会出现；
+        // 其余（普通任务）统一按「消失即物理删除」处理，无重复任务例外。
         match remote.get(&entry.task_id) {
             Some(project_id) => {
-                // 第一周期缺失后重现：清除待确认标记（INV-2）。
+                // 第一周期缺失后重现：清除待确认标记。
                 if entry.disappear_cycle != 0 {
                     entry.disappear_cycle = 0;
                 }
-                // INV-6：跨清单移动只更新 projectId，不删不建。
+                // 跨清单移动只更新 projectId，不删不建。
                 if entry.project_id != *project_id {
                     entry.project_id = project_id.clone();
                 }
@@ -441,10 +441,10 @@ fn disappear_verdict(
     ops
 }
 
-/// 滴答 → 本地：后写覆盖（INV-8）。远端比「上次同步的远端时间」新、
+/// 滴答 → 本地：后写覆盖。远端比「上次同步的远端时间」新、
 /// 且本地没有更新的未同步修改时，才下发 Upsert（字段级合并）。
 /// 映射查不到的远端任务是滴答侧新建：分配本地 id 入映射，不靠标题去重。
-/// `map.detached`：已拆线（重复任务 / 已完成）的 taskId，永久不得当「滴答新建」回流成副本（A3）。
+/// `map.detached`：已拆线（重复任务 / 已完成）的 taskId，永久不得当「滴答新建」回流成副本。
 fn pull_remote(map: &mut Mapping, remote_tasks: &[RemoteTask], dirty: &HashMap<u64, i64>) -> Vec<ApplyOp> {
     let mut ops = Vec::new();
     let by_task: HashMap<&str, &RemoteTask> = remote_tasks.iter().map(|task| (task.id.as_str(), task)).collect();
@@ -497,13 +497,13 @@ fn pull_remote(map: &mut Mapping, remote_tasks: &[RemoteTask], dirty: &HashMap<u
     ops
 }
 
-/// INV-1 用户主动删除：持有 HTTP client，发 DELETE。
+/// 用户主动删除：持有 HTTP client，发 DELETE。
 fn delete_by_user(client: &mut Client, project_id: &str, task_id: &str) -> Result<(), ApiError> {
     client.delete_task(project_id, task_id)
 }
 
 /// 用户删除的完整路径：有 taskId 发 DELETE（远端确认后清映射）；
-/// 本地新建（无 taskId）被删只清映射，对外 API 调用数为 0（INV-1）。
+/// 本地新建（无 taskId）被删只清映射，对外 API 调用数为 0。
 fn handle_user_deleted(client: Option<&mut Client>, map: &mut Mapping, local_id: u64) {
     let Some(entry) = map.map.get_mut(&local_id) else { return };
     if entry.pending_delete {
@@ -538,8 +538,8 @@ enum RoundError {
     Aborted(String),
 }
 
-/// 一轮同步：待确认删除重发 → 全量清单（含收件箱）→ INV-4 全量成功门 →
-/// 重复任务拆映射 → 消失判定 → 双向增改。落盘时机由调用方控制（D2）。
+/// 一轮同步：待确认删除重发 → 全量清单（含收件箱）→ 全量成功门 →
+/// 重复任务拆映射 → 消失判定 → 双向增改。落盘时机由调用方控制。
 /// A5：整轮在映射副本上操作，成功才写回真身；失败时映射与已发指令保持一致。
 fn sync_once(
     client: &mut Client,
@@ -574,7 +574,7 @@ fn sync_pass(
     for entry in map.map.values_mut() {
         entry.pulled = false;
     }
-    // 0) AC-1：重发待确认删除；成功或 404（远端已不存在）即清条目。
+    // 0) 重发待确认删除；成功或 404（远端已不存在）即清条目。
     let mut cleared: Vec<u64> = Vec::new();
     for (local_id, entry) in &map.map {
         if !entry.pending_delete {
@@ -596,11 +596,11 @@ fn sync_pass(
         map.map.remove(&local_id);
     }
 
-    // 1) GET /project 全量清单（INV-5：401 整轮中止）。
+    // 1) GET /project 全量清单（401 整轮中止）。
     let mut projects = client.get_projects().map_err(|error| classify(&error))?;
 
     // 2) 收件箱（实测不在 GET /project 列表）：走 /project/inbox/data，从任务 projectId
-    //    推导 inbox{userId} 形式的 id；推导成功后持久化（A2）。
+    //    推导 inbox{userId} 形式的 id；推导成功后持久化。
     let mut remote_tasks: Vec<RemoteTask> = Vec::new();
     let mut all_ok = true;
     let mut inbox_fetched = false;
@@ -614,7 +614,7 @@ fn sync_pass(
         Err(error) => match classify(&error) {
             RoundError::Unauthorized => return Err(RoundError::Unauthorized),
             RoundError::RateLimit => return Err(RoundError::RateLimit),
-            // A1/INV-4：收件箱 404 等失败一律计入全量成功门，整轮跳过消失判定（增改照常）。
+            // 收件箱 404 等失败一律计入全量成功门，整轮跳过消失判定（增改照常）。
             _ => { all_ok = false; None }
         },
     };
@@ -623,7 +623,7 @@ fn sync_pass(
     }
     // A2：GET /project 返回空但收件箱拉取成功时，以收件箱为唯一清单继续。
     if projects.is_empty() && !inbox_fetched {
-        return Err(RoundError::Aborted("账号下没有清单".into()));
+        return Err(RoundError::Aborted(crate::tr!("账号下没有清单", "No lists found in this account").into()));
     }
     if let Some(id) = inbox_id.clone() {
         let listed = projects.iter().any(|p| p.id == id || p.name.eq_ignore_ascii_case("inbox") || p.name == "收件箱");
@@ -638,7 +638,7 @@ fn sync_pass(
         .or_else(|| Some(map.inbox_id.clone()).filter(|id| !id.is_empty()))
         .or_else(|| projects.iter().find(|project| project.name.eq_ignore_ascii_case("inbox") || project.name == "收件箱").map(|project| project.id.clone()));
 
-    // 3) 逐清单 GET data（INV-4：全部 200 才做消失判定）；收件箱已拉过，跳过。
+    // 3) 逐清单 GET data（全部 200 才做消失判定）；收件箱已拉过，跳过。
     for project in &projects {
         // 只有本轮确实拉过收件箱时才跳过（拉取失败则照常按清单取数，避免静默丢数据）。
         if inbox_fetched && Some(&project.id) == inbox.as_ref() {
@@ -654,11 +654,11 @@ fn sync_pass(
         }
     }
 
-    // 4) 决策 1：重复任务不参与同步——拆掉其映射（不删本地、不发任何 API），
-    //    taskId 持久化进映射表，pull_remote 永久跳过旧镜像（A3）。
+    // 4) 重复任务不参与同步——拆掉其映射（不删本地、不发任何 API），
+    //    taskId 持久化进映射表，pull_remote 永久跳过旧镜像。
     detach_repeating(map, items);
 
-    // 5) 全账号 taskId 全集统一判定（INV-6）。
+    // 5) 全账号 taskId 全集统一判定。
     if all_ok {
         let remote_set: HashMap<String, String> = remote_tasks.iter().map(|task| (task.id.clone(), task.project_id.clone())).collect();
         ops.extend(disappear_verdict(map, &remote_set, removed));
@@ -691,8 +691,8 @@ fn sync_pass(
     Ok(())
 }
 
-/// 决策 1：拆掉重复任务（repeat != 0）的映射条目——不删本地、不发任何 API。
-/// 被拆的 taskId 持久化进 `Mapping.detached`，后续轮次永久跳过（A3）。
+/// 拆掉重复任务（repeat != 0）的映射条目——不删本地、不发任何 API。
+/// 被拆的 taskId 持久化进 `Mapping.detached`，后续轮次永久跳过。
 fn detach_repeating(map: &mut Mapping, items: &[ItemView]) {
     let repeating: std::collections::HashSet<u64> = items.iter().filter(|view| view.repeat != 0).map(|view| view.id).collect();
     let detach: Vec<u64> = map.map.keys().filter(|local_id| repeating.contains(local_id)).copied().collect();
@@ -713,7 +713,7 @@ fn classify(error: &ApiError) -> RoundError {
     }
 }
 
-/// INV-8 冲突仲裁：远端是否应当覆盖本地。
+/// 冲突仲裁：远端是否应当覆盖本地。
 ///
 /// 两个条件同时成立才算远端后写赢：① 远端自上次同步后确实变过
 /// （`modified > entry.remote_modified`）；② 那次更新晚于本地本次改动
@@ -738,9 +738,9 @@ fn new_entry(task: &RemoteTask, local_modified: i64) -> Entry {
     }
 }
 
-/// 单条本地任务的上行：本地新建 POST（失败标 pending，INV-3）、
-/// pending 重试、更新（INV-8 后写覆盖）、勾选（需求 9：complete + 拆映射）。
-/// 决策 1：repeat != 0 的任务不同步、不映射、不上行（本地保留）。
+/// 单条本地任务的上行：本地新建 POST（失败标 pending）、
+/// pending 重试、更新（后写覆盖）、勾选（complete + 拆映射）。
+/// 重复任务不同步、不映射、不上行（本地保留）。
 /// D1：写调用返回 Unauthorized 时向上传播，整轮中止；其余失败保留现场下轮重试。
 fn push_item(
     client: &mut Client,
@@ -752,16 +752,16 @@ fn push_item(
     ops: &mut Vec<ApplyOp>,
 ) -> Result<(), ApiError> {
     if view.repeat != 0 {
-        return Ok(()); // 决策 1：重复任务不参与同步，本地保留。
+        return Ok(()); // 重复任务不参与同步，本地保留。
     }
     let stamp = dirty.get(&view.id).copied().unwrap_or_else(now_epoch);
     if !map.map.contains_key(&view.id) {
-        // 需求 9-4/9-5：已完成且无映射（历史已完成的首次上传 / 勾选完成后的已拆线条目）
+        // 已完成且无映射（历史已完成的首次上传 / 勾选完成后的已拆线条目）
         // 绝不重新 POST，防止复活。
         if view.done_for {
             return Ok(());
         }
-        // 本地新建：POST；失败保留本地 + 标 pending（INV-3），成功才写映射。
+        // 本地新建：POST；失败保留本地 + 标 pending，成功才写映射。
         let Some(target) = create_target(view, inbox) else {
             // A2：收件箱 id 未知时不回退第一个清单，标 pending 等下一轮拿到 id 再发。
             map.map.insert(view.id, Entry { pending: true, project_id: String::new(), local_modified: stamp, ..Default::default() });
@@ -785,7 +785,7 @@ fn push_item(
         return Ok(()); // 等待 DELETE 被远端确认（sync_once 开头重发）。
     }
     if entry.pending || entry.task_id.is_empty() {
-        // INV-3：POST 失败/限流 → 保留本地 + pending，下周期重试。
+        // POST 失败/限流 → 保留本地 + pending，下周期重试。
         let Some(target) = create_target(view, inbox) else {
             entry.local_modified = entry.local_modified.max(stamp);
             return Ok(());
@@ -804,7 +804,7 @@ fn push_item(
                     }
                 }
                 if completed {
-                    // 需求 9-3：完成后拆映射，消失判定不得二次删除本地这条。
+                    // 完成后拆映射，消失判定不得二次删除本地这条。
                     map.map.remove(&view.id);
                     map.detached.insert(task_id);
                 } else if !view.done_for {
@@ -818,7 +818,7 @@ fn push_item(
         return Ok(());
     }
     let remote = remote_by_task.get(entry.task_id.as_str()).copied();
-    // 需求 9 / A6：本地已勾选（done_on 非空）的已绑定任务先补发 complete，
+    // 本地已勾选（done_on 非空）的已绑定任务先补发 complete，
     // 不受下面「后写覆盖」的提前返回影响；失败保留现场，下轮重试。
     if view.done_for {
         let Some(remote) = remote else { return Ok(()) };
@@ -835,7 +835,7 @@ fn push_item(
         map.detached.insert(task_id);
         return Ok(());
     }
-    // 已绑定 taskId：INV-8 后写覆盖，但只让给「本轮确实更晚的远端更新」。
+    // 已绑定 taskId：后写覆盖，但只让给「本轮确实更晚的远端更新」。
     // 不能用 entry.local_modified 当门禁：它记的是上次推送时刻，而服务端 modified
     // 往往晚于本地 mark_dirty（POST 在本地改动之后才落库）。旧写法在「新建后立刻
     // 设时间」时会把本地更新永久挡死（滴答侧一直无时间），且脏位是内存态，
@@ -866,7 +866,7 @@ fn push_item(
     Ok(())
 }
 
-/// 新建任务的落点清单：本地已有清单优先，否则收件箱；收件箱未知返回 None（A2）。
+/// 新建任务的落点清单：本地已有清单优先，否则收件箱；收件箱未知返回 None。
 fn create_target(view: &ItemView, inbox: Option<&str>) -> Option<String> {
     view.project_id.clone().filter(|id| !id.trim().is_empty()).or_else(|| inbox.map(str::to_string))
 }
@@ -960,9 +960,9 @@ fn worker(rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Event>) {
                     client = load_token().map(Client::new);
                 }
                 let Some(client) = client.as_mut() else {
-                    // INV-8：无口令时本轮修改不消费，发回 UI 侧下轮重发。
+                    // 无口令时本轮修改不消费，发回 UI 侧下轮重发。
                     let _ = tx.send(Event::DirtyBack(dirty));
-                    let _ = tx.send(Event::State(status_of(&map, false, false, Some("未设置滴答 API 口令".into()))));
+                    let _ = tx.send(Event::State(status_of(&map, false, false, Some(crate::tr!("未设置滴答 API 口令", "No Dida API token configured").into()))));
                     continue;
                 };
                 let mut removed = std::collections::HashSet::new();
@@ -970,8 +970,8 @@ fn worker(rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Event>) {
                 match sync_once(client, &mut map, &items, &dirty, &pending_remove, &mut removed, &mut ops) {
                     Ok(()) => publish(ops, removed, &map, &mut pending_remove, &mut pending_apply, &tx),
                     Err(RoundError::RateLimit) => {
-                        // AC-11：500 + exceed_query_limit → 等满 60 秒再重试，不立刻重试、不当成功空列表。
-                        let _ = tx.send(Event::State(status_of(&map, true, true, Some("请求过于频繁，稍候自动重试".into()))));
+                        // 500 + exceed_query_limit → 等满 60 秒再重试，不立刻重试、不当成功空列表。
+                        let _ = tx.send(Event::State(status_of(&map, true, true, Some(crate::tr!("请求过于频繁，稍候自动重试", "Too many requests. Retrying automatically shortly.").into()))));
                         std::thread::sleep(Duration::from_secs(60));
                         let mut removed = std::collections::HashSet::new();
                         let mut retry_ops = Vec::new();
@@ -979,20 +979,20 @@ fn worker(rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Event>) {
                             Ok(()) => publish(retry_ops, removed, &map, &mut pending_remove, &mut pending_apply, &tx),
                             Err(RoundError::Unauthorized) => {
                                 let _ = tx.send(Event::DirtyBack(dirty));
-                                let _ = tx.send(Event::Notice("滴答 API 口令已失效，请到 账户与安全 → API 口令 重新生成后填入".into()));
-                                let _ = tx.send(Event::State(status_of(&map, false, false, Some("API 口令已失效，请重新生成".into()))));
+                                let _ = tx.send(Event::Notice(crate::tr!("滴答 API 口令已失效，请到 账户与安全 → API 口令 重新生成后填入", "The Dida API token is invalid. Regenerate it in Account & Security → API token and paste it again.").into()));
+                                let _ = tx.send(Event::State(status_of(&map, false, false, Some(crate::tr!("API 口令已失效，请重新生成", "The API token is invalid. Please regenerate it.").into()))));
                             }
                             Err(_) => {
                                 let _ = tx.send(Event::DirtyBack(dirty));
-                                let _ = tx.send(Event::State(status_of(&map, true, false, Some("请求过于频繁，稍候自动重试".into()))));
+                                let _ = tx.send(Event::State(status_of(&map, true, false, Some(crate::tr!("请求过于频繁，稍候自动重试", "Too many requests. Retrying automatically shortly.").into()))));
                             }
                         }
                     }
                     Err(RoundError::Unauthorized) => {
-                        // INV-5：401 整轮中止、不重试（口令约 180 天有效、无 refresh）。
+                        // 401 整轮中止、不重试（口令约 180 天有效、无 refresh）。
                         let _ = tx.send(Event::DirtyBack(dirty));
-                        let _ = tx.send(Event::Notice("滴答 API 口令已失效，请到 账户与安全 → API 口令 重新生成后填入".into()));
-                        let _ = tx.send(Event::State(status_of(&map, false, false, Some("API 口令已失效，请重新生成".into()))));
+                        let _ = tx.send(Event::Notice(crate::tr!("滴答 API 口令已失效，请到 账户与安全 → API 口令 重新生成后填入", "The Dida API token is invalid. Regenerate it in Account & Security → API token and paste it again.").into()));
+                        let _ = tx.send(Event::State(status_of(&map, false, false, Some(crate::tr!("API 口令已失效，请重新生成", "The API token is invalid. Please regenerate it.").into()))));
                     }
                     Err(RoundError::Aborted(error)) => {
                         let _ = tx.send(Event::DirtyBack(dirty));
@@ -1012,7 +1012,7 @@ pub struct Service {
     pub status: SyncStatus,
     tx: Option<mpsc::Sender<Msg>>,
     rx: mpsc::Receiver<Event>,
-    /// 尚未启动的工作线程部件；`spawn()` 后由 main.rs 启动（W-3）。
+    /// 尚未启动的工作线程部件；`spawn()` 后由 main.rs 启动。
     parts: Option<(mpsc::Receiver<Msg>, mpsc::Sender<Event>)>,
     /// 本地未同步修改：local_id → 修改时刻（Unix 秒）。随 Round 快照下发后清空。
     dirty: HashMap<u64, i64>,
@@ -1053,7 +1053,7 @@ impl Service {
         self.want_round = true;
     }
 
-    /// 用户删除后通知工作线程（INV-1 用户路径）。
+    /// 用户删除后通知工作线程。
     pub fn user_deleted(&mut self, local_id: u64) {
         self.dirty.remove(&local_id);
         if let Some(tx) = &self.tx {
@@ -1086,7 +1086,7 @@ impl Service {
         while let Ok(event) = self.rx.try_recv() {
             match &event {
                 Event::State(status) => self.status = status.clone(),
-                // INV-8：轮次失败时工作线程把未消费的修改时间戳发回，重新并入下轮重发。
+                // 轮次失败时工作线程把未消费的修改时间戳发回，重新并入下轮重发。
                 Event::DirtyBack(dirty) => {
                     for (id, stamp) in dirty {
                         self.dirty.entry(*id).and_modify(|s| *s = (*s).max(*stamp)).or_insert(*stamp);
@@ -1100,7 +1100,7 @@ impl Service {
         events
     }
 
-    /// 20–30 秒/轮的周期驱动 + 启动/打开/本地变更后的及时同步（需求 3）。
+    /// 20–30 秒/轮的周期驱动 + 启动/打开/本地变更后的及时同步。
     pub fn maybe_round(&mut self, todos: &crate::model::TodoList, today: &str, t: f64) {
         if self.tx.is_none() {
             return;
@@ -1134,7 +1134,7 @@ impl Service {
         }
     }
 
-    /// UI 确认已物理删除本地条目（D2）：工作线程收到后才会落盘映射。
+    /// UI 确认已物理删除本地条目：工作线程收到后才会落盘映射。
     pub fn apply_done(&mut self, local_id: u64) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Msg::ApplyDone { local_id });
@@ -1182,7 +1182,7 @@ mod tests {
         apply_remote_to_local(&mut item, "新标题", &Some("2026-11-25 19:00".into()));
         assert_eq!(item.text, "新标题");
         assert_eq!(item.due.as_deref(), Some("2026-11-25 19:00"));
-        // 滴答不承载的字段：本地保留、不清空（需求 5）。
+        // 滴答不承载的字段：本地保留、不清空。
         assert_eq!(item.repeat, crate::model::REPEAT_WORKDAYS);
         assert!(item.reminded && item.reminded_on.as_deref() == Some("2026-11-20"));
         assert_eq!(item.done_on.as_deref(), Some("2026-11-19"));
@@ -1196,7 +1196,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("daozai-dida-sync-{}.json", std::process::id()));
         let raw = serde_json::to_vec(&map).unwrap();
         std::fs::write(&path, &raw).unwrap();
-        // 直接反序列化验证「待确认消失」「待删除」等状态持久化（AC-3/AC-6）。
+        // 直接反序列化验证「待确认消失」「待删除」等状态持久化。
         let loaded: Mapping = serde_json::from_slice(&raw).unwrap();
         assert_eq!(loaded.map[&1].disappear_cycle, 1);
         assert!(loaded.map[&1].pending_delete);
@@ -1208,18 +1208,18 @@ mod tests {
     fn disappearance_needs_two_consecutive_missing_cycles() {
         let mut map = Mapping::default();
         map.map.insert(1, entry("t1", "p1"));
-        // 第一周期未出现 → 标记待确认，本地仍在（不发 Remove；AC-3）。
+        // 第一周期未出现 → 标记待确认，本地仍在（不发 Remove）。
         let mut removed = std::collections::HashSet::new();
         let ops = disappear_verdict(&mut map, &HashMap::new(), &mut removed);
         assert!(ops.is_empty());
         assert_eq!(map.map[&1].disappear_cycle, 1);
         assert!(map.map.contains_key(&1));
-        // 第二周期仍未出现 → 映射条目 + 待确认标记同时消失，本地事务移除（AC-4）。
+        // 第二周期仍未出现 → 映射条目 + 待确认标记同时消失，本地事务移除。
         let ops = disappear_verdict(&mut map, &HashMap::new(), &mut removed);
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], ApplyOp::Remove { local_id: 1 }));
         assert!(!map.map.contains_key(&1), "映射条目应被 remove_by_sync 清掉");
-        assert!(removed.contains(&1), "被移除的 id 应记入待确认集合（D2）");
+        assert!(removed.contains(&1), "被移除的 id 应记入待确认集合");
     }
 
     #[test]
@@ -1244,7 +1244,7 @@ mod tests {
         map.map.insert(1, entry("t1", "p1"));
         map.map.get_mut(&1).unwrap().disappear_cycle = 1;
         let remote = HashMap::from([("t1".to_string(), "p1".to_string())]);
-        // 第二周期重现 → 标记清除、任务保留、不重复（AC-5）。
+        // 第二周期重现 → 标记清除、任务保留、不重复。
         let mut removed = std::collections::HashSet::new();
         let ops = disappear_verdict(&mut map, &remote, &mut removed);
         assert!(ops.is_empty());
@@ -1260,8 +1260,8 @@ mod tests {
         let mut removed = std::collections::HashSet::new();
         let ops = disappear_verdict(&mut map, &remote, &mut removed);
         assert!(ops.is_empty());
-        assert_eq!(map.map[&1].task_id, "t1", "不删不建（AC-10）");
-        assert_eq!(map.map[&1].project_id, "pB", "projectId 更新为 B（AC-10）");
+        assert_eq!(map.map[&1].task_id, "t1", "不删不建");
+        assert_eq!(map.map[&1].project_id, "pB", "projectId 更新为 B");
     }
 
     #[test]
@@ -1271,18 +1271,18 @@ mod tests {
         let mut removed = std::collections::HashSet::new();
         let ops = disappear_verdict(&mut map, &HashMap::new(), &mut removed);
         assert!(ops.is_empty());
-        assert!(map.map.contains_key(&1), "无 taskId 的本地新建永不因「滴答没有」被移除（INV-3）");
+        assert!(map.map.contains_key(&1), "无 taskId 的本地新建永不因「滴答没有」被移除");
     }
 
     #[test]
     fn repeating_tasks_are_detached_from_sync_without_api_calls() {
-        // 决策 1/AC-26：重复任务不参与同步——拆映射不删本地、不发任何 API。
+        // 重复任务不参与同步——拆映射不删本地、不发任何 API。
         let mut map = Mapping::default();
         map.map.insert(3, Entry { task_id: "t3".into(), project_id: "p1".into(), disappear_cycle: 1, ..Default::default() });
         let items = vec![view(3, crate::model::REPEAT_ALL)];
         detach_repeating(&mut map, &items);
         assert!(!map.map.contains_key(&3), "重复任务的映射应整体拆除");
-        assert!(map.detached.contains("t3"), "被拆 taskId 持久化进防回流集合（A3）");
+        assert!(map.detached.contains("t3"), "被拆 taskId 持久化进防回流集合");
         assert!(map.map.is_empty(), "普通任务的映射不受影响");
     }
 
@@ -1342,14 +1342,14 @@ mod tests {
         let ops = pull_remote(&mut map, &remote, &HashMap::new());
         assert_eq!(ops.len(), 1);
         let ApplyOp::Upsert { local_id, project_id, create_if_missing, .. } = &ops[0] else { panic!() };
-        assert!(*create_if_missing, "滴答侧新建才允许在本地建项（D4）");
-        assert_eq!(map.map[local_id].task_id, "t-new", "INV-8：新建以映射表的 taskId 锚定，不靠标题去重");
+        assert!(*create_if_missing, "滴答侧新建才允许在本地建项");
+        assert_eq!(map.map[local_id].task_id, "t-new", "新建以映射表的 taskId 锚定，不靠标题去重");
         assert_eq!(project_id, "p2");
     }
 
     #[test]
     fn detached_task_ids_do_not_flow_back_as_new_remote_tasks() {
-        // 决策 1：刚拆掉的重复任务镜像（仍在滴答）不得被当「滴答新建」回流成副本。
+        // 刚拆掉的重复任务镜像（仍在滴答）不得被当「滴答新建」回流成副本。
         let mut map = Mapping::default();
         map.detached = std::collections::HashSet::from(["t-detached".to_string()]);
         let remote = vec![remote_task("t-detached", "p1", "重复镜像", 2)];
@@ -1360,7 +1360,7 @@ mod tests {
 
     #[test]
     fn rate_gate_keeps_in_window_requests() {
-        // B3/AC-14：睡醒后 retain 只清滑出窗口的请求，不清窗口内（旧实现 clear 全清会误清新请求）。
+        // 睡醒后 retain 只清滑出窗口的请求，不清窗口内（旧实现 clear 全清会误清新请求）。
         let mut client = Client::new("test-token".into());
         let now = Instant::now();
         for _ in 0..5 {
@@ -1376,7 +1376,7 @@ mod tests {
 
     #[test]
     fn deleting_unsynced_local_task_clears_mapping_without_api() {
-        // AC-2/INV-1：本地新建（无 taskId）被删只清映射，对外 API 调用数为 0。
+        // 本地新建（无 taskId）被删只清映射，对外 API 调用数为 0。
         // 传 None（无 client），函数签名层面即保证不产生任何 HTTP 调用。
         let mut map = Mapping::default();
         map.map.insert(1, Entry { pending: true, project_id: "p1".into(), ..Default::default() });
@@ -1388,13 +1388,13 @@ mod tests {
 // ===============================================================
 // 端到端集成测试（连真实滴答 OpenAPI，默认 `#[ignore]` 不随单测跑）
 //
-// 运行方式（串行 + 显式注入测试口令；口令不硬编码、不进日志，符合 AC-17）：
+// 运行方式（串行 + 显式注入测试口令；口令不硬编码、不进日志）：
 //   DAOZAI_DIDA_TEST_TOKEN=<测试账号口令> \
 //   cargo test --lib dida_sync::e2e -- --ignored --test-threads=1 --nocapture
 //
 // 说明：
 //   - 依赖真实网络与测试账号，每个用例在结尾 best-effort 清理自己创建的任务；
-//   - ⚠️ 必须使用【专用测试账号】运行（GLM 存疑 5）：测试会向真实清单写入/删除任务，
+//   - ⚠️ 必须使用【专用测试账号】运行：测试会向真实清单写入/删除任务，
 //     切勿用个人日常账号的 DAOZAI_DIDA_TEST_TOKEN，否则会污染真实清单并残留已完成记录；
 //   - 全部用例操作同一个测试账号，务必 `--test-threads=1` 串行，避免互相干扰；
 //   - 数据目录无关：本模块直接构造内存 `Mapping`，不读写磁盘 dida_sync.json。
@@ -1459,7 +1459,7 @@ mod e2e {
     fn cleanup(client: &mut Client, tasks: &[(String, String)]) {
         for (project_id, task_id) in tasks {
             if let Err(e) = client.delete_task(project_id, task_id) {
-                // 清理失败（含限流 500）不中断，但打印残留供人工清理（GLM 存疑 4）。
+                // 清理失败（含限流 500）不中断，但打印残留供人工清理。
                 eprintln!("[e2e cleanup] 残留待清理 project={project_id} task={task_id} err={e:?}");
             }
         }
@@ -1578,7 +1578,7 @@ mod e2e {
         Ok(())
     }
 
-    /// 测试 3（需求 9）：本地勾选 → complete + 拆映射，滴答端进已完成列表、不再回流。
+    /// 测试 3：本地勾选 → complete + 拆映射，滴答端进已完成列表、不再回流。
     #[test]
     #[ignore]
     fn local_complete_detaches_mapping_without_delete() -> Result<(), String> {
@@ -1622,7 +1622,7 @@ mod e2e {
         Ok(())
     }
 
-    /// 测试 4（需求 7）：滴答端删除 → 连续两周期缺失后本地物理移除。
+    /// 测试 4：滴答端删除 → 连续两周期缺失后本地物理移除。
     #[test]
     #[ignore]
     fn remote_delete_removes_local_after_two_cycles() -> Result<(), String> {
@@ -1653,7 +1653,7 @@ mod e2e {
         // 第二轮：UI 已物理删除（items 不再含该 id），连续缺失 → 下发 Remove。
         let (ops2, _) = run_round(&mut client, &mut map, &[], &HashMap::new())?;
         let removed = ops2.iter().any(|op| matches!(op, ApplyOp::Remove { local_id: id } if *id == local_id));
-        assert!(removed, "连续两周期缺失应移除本地任务（需求 7）");
+        assert!(removed, "连续两周期缺失应移除本地任务");
         Ok(())
     }
 
@@ -1699,7 +1699,7 @@ mod e2e {
         Ok(())
     }
 
-    /// 测试 5（A2）：本地新建无 projectId → 落到收件箱，而非第一个清单。
+    /// 测试 5：本地新建无 projectId → 落到收件箱，而非第一个清单。
     #[test]
     #[ignore]
     fn local_new_task_lands_in_inbox_when_no_project_id() -> Result<(), String> {
@@ -1723,14 +1723,14 @@ mod e2e {
         let bound_inbox = ops.iter().any(|op| {
             matches!(op, ApplyOp::Bound { local_id: id, project_id: p } if *id == local_id && p == &inbox_id)
         });
-        // 先清理再断言（GLM 存疑 3）：断言失败 panic 时 seed 与上传任务也会被清理，不残留。
+        // 先清理再断言：断言失败 panic 时 seed 与上传任务也会被清理，不残留。
         cleanup(&mut client, &[(inbox_id.clone(), entry.task_id.clone()), (inbox_id.clone(), seed_task_id)]);
         assert_eq!(entry.project_id, inbox_id, "无 projectId 的本地新建应落到收件箱");
         assert!(bound_inbox, "Bound 应回写收件箱清单 id");
         Ok(())
     }
 
-    /// 测试 6（需求 9-5）：历史已完成（无映射 + done_for）不 POST、不写映射、不回写 Bound。
+    /// 测试 6：历史已完成（无映射 + done_for）不 POST、不写映射、不回写 Bound。
     #[test]
     #[ignore]
     fn historical_completed_task_is_not_uploaded() -> Result<(), String> {

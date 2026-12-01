@@ -16,7 +16,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 pub(crate) const CLIP_ROWS: usize = 4;
 /// 待办页一屏可显示的待办行数。
 pub(crate) const TODO_ROWS_VISIBLE: usize = 5;
-/// 待办页「其他清单」下拉框一屏可滚动的清单行数（B7）。
+/// 待办页「其他清单」下拉框一屏可滚动的清单行数。
 pub(crate) const TODO_LISTS_VISIBLE: usize = 5;
 pub(crate) const MUSIC_VOLUME_RECT: Rect = Rect::from_min_max(Pos2::new(345.0,6.0),Pos2::new(389.0,104.0));
 
@@ -44,7 +44,7 @@ fn cover_colors(title: &str) -> (Color32, Color32) {
 /// 待办日期行的星期文案（周一开头）。
 fn weekday_cn(date: chrono::NaiveDate) -> &'static str {
     use chrono::Datelike;
-    ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][date.weekday().num_days_from_monday() as usize]
+    [crate::tr!("周一", "Mon"), crate::tr!("周二", "Tue"), crate::tr!("周三", "Wed"), crate::tr!("周四", "Thu"), crate::tr!("周五", "Fri"), crate::tr!("周六", "Sat"), crate::tr!("周日", "Sun")][date.weekday().num_days_from_monday() as usize]
 }
 
 /// 浮层是否被点在卡片外（用于「点空白处收起」；不拦截底层点击）。
@@ -1035,22 +1035,22 @@ impl App {
         let connected = status.connected;
         let (text, color) = if !connected {
             // 未连接时统一给可操作提示，具体错误留在设置页显示。
-            ("未连接滴答 · 去设置填入口令".to_string(), theme::GRAY)
+            (crate::tr!("未连接滴答 · 去设置填入口令", "Dida not connected · add a token in Settings").to_string(), theme::GRAY)
         } else if let Some(error) = &status.error {
             (error.clone(), theme::GRAY)
         } else if status.syncing {
-            ("同步中…".to_string(), theme::GRAY)
+            (crate::tr!("同步中…", "Syncing…").to_string(), theme::GRAY)
         } else if status.pending > 0 {
-            (format!("{} 项待上传", status.pending), theme::GRAY)
+            (crate::tr!("{} 项待上传", "{} pending upload"; status.pending), theme::GRAY)
         } else if !status.last_sync.is_empty() {
-            (format!("已同步 {}", status.last_sync.split(' ').last().unwrap_or("")), theme::DIM)
+            (crate::tr!("已同步 {}", "Synced {}"; status.last_sync.split(' ').last().unwrap_or("")), theme::DIM)
         } else {
-            ("等待首次同步".to_string(), theme::DIM)
+            (crate::tr!("等待首次同步", "Waiting for first sync").to_string(), theme::DIM)
         };
         c.text(384.0, 206.0, &c.fit(&text, 8.5, W::Regular, 140.0), 8.5, W::Regular, color, H::Right);
         if !connected
             && c.hit(242.0, 199.0, 142.0, 14.0, "todo-dida-connect")
-                .on_hover_text("打开 设置 → 待办与置物，填入滴答 API 口令")
+                .on_hover_text(crate::tr!("打开 设置 → 待办与置物，填入滴答 API 口令", "Open Settings → Tasks & Shelf and enter your Dida API token"))
                 .clicked()
         {
             app.settings_tab = crate::app::PAGE_SETTINGS_TABS[crate::app::TODO_PAGE];
@@ -1080,11 +1080,11 @@ impl App {
         // ---- 顶部左：「加一个 / 改一下」 ----
         let (add, ac) = capsule(c, 36.0, 38.0, 72.0, 20.0, "t-add", theme::BTN, theme::BTN_HOVER);
         paint::plus(&ac, 51.0, 48.0, 5.2, theme::WHITE, Color32::BLACK);
-        ac.text(61.0, 51.5, "加一个", size::BODY, W::Regular, theme::WHITE, H::Left);
+        ac.text(61.0, 51.5, crate::tr!("加一个", "Add"), size::BODY, W::Regular, theme::WHITE, H::Left);
         let can_edit = !self.todos.items.is_empty() && !self.adding && self.editing.is_none();
         let ec = if can_edit { c.clone() } else { c.faded(0.45) };
         let (edit, edc) = capsule(&ec, 114.0, 38.0, 64.0, 20.0, "t-edit", theme::BTN, if can_edit { theme::BTN_HOVER } else { theme::BTN });
-        let edit_label = if self.todo_choosing { "取消" } else { "改一下" };
+        let edit_label = if self.todo_choosing { crate::tr!("取消", "Cancel") } else { crate::tr!("改一下", "Edit") };
         let label_w = edc.text_w(edit_label, size::BODY, W::Regular);
         let icon_w = 8.0;
         let start = 146.0 - (icon_w + 4.5 + label_w) / 2.0;
@@ -1094,8 +1094,8 @@ impl App {
         // ---- 工具行右：「其他清单」；两种模式都展开同一浮层 ----
         let list_label = if list_mode {
             self.dida.status.projects.iter().find(|p| Some(&p.id) == project.as_ref())
-                .map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "清单".to_string())
-        } else { "其他清单".to_string() };
+                .map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| crate::tr!("清单", "List").to_string())
+        } else { crate::tr!("其他清单", "Other lists").to_string() };
         if !editing {
             let (lists, lc) = capsule(c, 295.0, 38.0, 88.0, 20.0, "todo-lists", if list_mode { Color32::from_rgb(39, 94, 150) } else { theme::CARD }, theme::BTN_HOVER);
             lc.text(339.0, 51.5, &c.fit(&list_label, 10.0, W::Regular, 74.0), 10.0, W::Regular, if list_mode { theme::WHITE } else { theme::GRAY }, H::Center);
@@ -1111,7 +1111,7 @@ impl App {
         }
         // ---- 日期行：日期 / 项数 / 今天 / 月历；清单模式显示清单名 ----
         let d = chrono::NaiveDate::parse_from_str(&self.todo_day, "%Y-%m-%d").unwrap_or(day);
-        let count_text = format!("· {count} 项");
+        let count_text = crate::tr!("· {} 项", "· {} tasks"; count);
         let has_head = !list_mode && order.iter().any(|&i| {
             let item = &self.todos.items[i];
             !item.due.as_deref().and_then(|d| d.get(..10)).map(|d| d == self.todo_day.as_str()).unwrap_or(false)
@@ -1123,10 +1123,10 @@ impl App {
             let tw = c.text_w(&label, 10.5, W::Semibold);
             c.text(52.0 + tw + 6.0, 78.5, &count_text, 10.0, W::Regular, theme::BLUE, H::Left);
             if scroll_hint {
-                c.text(52.0 + tw + 6.0 + c.text_w(&count_text, 10.0, W::Regular) + 8.0, 78.5, "滚轮查看", 7.5, W::Regular, theme::DIM, H::Left);
+                c.text(52.0 + tw + 6.0 + c.text_w(&count_text, 10.0, W::Regular) + 8.0, 78.5, crate::tr!("滚轮查看", "Scroll"), 7.5, W::Regular, theme::DIM, H::Left);
             }
-            let back = c.hit(314.0, 64.0, 69.0, 20.0, "todo-back-calendar").on_hover_text("回到日历视图");
-            c.text(383.0, 78.5, "日历视图", 8.5, W::Regular, theme::BLUE, H::Right);
+            let back = c.hit(314.0, 64.0, 69.0, 20.0, "todo-back-calendar").on_hover_text(crate::tr!("回到日历视图", "Back to calendar view"));
+            c.text(383.0, 78.5, crate::tr!("日历视图", "Calendar view"), 8.5, W::Regular, theme::BLUE, H::Right);
             if back.clicked() {
                 self.todo_project = None;
                 self.todo_lists_open = false;
@@ -1134,25 +1134,25 @@ impl App {
                 self.todo_choosing = false;
             }
         } else {
-            let label = format!("{}月{}日 {}", d.month(), d.day(), weekday_cn(d));
+            let label = crate::tr!("{}月{}日 {}", "{}/{}, {}"; d.month(), d.day(), weekday_cn(d));
             let tw = c.text_w(&label, 10.5, W::Semibold);
-            let date_hit = c.hit(48.0, 64.0, tw + 26.0, 20.0, "todo-date-open").on_hover_text("打开月历");
+            let date_hit = c.hit(48.0, 64.0, tw + 26.0, 20.0, "todo-date-open").on_hover_text(crate::tr!("打开月历", "Open calendar"));
             c.text(52.0, 78.5, &label, 10.5, W::Semibold, theme::WHITE, H::Left);
             let chevron_x = 52.0 + tw + 7.5;
             c.seg((chevron_x - 2.4, 72.6), (chevron_x, 75.0), 0.8, theme::DIM);
             c.seg((chevron_x, 75.0), (chevron_x + 2.4, 72.6), 0.8, theme::DIM);
             c.text(52.0 + tw + 12.0, 78.5, &count_text, 10.0, W::Regular, theme::BLUE, H::Left);
             if scroll_hint {
-                c.text(52.0 + tw + 12.0 + c.text_w(&count_text, 10.0, W::Regular) + 8.0, 78.5, "滚轮查看", 7.5, W::Regular, theme::DIM, H::Left);
+                c.text(52.0 + tw + 12.0 + c.text_w(&count_text, 10.0, W::Regular) + 8.0, 78.5, crate::tr!("滚轮查看", "Scroll"), 7.5, W::Regular, theme::DIM, H::Left);
             }
-            let today_hit = c.hit(292.0, 64.0, 26.0, 20.0, "todo-today").on_hover_text("回到今天");
-            c.text(300.0, 78.5, "今天", 9.0, W::Regular, theme::BLUE, H::Left);
+            let today_hit = c.hit(292.0, 64.0, 26.0, 20.0, "todo-today").on_hover_text(crate::tr!("回到今天", "Back to today"));
+            c.text(300.0, 78.5, crate::tr!("今天", "Today"), 9.0, W::Regular, theme::BLUE, H::Left);
             let (cal, calc) = capsule(c, 330.0, 66.0, 53.0, 18.0, "todo-calendar", theme::CARD, theme::BTN_HOVER);
             c.stroke(337.0, 71.0, 9.0, 8.0, 1.6, 0.9, theme::GRAY);
             c.seg((337.0, 73.6), (346.0, 73.6), 0.8, theme::GRAY);
             c.seg((339.6, 69.2), (339.6, 71.2), 0.8, theme::GRAY);
             c.seg((343.4, 69.2), (343.4, 71.2), 0.8, theme::GRAY);
-            calc.text(352.0, 78.5, "月历", 8.5, W::Regular, theme::GRAY, H::Left);
+            calc.text(352.0, 78.5, crate::tr!("月历", "Calendar"), 8.5, W::Regular, theme::GRAY, H::Left);
             if date_hit.clicked() || cal.clicked() {
                 self.todo_calendar_open = !self.todo_calendar_open;
                 self.todo_lists_open = false;
@@ -1164,12 +1164,12 @@ impl App {
                 self.todo_choosing = false;
             }
         }
-        c.text(36.0, 206.0, &format!("{done}/{total} 已完成"), 9.0, W::Semibold, if done > 0 && done == total { theme::GREEN } else { theme::GRAY }, H::Left);
+        c.text(36.0, 206.0, &crate::tr!("{}/{} 已完成", "{}/{} done"; done, total), 9.0, W::Semibold, if done > 0 && done == total { theme::GREEN } else { theme::GRAY }, H::Left);
 
         // ---- 右：待办行（勾选 / 删除 / 提醒 / 编辑；本地改动触发同步） ----
         if count == 0 && !editing {
             paint::checklist(c, 209.5, 122.0, 30.0, Color32::from_gray(150), Color32::from_rgb(52, 54, 58));
-            let msg = if list_mode { "这个清单还没有待办" } else { "这一天没有安排" };
+            let msg = if list_mode { crate::tr!("这个清单还没有待办", "This list has no tasks yet") } else { crate::tr!("这一天没有安排", "Nothing scheduled for this day") };
             c.text(209.5, 156.0, msg, size::SMALL, W::Regular, theme::GRAY, H::Center);
         } else {
             // 日历模式下「无日期」任务单独成组（分段 + 标题行），不混入日期列表。
@@ -1191,7 +1191,7 @@ impl App {
                     // 「无日期」分组标题单独占一行，避免和首条待办挤在一起。
                     let y = row as f32 * 22.0 + 100.0;
                     c.seg((36.0, y - 10.0), (383.0, y - 10.0), 0.6, Color32::from_gray(44));
-                    c.text(36.0, y + 3.2, "无日期", 8.5, W::Regular, theme::DIM, H::Left);
+                    c.text(36.0, y + 3.2, crate::tr!("无日期", "No date"), 8.5, W::Regular, theme::DIM, H::Left);
                     row += 1;
                     shown += 1;
                     if shown >= TODO_ROWS_VISIBLE { break; }
@@ -1228,19 +1228,19 @@ impl App {
                     };
                     let hm = due.get(11..16).filter(|t| t.len() == 5 && t.as_bytes().get(2) == Some(&b':'));
                     let label = if item.is_repeating() || date.is_empty() || date == ref_day {
-                        hm.unwrap_or("全天").to_string()
+                        hm.unwrap_or(crate::tr!("全天", "All day")).to_string()
                     } else if let Some(time) = hm {
                         format!("{day} {time}")
                     } else {
-                        format!("{day} 全天")
+                        crate::tr!("{} 全天", "{} all day"; day)
                     };
                     let w = c.text_w(&label, size::TINY, W::Regular);
                     (label, w)
                 });
                 let title_w = if self.todo_choosing { 250.0 } else { (282.0 - tail_w).min(250.0) } - tag_w;
                 let text = c.fit(&item.text, size::BODY, W::Regular, title_w.max(80.0));
-                let repeat_hint = if item.is_repeating() { format!("\n{}{}", crate::model::repeat_label(item.repeat), if today_item { "" } else { " · 今天不用做" }) } else { String::new() };
-                r.clone().on_hover_text(format!("{}{}{}", item.text, repeat_hint, item.reminder_text().map(|d| format!("\n提醒：{d}")).unwrap_or_default()));
+                let repeat_hint = if item.is_repeating() { format!("\n{}{}", crate::model::repeat_label(item.repeat), if today_item { "" } else { crate::tr!(" · 今天不用做", " · not needed today") }) } else { String::new() };
+                r.clone().on_hover_text(format!("{}{}{}", item.text, repeat_hint, item.reminder_text().map(|d| crate::tr!("\n提醒：{}", "\nReminder: {}"; d)).unwrap_or_default()));
                 let tcol = mix(Color32::from_gray(235), Color32::from_gray(110), ct);
                 let tw = rc.text(60.0, y + 3.8, &text, size::BODY, W::Regular, tcol, H::Left);
                 if !tag.is_empty() {
@@ -1250,16 +1250,16 @@ impl App {
                     c.fill(60.0, y + 0.2, tw * smoothstep(0.2, 1.0, ct), 1.0, 0.5, Color32::from_gray(110));
                 }
                 if self.todo_choosing {
-                    c.text(366.0, y + 3.8, "修改", size::TINY, W::Regular, theme::BLUE, H::Right);
+                    c.text(366.0, y + 3.8, crate::tr!("修改", "Edit"), size::TINY, W::Regular, theme::BLUE, H::Right);
                     if r.clicked() { self.todo_choosing = false; self.editing = Some(i); self.adding = false; self.buf = item.text.clone(); self.todo_input_focused = false; break; }
                     row += 1;
                     shown += 1;
                     continue;
                 }
-                let delete = c.hit(353.0, y - 9.0, 17.0, 18.0, ("todo-delete", i)).on_hover_text("删除待办").clicked();
+                let delete = c.hit(353.0, y - 9.0, 17.0, 18.0, ("todo-delete", i)).on_hover_text(crate::tr!("删除待办", "Delete task")).clicked();
                 paint::close(c, 361.5, y, 2.4, theme::GRAY);
                 let hit_w = tail_w.max(24.0);
-                let reminder = c.hit(352.0 - hit_w, y - 9.0, hit_w, 18.0, ("todo-reminder", i)).on_hover_text(item.reminder_text().map(|due| format!("提醒：{due} · 点击修改")).unwrap_or_else(|| "设置提醒与每周重复（可选）".into()));
+                let reminder = c.hit(352.0 - hit_w, y - 9.0, hit_w, 18.0, ("todo-reminder", i)).on_hover_text(item.reminder_text().map(|due| crate::tr!("提醒：{} · 点击修改", "Reminder: {} · click to edit"; due)).unwrap_or_else(|| crate::tr!("设置提醒与每周重复（可选）", "Set a reminder or weekly repeat (optional)").into()));
                 let reminder_clicked = reminder.clicked();
                 let ink = if checked { theme::GRAY } else { theme::BLUE };
                 if tail.is_empty() {
@@ -1275,8 +1275,8 @@ impl App {
                 if reminder_clicked { self.open_task_reminder(i); }
                 let mut edit_this = false;
                 r.context_menu(|ui| {
-                    if ui.button("编辑与提醒…").clicked() { edit_this = true; ui.close_menu(); }
-                    if ui.button("取消提醒").clicked() {
+                    if ui.button(crate::tr!("编辑与提醒…", "Edit & reminder…")).clicked() { edit_this = true; ui.close_menu(); }
+                    if ui.button(crate::tr!("取消提醒", "Clear reminder")).clicked() {
                         self.todos.items[i].due = None;
                         self.todos.save();
                         self.dida.mark_dirty(self.todos.items[i].id, self.t);
@@ -1285,7 +1285,7 @@ impl App {
                 });
                 if edit_this { self.open_task_dialog(i); }
                 if delete {
-                    // INV-1 用户路径：本地删除 + 通知同步线程发DELETE；无 taskId 的本地新建只清映射。
+                    // 本地删除 + 通知同步线程发 DELETE；无 taskId 的本地新建只清映射。
                     let id = self.todos.items[i].id;
                     self.todos.items.remove(i);
                     if let Some(index) = self.editing.as_mut() { if i < *index { *index -= 1; } }
@@ -1310,7 +1310,7 @@ impl App {
                 shown += 1;
             }
             if self.todo_choosing {
-                c.text(110.0, 206.0, "点击要修改的事项", 8.0, W::Regular, theme::DIM, H::Left);
+                c.text(110.0, 206.0, crate::tr!("点击要修改的事项", "Click the item to edit"), 8.0, W::Regular, theme::DIM, H::Left);
             }
         }
 
@@ -1354,11 +1354,11 @@ impl App {
         c.fill(150.0, 60.0, 233.0, 128.0, 10.0, Color32::from_rgb(38, 39, 44));
         c.stroke(150.0, 60.0, 233.0, 128.0, 10.0, 1.0, Color32::from_gray(62));
         let _ = c.hit(card.min.x, card.min.y, card.width(), card.height(), "todo-cal-guard");
-        let prev = c.hit(154.0, 70.0, 14.0, 16.0, "todo-cal-prev").on_hover_text("上个月");
-        let next = c.hit(366.0, 70.0, 14.0, 16.0, "todo-cal-next").on_hover_text("下个月");
+        let prev = c.hit(154.0, 70.0, 14.0, 16.0, "todo-cal-prev").on_hover_text(crate::tr!("上个月", "Previous month"));
+        let next = c.hit(366.0, 70.0, 14.0, 16.0, "todo-cal-next").on_hover_text(crate::tr!("下个月", "Next month"));
         c.seg((161.5, 74.5), (157.8, 78.0), 1.1, theme::GRAY);
         c.seg((157.8, 78.0), (161.5, 81.5), 1.1, theme::GRAY);
-        c.text(266.5, 78.0, &format!("{}年{}月", month.year(), month.month()), 9.5, W::Semibold, theme::WHITE, H::Center);
+        c.text(266.5, 78.0, &crate::tr!("{}年{}月", "{}/{}"; month.year(), month.month()), 9.5, W::Semibold, theme::WHITE, H::Center);
         c.seg((368.5, 74.5), (372.2, 78.0), 1.1, theme::GRAY);
         c.seg((372.2, 78.0), (368.5, 81.5), 1.1, theme::GRAY);
         if prev.clicked() {
@@ -1369,7 +1369,7 @@ impl App {
             if let Some(m) = month.checked_add_months(chrono::Months::new(1)) { self.todo_day = format!("{}-{:02}-01", m.year(), m.month()); }
             self.todo_choosing = false;
         }
-        for (i, label) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
+        for (i, label) in [crate::tr!("一", "M"), crate::tr!("二", "T"), crate::tr!("三", "W"), crate::tr!("四", "T"), crate::tr!("五", "F"), crate::tr!("六", "S"), crate::tr!("日", "S")].iter().enumerate() {
             c.text(181.5 + i as f32 * 31.0, 94.0, label, 7.5, W::Regular, theme::DIM, H::Center);
         }
         let grid = crate::calendar::month_grid(month);
@@ -1386,7 +1386,7 @@ impl App {
             }
             let color = if selected { Color32::BLACK } else if date.month() != month.month() { Color32::from_gray(112) } else { Color32::from_gray(220) };
             c.centered_text(x, y, &date.day().to_string(), 8.8, W::Regular, color, H::Center);
-            if hit.on_hover_text(date.format("%Y年%m月%d日").to_string()).clicked() {
+            if hit.on_hover_text(date.format(crate::tr!("%Y年%m月%d日", "%Y-%m-%d")).to_string()).clicked() {
                 self.todo_day = date.format("%Y-%m-%d").to_string();
                 self.todo_calendar_open = false;
                 self.todo_choosing = false;
@@ -1419,14 +1419,14 @@ impl App {
         c.seg((233.0, 69.1), (242.0, 69.1), 0.8, theme::BLUE);
         c.seg((235.6, 64.7), (235.6, 66.7), 0.8, theme::BLUE);
         c.seg((239.4, 64.7), (239.4, 66.7), 0.8, theme::BLUE);
-        c.text(247.0, 76.0, "日历视图（全部清单）", 8.5, W::Regular, if project.is_none() { theme::BLUE } else { theme::WHITE }, H::Left);
+        c.text(247.0, 76.0, crate::tr!("日历视图（全部清单）", "Calendar view (all lists)"), 8.5, W::Regular, if project.is_none() { theme::BLUE } else { theme::WHITE }, H::Left);
         if project.is_none() {
             paint::check(c, 370.0, 71.5, 6.0, 1.0, 1.2, theme::BLUE);
         }
         c.seg((231.0, 83.0), (375.0, 83.0), 0.8, Color32::from_gray(62));
-        c.text(236.0, 95.0, "我的清单", 7.5, W::Regular, theme::DIM, H::Left);
+        c.text(236.0, 95.0, crate::tr!("我的清单", "My lists"), 7.5, W::Regular, theme::DIM, H::Left);
         if items.len() > TODO_LISTS_VISIBLE {
-            c.text(375.0, 95.0, &format!("{}/{} · 滚轮", offset + shown, items.len()), 7.0, W::Regular, theme::DIM, H::Right);
+            c.text(375.0, 95.0, &crate::tr!("{}/{} · 滚轮", "{}/{} · scroll"; offset + shown, items.len()), 7.0, W::Regular, theme::DIM, H::Right);
         }
         for (idx, p) in items.iter().skip(offset).take(TODO_LISTS_VISIBLE).enumerate() {
             let top = 99.0 + idx as f32 * 18.0;
