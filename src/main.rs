@@ -68,6 +68,13 @@ struct Shell {
     /// 上一次向 WM 重申「常驻最上层」的时刻（dde-kwin 会丢掉映射前的请求）。
     #[cfg(not(windows))]
     above_at: PollClock,
+    /// 全屏检测的时刻。Windows 由 system 线程随快照一起推，Linux 自己按节拍查。
+    #[cfg(not(windows))]
+    screen_at: PollClock,
+    /// 已经下发给窗口系统的可见性。X11 没有分层窗口的「零面积区域」，
+    /// 全屏隐藏时得真的 unmap，才能把合成层也让出来。
+    #[cfg(not(windows))]
+    hidden_applied: bool,
     #[cfg(windows)]
     system_rx: std::sync::mpsc::Receiver<daozai::system::Observation>,
     fullscreen: Option<daozai::display_layout::Bounds>,
@@ -85,7 +92,7 @@ struct Shell {
     /// 后台线程正在唤起消息客户端。
     #[cfg(windows)]
     tray_opening:Option<(app::Unread,std::sync::mpsc::Receiver<Result<messenger::Target,OpenError>>)>,
-    #[cfg(windows)]
+    /// 全屏窗口盖住本屏时隐藏岛体。Windows 由系统线程推送，Linux 自己按节拍查。
     hidden: bool,
     /// 毛玻璃皮肤的背景亮度采样（仅毛玻璃皮肤运行）。
     #[cfg(windows)]
@@ -459,6 +466,10 @@ impl Shell {
             surface_ready:false,
             #[cfg(not(windows))]
             above_at: PollClock::default(),
+            #[cfg(not(windows))]
+            screen_at: PollClock::default(),
+            #[cfg(not(windows))]
+            hidden_applied: false,
             #[cfg(windows)] system_rx,
             fullscreen:None,
             input_state:daozai::input::Monitor::new(initial_input),
@@ -468,7 +479,7 @@ impl Shell {
             #[cfg(windows)] unread_at:PollClock::default(),
             #[cfg(windows)] opening_messenger:None,
             #[cfg(windows)] tray_opening:None,
-            #[cfg(windows)] hidden:false,
+            hidden:false,
             #[cfg(windows)] backdrop:None,
             #[cfg(windows)]
             native,
@@ -665,10 +676,7 @@ impl Shell {
             },
             screen_locked,
             recording: false,
-            fullscreen_hidden: {
-                #[cfg(windows)] {self.hidden}
-                #[cfg(not(windows))] {false}
-            },
+            fullscreen_hidden: self.hidden,
             browser_at_top: {
                 #[cfg(windows)] {if self.app.settings.browser_minimal {self.native.as_mut().and_then(|native|native.browser_at_top(&self.app.settings))}else{None}}
                 #[cfg(not(windows))] {None}
@@ -841,15 +849,101 @@ impl eframe::App for Shell {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         }
-        mark!("定位");
+        // Linux 的定位与全屏判定都来自 X 服务器（RandR + EWMH），这里按与 Windows
+        // 相同的节奏维护：显示器每秒重读，全屏窗口每 0.7 秒查一次。
         #[cfg(not(windows))]
-        if !self.placed {
-            if let Some(mon)=ctx.input(|i|i.viewport().monitor_size) {
-                self.placed=true;self.win_x=((mon.x-app::WIN_W)/2.0).round();
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(self.win_x,0.0)));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        {
+            if self.placement_at.ready(Duration::from_secs(1)) || self.app.displays.is_empty() {
+                self.placement_at = PollClock::now();
+                daozai::x11_surface::invalidate();
+                self.app.displays = daozai::display_layout::connected();
+            }
+            let offset = self.app.placement_offset();
+            let key = (
+                self.app.settings.display_id.clone(),
+                (offset * 10000.0).round() as i32,
+                self.app.settings.dock,
+                self.app.settings.avoids_top_bar(),
+                (0, 0),
+            );
+            // egui 的位置是逻辑点，岛体的横向范围也按逻辑点算，所以缩放到物理像素
+            // 的比例直接用 pixels_per_point（Linux 上它就是 Xft.dpi/96）。
+            let ppp = if ctx.pixels_per_point().is_finite() && ctx.pixels_per_point() > 0.0 {
+                ctx.pixels_per_point()
+            } else {
+                1.0
+            };
+            let display = daozai::display_layout::selected(&self.app.displays, &self.app.settings.display_id);
+            let want = display.and_then(|d| {
+                let bounds = d.dock_bounds(self.app.settings.dock, self.app.settings.avoids_top_bar());
+                daozai::display_layout::horizontal_origin_for_width(
+                    bounds,
+                    self.app.settings.dock,
+                    ppp,
+                    offset,
+                    app::WIN_W,
+                )
+            });
+            match want {
+                Some((x, y)) => {
+                    let first = !self.placed;
+                    if first || self.placement_key != key {
+                        self.placement_key = key;
+                        self.placed = true;
+                        self.win_x = x as f32 / ppp;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                            self.win_x,
+                            y as f32 / ppp,
+                        )));
+                        if first {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        }
+                    }
+                }
+                None => {
+                    // 拿不到显示器（X 刚起来、RandR 还没就绪）也不能把窗口永远藏着。
+                    if !self.placed && self.t0.elapsed() >= Duration::from_secs(2) {
+                        if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+                            self.placed = true;
+                            self.win_x = ((mon.x - app::WIN_W) / 2.0).round();
+                            self.placement_key = key;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                                self.win_x,
+                                0.0,
+                            )));
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    }
+                }
+            }
+            if self.screen_at.ready(Duration::from_millis(700)) {
+                self.screen_at = PollClock::now();
+                let own = self.surface.as_ref().map_or(0, |surface| surface.window());
+                self.fullscreen = daozai::x11_surface::desktop(own).fullscreen.map(|r| {
+                    daozai::display_layout::Bounds {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    }
+                });
+                self.hidden = !self.app.dragging_position()
+                    && daozai::display_layout::hide_for_fullscreen(
+                        self.app.settings.hide_fullscreen,
+                        self.fullscreen,
+                        display.map(|d| d.bounds),
+                    );
+                if self.hidden != self.hidden_applied {
+                    self.hidden_applied = self.hidden;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hidden));
+                    // 重新 map 之后 WM 可能不再记得置顶，下一次采样立刻重申。
+                    if !self.hidden {
+                        self.above_at = PollClock::default();
+                    }
+                }
             }
         }
+        mark!("定位");
         #[cfg(windows)]
         {
             while let Ok(observation)=self.system_rx.try_recv(){

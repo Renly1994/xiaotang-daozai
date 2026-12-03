@@ -664,22 +664,22 @@ fn desktop_entry(exe: &str) -> String {
 
 /// 健康提醒的提示音：优先 paplay，退到 canberra。
 pub fn play_health_sound() {
-    const CANDIDATES: [&str; 3] = [
+    // Windows 直接从内存里播内嵌 WAV；Linux 的播放器只认文件，先把内嵌音频落到
+    // 运行时目录（`$XDG_RUNTIME_DIR`，重启即清），再交给 paplay / pw-play。
+    const WAV: &[u8] = include_bytes!("../../assets/health-reminder.wav");
+    if let Some(path) = write_sound(WAV) {
+        if spawn_player("paplay", &path) || spawn_player("pw-play", &path) {
+            return;
+        }
+    }
+    // 两者都没有时退回系统主题音，至少不会静默失败。
+    const THEME: [&str; 3] = [
         "/usr/share/sounds/freedesktop/stereo/complete.oga",
         "/usr/share/sounds/freedesktop/stereo/bell.oga",
         "/usr/share/sounds/freedesktop/stereo/message.oga",
     ];
-    for path in CANDIDATES {
-        if !std::path::Path::new(path).exists() {
-            continue;
-        }
-        if std::process::Command::new("paplay")
-            .arg(path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
-        {
+    for path in THEME {
+        if std::path::Path::new(path).exists() && spawn_player("paplay", std::path::Path::new(path)) {
             return;
         }
     }
@@ -688,6 +688,28 @@ pub fn play_health_sound() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+/// 把内嵌音频写到运行时目录；内容没变就不重写，避免每次提醒都动磁盘。
+fn write_sound(bytes: &[u8]) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join("daozai-health.wav");
+    if !std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+        std::fs::write(&path, bytes).ok()?;
+    }
+    Some(path)
+}
+
+fn spawn_player(program: &str, path: &std::path::Path) -> bool {
+    std::process::Command::new(program)
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 /// Windows 用 MessageBox，这里交给通知中心，至少不会阻塞托盘线程。

@@ -95,9 +95,7 @@ impl Sampler {
             }
         }
         r.net_total = Some(next.values().fold([0, 0], |t, v| [t[0] + v[0], t[1] + v[1]]));
-        r.link_speed = default_interface().and_then(|name| {
-            read(&format!("/sys/class/net/{name}/speed"))?.trim().parse::<u64>().ok().filter(|mbps| *mbps > 0).map(|mbps| mbps * 1_000_000)
-        });
+        r.link_speed = default_interface().and_then(|name| link_speed(&name));
         self.net = Some((now, next));
     }
 
@@ -309,6 +307,35 @@ fn default_interface() -> Option<String> {
         let name = fields.next()?;
         // 目的地址为 0 的是默认路由。
         (fields.next()? == "00000000" && fields.next()? != "00000000").then(|| name.to_string())
+    })
+}
+
+/// 链路速率（比特每秒）。
+///
+/// 有线的 `/sys/class/net/<if>/speed` 直接给出协商速率，无线网卡读它会返回
+/// EINVAL（802.11 的速率随时在变，不归 sysfs 管），所以要向 `iw` 要当前连接速率。
+fn link_speed(name: &str) -> Option<u64> {
+    let wired = read(&format!("/sys/class/net/{name}/speed"))
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|mbps| *mbps > 0);
+    wired.map(|mbps| mbps * 1_000_000).or_else(|| {
+        let output = std::process::Command::new("iw")
+            .args(["dev", name, "link"])
+            .output()
+            .ok()?;
+        output.status.success().then_some(())?;
+        parse_iw_bitrate(&String::from_utf8_lossy(&output.stdout))
+    })
+}
+
+/// `iw dev wlan0 link` 里的一行：`        bitrate: 433.3 MBit/s`。
+/// 部分驱动还会带 `RX:` / `TX:` 前缀，两处都认。
+fn parse_iw_bitrate(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("bitrate:")?.trim();
+        let number = rest.split_whitespace().next()?.parse::<f64>().ok().filter(|v| *v > 0.)?;
+        // 单位是 Mbit/s；老驱动写的是 "54.0 MBit/s"，统一按兆比特处理。
+        Some((number * 1_000_000.) as u64)
     })
 }
 
@@ -638,6 +665,19 @@ mod tests {
             (fields.next()? == "00000000" && fields.next()? != "00000000").then(|| name.to_string())
         });
         found.as_deref() == expected
+    }
+
+    #[test]
+    fn reads_the_current_wireless_bitrate() {
+        // 真实 `iw dev wlan0 link` 的输出片段：速率前面可能还有 RX/TX 计数行。
+        let link = "Connected to 11:22:33:44:55:66 (on wlan0)\n\tSSID: Home\n\tfreq: 5180.0\n\tsignal: -47 dBm\n\tRX: 123456 bytes\n\tTX: 234567 bytes\n\tbitrate: 433.3 MBit/s\n";
+        assert_eq!(parse_iw_bitrate(link), Some(433_300_000));
+    }
+
+    #[test]
+    fn wireless_that_is_not_connected_reports_nothing() {
+        assert_eq!(parse_iw_bitrate("Not connected.\n"), None);
+        assert_eq!(parse_iw_bitrate(""), None, "空输出不能当成 0 速率");
     }
 
     #[test]

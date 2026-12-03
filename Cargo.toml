@@ -83,7 +83,7 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 zbus = "4"
 # 剪贴板历史直接读 X11 选择区（XFixes 通知 + SelectionRequest 应答），不依赖 xclip；
 # SHAPE 扩展负责把「岛外的透明区域」从输入范围里摘掉，等价于 Windows 的分层窗口裁剪。
-x11rb = { version = "0.13", features = ["xfixes", "shape"] }
+x11rb = { version = "0.13", features = ["xfixes", "shape", "randr"] }
 # 取顶层窗口的 X11 id（eframe 不重导出 raw-window-handle，只能自己依赖同一版本）。
 raw-window-handle = "0.6"
 

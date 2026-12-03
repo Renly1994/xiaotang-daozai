@@ -189,8 +189,26 @@ pub fn connected()->Vec<Display>{
     displays.sort_by(|a,b|a.label.cmp(&b.label));displays
 }
 
+/// Linux 侧走 RandR：显示器划分、面板占位、系统缩放都从 X 服务器读。
+///
+/// `auto_bottom` 是 Windows 的自动隐藏任务栏探测（要靠 `SHAppBarMessage`），
+/// 在 Linux 上是 0；bottom 边改由 strut 换算出的工作区决定。
 #[cfg(not(windows))]
-pub fn connected()->Vec<Display>{Vec::new()}
+pub fn connected()->Vec<Display>{
+    let desktop=crate::x11_surface::desktop(0);
+    let dpi=if desktop.dpi==0 {96} else {desktop.dpi};
+    let mut displays:Vec<Display>=desktop.monitors.into_iter().map(|m|{
+        let primary=m.primary;
+        let label=crate::tr!("{name} · {width} × {height}{primary}", "{name} · {width} × {height}{primary}";
+            name=m.label, width=m.bounds.width(), height=m.bounds.height(),
+            primary=if primary{crate::tr!(" · 主屏"," · Primary")}else{""});
+        Display{id:m.id,label,
+            bounds:Bounds{left:m.bounds.left,top:m.bounds.top,right:m.bounds.right,bottom:m.bounds.bottom},
+            work:Bounds{left:m.work.left,top:m.work.top,right:m.work.right,bottom:m.work.bottom},
+            auto_bottom:0,primary,dpi,refresh_millihertz:0}
+    }).collect();
+    displays.sort_by(|a,b|a.label.cmp(&b.label));displays
+}
 
 pub fn island_origin(m:Bounds, island_width:f32, scale:f32)->Option<(i32,i32)> {
     if m.right<=m.left || m.bottom<=m.top || !scale.is_finite() || scale<=0.0 || !island_width.is_finite() || island_width<=0.0 {return None;}

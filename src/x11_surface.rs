@@ -57,6 +57,366 @@ impl X11 {
         let mask = reply.led_mask;
         Some((mask & 1 != 0, mask & 2 != 0, mask & 4 != 0))
     }
+
+    /// 一次读全桌面：屏幕布局、面板占位、全屏窗口。
+    ///
+    /// 三样东西都从同一批请求里来（RandR、根窗口属性、`_NET_CLIENT_LIST`），
+    /// 拆成三个函数会在每秒一次的采样里把同一份窗口列表读三遍。
+    fn desktop(&self, own: Window) -> Desktop {
+        let clients = self.clients();
+        let root = self.root_bounds();
+        let struts = self.struts(&clients);
+        let monitors: Vec<Monitor> = self
+            .randr_monitors()
+            .into_iter()
+            .map(|m| Monitor {
+                id: m.id,
+                label: m.label,
+                bounds: m.bounds,
+                work: apply_struts(m.bounds, &struts, root),
+                primary: m.primary,
+            })
+            .collect();
+        let fullscreen = self.fullscreen(&clients, &monitors, own);
+        Desktop { dpi: self.dpi(), monitors, fullscreen }
+    }
+
+    fn root_bounds(&self) -> Rect {
+        // 连接可能落在任何 screen 上，按 root 反查，别假定是第一个。
+        let screen = self.conn.setup().roots.iter().find(|screen| screen.root == self.root);
+        screen.map_or_else(Rect::default, |screen| Rect {
+            left: 0,
+            top: 0,
+            right: i32::from(screen.width_in_pixels),
+            bottom: i32::from(screen.height_in_pixels),
+        })
+    }
+
+    /// RandR 的显示器列表。1.5 之前的服务器（以及部分闭源驱动）没有 GetMonitors，
+    /// 退回单个 `GetMonitorInfo`，至少保证岛体有地方可放。
+    fn randr_monitors(&self) -> Vec<RawMonitor> {
+        use x11rb::protocol::randr;
+        let reply = randr::ConnectionExt::randr_get_monitors(&self.conn, self.root, true)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok());
+        if let Some(reply) = reply.filter(|r| !r.monitors.is_empty()) {
+            return reply
+                .monitors
+                .iter()
+                .enumerate()
+                .map(|(index, info)| {
+                    let name = self.atom_name(info.name).unwrap_or_default();
+                    // 1.5 的 monitor name 就是输出名；个别驱动给的是空 atom，用序号兜底。
+                    let id = if name.is_empty() { format!("monitor-{index}") } else { name.clone() };
+                    RawMonitor {
+                        id: id.clone(),
+                        label: if name.is_empty() { format!("显示器 {}", index + 1) } else { name },
+                        bounds: Rect {
+                            left: i32::from(info.x),
+                            top: i32::from(info.y),
+                            right: i32::from(info.x) + i32::from(info.width),
+                            bottom: i32::from(info.y) + i32::from(info.height),
+                        },
+                        primary: info.primary,
+                    }
+                })
+                .collect();
+        }
+        // RandR 1.5 之前的服务器没有 GetMonitors，也没有别的单屏查询；
+        // 用根窗口尺寸当唯一屏幕，至少保证岛体有地方可放。
+        let bounds = self.root_bounds();
+        vec![RawMonitor { id: "default".into(), label: "显示器".into(), bounds, primary: true }]
+    }
+
+    fn atom(&self, name: &str) -> Option<Atom> {
+        self.conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok().map(|reply| reply.atom)
+    }
+
+    fn atom_name(&self, atom: Atom) -> Option<String> {
+        if atom == x11rb::NONE {
+            return None;
+        }
+        let reply = self.conn.get_atom_name(atom).ok()?.reply().ok()?;
+        let name = String::from_utf8_lossy(&reply.name).into_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// 顶层窗口列表，面板占位与全屏判定都从它出发。
+    fn clients(&self) -> Vec<Window> {
+        let Some(atom) = self.atom("_NET_CLIENT_LIST") else { return Vec::new() };
+        let Ok(cookie) = self
+            .conn
+            .get_property(false, self.root, atom, AtomEnum::WINDOW, 0, 1024)
+        else {
+            return Vec::new();
+        };
+        let Ok(reply) = cookie.reply() else { return Vec::new() };
+        reply.value32().map(|values| values.collect()).unwrap_or_default()
+    }
+
+    /// 面板（顶栏、dde-dock）通过 strut 声明自己占掉的屏幕边缘。
+    fn struts(&self, clients: &[Window]) -> Vec<Strut> {
+        let partial = self.atom("_NET_WM_STRUT_PARTIAL");
+        let simple = self.atom("_NET_WM_STRUT");
+        let mut out = Vec::new();
+        for &win in clients {
+            let values = partial
+                .and_then(|atom| self.cardinals(win, atom, 12))
+                .or_else(|| simple.and_then(|atom| self.cardinals(win, atom, 4)));
+            let Some(values) = values else { continue };
+            let at = |index: usize| values.get(index).copied().unwrap_or(0) as i32;
+            let strut = if values.len() >= 12 {
+                Strut {
+                    left: at(0),
+                    right: at(1),
+                    top: at(2),
+                    bottom: at(3),
+                    left_from: at(4),
+                    left_to: at(5),
+                    right_from: at(6),
+                    right_to: at(7),
+                    top_from: at(8),
+                    top_to: at(9),
+                    bottom_from: at(10),
+                    bottom_to: at(11),
+                }
+            } else {
+                // 老式的四元组只有厚度，没有区间，按整条边处理。
+                Strut {
+                    left: at(0),
+                    right: at(1),
+                    top: at(2),
+                    bottom: at(3),
+                    left_from: i32::MIN / 2,
+                    left_to: i32::MAX / 2,
+                    right_from: i32::MIN / 2,
+                    right_to: i32::MAX / 2,
+                    top_from: i32::MIN / 2,
+                    top_to: i32::MAX / 2,
+                    bottom_from: i32::MIN / 2,
+                    bottom_to: i32::MAX / 2,
+                }
+            };
+            if strut.left + strut.right + strut.top + strut.bottom > 0 {
+                out.push(strut);
+            }
+        }
+        out
+    }
+
+    fn cardinals(&self, win: Window, atom: Atom, count: u32) -> Option<Vec<u32>> {
+        let reply = self
+            .conn
+            .get_property(false, win, atom, AtomEnum::CARDINAL, 0, count)
+            .ok()?
+            .reply()
+            .ok()?;
+        reply.value32().map(|values| values.collect())
+    }
+
+    /// 读一个属性为 `_NET_WM_STATE_KIND` 这类 ATOM 列表。
+    ///
+    /// 注意属性类型：`get_property` 会校验类型，`_NET_WM_STATE` 声明的是 ATOM，
+    /// 按 CARDINAL 去读会被服务器判为不匹配而直接返回空——看起来就像「没有状态」。
+    fn atom_list(&self, win: Window, property: Atom, count: u32) -> Option<Vec<u32>> {
+        let reply = self
+            .conn
+            .get_property(false, win, property, AtomEnum::ATOM, 0, count)
+            .ok()?
+            .reply()
+            .ok()?;
+        reply.value32().map(|values| values.collect())
+    }
+
+    /// 被全屏窗口盖住的那块屏幕。EWMH 只在真正的全屏（播放器、F11）时设置这个状态，
+    /// 普通最大化不会，所以不必像 Windows 那样再去比对工作区。
+    fn fullscreen(&self, clients: &[Window], monitors: &[Monitor], own: Window) -> Option<Rect> {
+        let full = self.atom("_NET_WM_STATE_FULLSCREEN")?;
+        let state = self.atom("_NET_WM_STATE")?;
+        for &win in clients {
+            if win == own || win == self.root {
+                continue;
+            }
+            let Some(atoms) = self.atom_list(win, state, 32) else { continue };
+            if !atoms.contains(&full) {
+                continue;
+            }
+            let (x, y) = match self.origin(win) {
+                Some(point) => point,
+                None => continue,
+            };
+            let size = self
+                .conn
+                .get_geometry(win)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|geo| (i32::from(geo.width), i32::from(geo.height)))
+                .unwrap_or((0, 0));
+            // 多屏时按窗口中心落在哪块屏幕上判定，与 X 的 monitor 划分一致。
+            let center = (x + size.0 / 2, y + size.1 / 2);
+            if let Some(monitor) = monitors.iter().find(|m| m.bounds.contains(center)) {
+                return Some(monitor.bounds);
+            }
+        }
+        None
+    }
+
+    /// 系统级缩放。deepin 在 `Xft.dpi` 里写实际 DPI（96 为 100%）。
+    fn dpi(&self) -> u32 {
+        let Ok(cookie) = self.conn.get_property(
+            false,
+            self.root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            8192,
+        ) else {
+            return 96;
+        };
+        let Ok(reply) = cookie.reply() else { return 96 };
+        let text = String::from_utf8_lossy(&reply.value);
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            if key.trim() != "Xft.dpi" {
+                continue;
+            }
+            if let Ok(dpi) = value.trim().parse::<f64>() {
+                // 0 和离谱的值（某些主题会写 1 或 2000）不如不认。
+                if (48.0..=480.0).contains(&dpi) {
+                    return dpi.round() as u32;
+                }
+            }
+        }
+        96
+    }
+}
+
+/// 根窗口坐标里的一个矩形（物理像素）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub fn contains(self, (x, y): (i32, i32)) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+}
+
+/// 一块屏幕。`id` 取 RandR 的输出名（`eDP-1`、`HDMI-1`），
+/// 设置里记住的显示器就是它——比数字编号稳定，插拔后不会张冠李戴。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    pub id: String,
+    pub label: String,
+    pub bounds: Rect,
+    /// 扣掉面板（顶栏、dde-dock）之后的可用区域。
+    pub work: Rect,
+    pub primary: bool,
+}
+
+/// 一次采样读到的桌面状态。
+#[derive(Clone, Debug, Default)]
+pub struct Desktop {
+    pub dpi: u32,
+    pub monitors: Vec<Monitor>,
+    /// 被全屏窗口盖住的那块屏幕；没有全屏窗口时为 None。
+    pub fullscreen: Option<Rect>,
+}
+
+struct RawMonitor {
+    id: String,
+    label: String,
+    bounds: Rect,
+    primary: bool,
+}
+
+/// EWMH 的面板占位：四条边的厚度，加上每条边横跨的区间。
+#[derive(Clone, Copy, Debug, Default)]
+struct Strut {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+    left_from: i32,
+    left_to: i32,
+    right_from: i32,
+    right_to: i32,
+    top_from: i32,
+    top_to: i32,
+    bottom_from: i32,
+    bottom_to: i32,
+}
+
+/// 从屏幕矩形里扣掉面板占位。
+///
+/// strut 的厚度从根窗口边缘算起（top strut 就是「屏幕顶部 0..top 归面板」），
+/// 而区间是它在根坐标里横跨的那一段，所以只有被它真正压住的屏幕才需要裁。
+/// 面板比屏幕还大（配置错乱）时退回整屏，免得留下空矩形把岛挤没。
+fn apply_struts(bounds: Rect, struts: &[Strut], root: Rect) -> Rect {
+    let mut work = bounds;
+    let spans_x = |from: i32, to: i32| to > bounds.left && from < bounds.right;
+    let spans_y = |from: i32, to: i32| to > bounds.top && from < bounds.bottom;
+    for s in struts {
+        if s.top > 0 && bounds.top < s.top && spans_x(s.top_from, s.top_to) {
+            work.top = work.top.max(s.top.min(bounds.bottom));
+        }
+        if s.bottom > 0 && bounds.bottom > root.bottom - s.bottom && spans_x(s.bottom_from, s.bottom_to) {
+            work.bottom = work.bottom.min((root.bottom - s.bottom).max(bounds.top));
+        }
+        if s.left > 0 && bounds.left < s.left && spans_y(s.left_from, s.left_to) {
+            work.left = work.left.max(s.left.min(bounds.right));
+        }
+        if s.right > 0 && bounds.right > root.right - s.right && spans_y(s.right_from, s.right_to) {
+            work.right = work.right.min((root.right - s.right).max(bounds.left));
+        }
+    }
+    if work.right <= work.left || work.bottom <= work.top {
+        bounds
+    } else {
+        work
+    }
+}
+
+const DESKTOP_TTL: std::time::Duration = std::time::Duration::from_millis(400);
+
+thread_local! {
+    static DESKTOP: std::cell::RefCell<Option<(std::time::Instant, Desktop)>> =
+        std::cell::RefCell::new(None);
+}
+
+/// 桌面状态入口：屏幕布局 + 面板占位 + 全屏窗口。
+///
+/// 岛体每秒采一次，这里再缓存 400 毫秒——同一帧里多处查询（定位、
+/// 全屏判定、缩放）共用一次往返，而不是各建一条 X 连接。
+pub fn desktop(own: Window) -> Desktop {
+    DESKTOP.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((at, cached)) = cache.as_ref() {
+            if at.elapsed() < DESKTOP_TTL {
+                return cached.clone();
+            }
+        }
+        let fresh = X11::connect().map(|x11| x11.desktop(own)).unwrap_or_default();
+        *cache = Some((std::time::Instant::now(), fresh.clone()));
+        fresh
+    })
+}
+
+/// 显示器插拔后立刻重读，不等缓存过期。
+pub fn invalidate() {
+    DESKTOP.with(|cache| *cache.borrow_mut() = None);
 }
 
 /// 绑定到某个顶层窗口的会话：负责把交互区域写进 ShapeInput。
@@ -106,6 +466,11 @@ impl Surface {
 
     pub fn pointer(&self) -> Option<(i32, i32)> {
         self.x11.pointer()
+    }
+
+    /// 自己的顶层窗口号：全屏检测要把它从 `_NET_CLIENT_LIST` 里排除掉。
+    pub fn window(&self) -> Window {
+        self.win
     }
 
     pub fn origin(&self) -> Option<(i32, i32)> {
@@ -176,7 +541,7 @@ impl Surface {
     }
 
     fn atom(&self, name: &str) -> Option<Atom> {
-        self.x11.conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok().map(|r| r.atom)
+        self.x11.atom(name)
     }
 }
 
@@ -354,5 +719,69 @@ mod tests {
         assert!(same(&[a], &[Rectangle { x: 1, y: 2, width: 3, height: 4 }]));
         assert!(!same(&[a], &[Rectangle { x: 1, y: 2, width: 3, height: 5 }]));
         assert!(!same(&[a], &[]));
+    }
+
+    /// 整屏 1920×1080，底部一条贯穿全宽的 48px dock。
+    fn full_hd() -> Rect {
+        Rect { left: 0, top: 0, right: 1920, bottom: 1080 }
+    }
+
+    fn bottom_dock(height: i32) -> Strut {
+        Strut { bottom: height, bottom_from: 0, bottom_to: 1920, ..Default::default() }
+    }
+
+    #[test]
+    fn bottom_dock_shrinks_the_work_area() {
+        let work = apply_struts(full_hd(), &[bottom_dock(48)], full_hd());
+        assert_eq!(work.bottom, 1032, "dock 占掉的高度要从工作区里扣掉");
+        assert_eq!(work.top, 0);
+    }
+
+    #[test]
+    fn top_panel_and_bottom_dock_accrue() {
+        let top = Strut { top: 32, top_from: 0, top_to: 1920, ..Default::default() };
+        let work = apply_struts(full_hd(), &[top, bottom_dock(48)], full_hd());
+        assert_eq!((work.top, work.bottom), (32, 1032));
+    }
+
+    #[test]
+    fn a_dock_on_another_output_leaves_this_one_alone() {
+        // 副屏在主屏左边，它的 dock 只横跨 -1920..0。
+        let root = Rect { left: -1920, top: 0, right: 1920, bottom: 1080 };
+        let left_dock = Strut { bottom: 48, bottom_from: -1920, bottom_to: 0, ..Default::default() };
+        assert_eq!(apply_struts(full_hd(), &[left_dock], root).bottom, 1080);
+        let left = Rect { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert_eq!(apply_struts(left, &[left_dock], root).bottom, 1032);
+    }
+
+    #[test]
+    fn a_panel_taller_than_the_screen_falls_back_to_the_full_screen() {
+        // 配置错乱时不能把工作区算成空矩形，否则岛体没有落脚点。
+        let work = apply_struts(full_hd(), &[bottom_dock(2000)], full_hd());
+        assert_eq!(work, full_hd());
+    }
+
+    #[test]
+    fn rectangles_answer_the_basic_questions() {
+        let rect = Rect { left: 10, top: 20, right: 30, bottom: 50 };
+        assert_eq!((rect.width(), rect.height()), (20, 30));
+        assert!(rect.contains((10, 20)));
+        assert!(!rect.contains((30, 50)), "右下边界不算在里面");
+    }
+
+    /// 真机读数：屏幕划分、工作区、全屏窗口、系统缩放。`cargo test -- --ignored` 才跑。
+    #[test]
+    #[ignore = "需要 X 服务器，单独运行看真实桌面"]
+    fn prints_the_live_desktop() {
+        crate::x11_surface::invalidate();
+        let desktop = super::desktop(0);
+        println!("dpi={} fullscreen={:?}", desktop.dpi, desktop.fullscreen);
+        for m in &desktop.monitors {
+            println!(
+                "{} ({}) bounds={:?} work={:?} primary={}",
+                m.id, m.label, m.bounds, m.work, m.primary
+            );
+        }
+        assert!(!desktop.monitors.is_empty(), "至少应认出一块屏幕");
     }
 }
