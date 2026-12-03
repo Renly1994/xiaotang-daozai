@@ -1623,11 +1623,18 @@ impl App {
         settings_card(ui, |ui| {
             let before = self.settings.performance_temperature;
             let native_preview = cfg!(windows) && option_env!("DAOZAI_TEST_BUILD").is_some();
+            #[cfg(windows)]
             let hint = if native_preview {
                 crate::tr!("CPU 封装温度可通过 PawnIO 采集，也可读取已运行的 Core Temp。显卡温度取决于驱动支持。", "CPU package temperature is available through PawnIO or a running Core Temp instance. GPU temperature depends on driver support.")
             } else {
                 crate::tr!("CPU 温度需要 Core Temp 在后台运行并能显示温度。若这里显示「—」，请先在 Core Temp 里确认能读到温度，单独以管理员身份运行岛仔不会提供读数。显卡温度取决于驱动支持。", "CPU temperature requires Core Temp to be running and showing a reading. If you see a dash, first check the reading in Core Temp. Running Daozai as administrator alone does not provide a reading. GPU temperature depends on driver support.")
             };
+            // Linux 下读的是驱动自己暴露的传感器，不需要额外程序。
+            #[cfg(not(windows))]
+            let hint = crate::tr!(
+                "CPU 温度读 coretemp / k10temp 这类处理器传感器，读不到时退回内核的封装温度。功耗要能读 RAPL 的 energy_uj（多数发行版只允许管理员访问）。显卡占用与温度在 Linux 下暂未接入。",
+                "CPU temperature comes from processor sensors such as coretemp or k10temp, falling back to the kernel package sensor. Power needs readable RAPL energy_uj, which most distributions only allow for administrators. GPU usage and temperature are not available on Linux yet."
+            );
             setting_row(ui, crate::tr!("温度监测", "Temperature monitoring"), hint, &mut self.settings.performance_temperature);
             #[cfg(windows)]
             if native_preview {

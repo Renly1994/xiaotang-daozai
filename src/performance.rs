@@ -7,6 +7,13 @@ use std::time::{Duration, Instant};
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::start_cpu_probe;
+/// Linux 直接读 /proc 与 sysfs，接口与 Windows 的 `Sampler` 一致。
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+use self::windows as platform;
+#[cfg(target_os = "linux")]
+use self::linux as platform;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Metric {
@@ -257,7 +264,7 @@ pub(crate) struct Reading {
 pub(crate) const LIST_LEN: usize = 10;
 
 impl Reading {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn clear_temperatures(&mut self) {
         self.cpu_temp = None;
         self.cpu_package_temp = false;
@@ -300,11 +307,11 @@ impl Reading {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Default)]
 struct CpuPowerHold(Option<(Instant, f32)>);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 impl CpuPowerHold {
     fn observe(&mut self, at: Instant, watts: Option<f32>) {
         if let Some(watts) = watts.filter(|w| w.is_finite() && *w > 0.) {
@@ -329,15 +336,15 @@ pub(crate) struct Monitor {
     /// CPU、内存详情的程序列表滚过了几名；`list_view` 记着是哪一页的，换页时回到顶部。
     pub list_first: usize,
     pub list_view: View,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     worker: Option<Worker>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     temperature_since: Option<Instant>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     cpu_power_hold: CpuPowerHold,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct Worker {
     stop: std::sync::mpsc::Sender<()>,
     visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -346,7 +353,7 @@ struct Worker {
     power: std::sync::Arc<std::sync::atomic::AtomicU16>,
     samples: std::sync::Arc<std::sync::Mutex<VecDeque<(Instant, Reading)>>>,
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Worker {
     fn start(ctx: egui::Context, visible: bool, read_temperature: bool) -> Self {
         use std::sync::{
@@ -365,7 +372,7 @@ impl Worker {
         let power = Arc::new(AtomicU16::new(0));
         let wants_power = Arc::clone(&power);
         std::thread::spawn(move || {
-            let mut sampler = windows::Sampler::default();
+            let mut sampler = platform::Sampler::default();
             loop {
                 let at = Instant::now();
                 let reading = sampler.read_requested(at, wants_detail.load(Ordering::Relaxed), wants_temperature.load(Ordering::Relaxed), wants_power.load(Ordering::Relaxed));
@@ -388,7 +395,7 @@ impl Worker {
         Self { stop, visible, detail, temperature, power, samples }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.stop.send(());
@@ -403,7 +410,7 @@ impl Monitor {
     }
 
     pub fn tick_requested(&mut self, enabled: bool, visible: bool, detail: bool, temperature: bool, power: u16, ctx: &egui::Context) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             if !enabled {
                 if self.worker.take().is_some() {
@@ -455,7 +462,7 @@ impl Monitor {
                 self.history.pop_front();
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (enabled, visible, detail, temperature, power, ctx);
     }
 }

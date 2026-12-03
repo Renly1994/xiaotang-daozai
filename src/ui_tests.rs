@@ -11867,7 +11867,7 @@ fn performance_program_list_scrolls_under_the_wheel_without_turning_pages() {
     assert_ne!(h.app.page,PERFORMANCE_PAGE,"列表外的滚轮仍然翻页");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn performance_keeps_sampling_across_hidden_and_open_views() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
