@@ -552,9 +552,31 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
     Some(NowPlaying { title, artist, album, source, song_id:None, playing, position, sampled_at, event_time_ms, duration, artwork:None, playback_type, volume:None })
 }
 
+/// Linux 下媒体状态来自 MPRIS：一个播放器一轮只发一次 D-Bus 调用（见 `crate::mpris`）。
 #[cfg(not(windows))]
-fn query(_artwork:&mut ArtworkCache) -> Option<NowPlaying> {
-    None
+fn query(artwork:&mut ArtworkCache) -> Option<NowPlaying> {
+    let track=crate::mpris::query()?;
+    // 封面同样交给跨平台缓存：key 用 artUrl，换歌即换 key，旧图自动失效。
+    let image=match track.artwork_url.clone() {
+        Some(url)=>{let load=url.clone();artwork.poll(url,move||crate::mpris::load_artwork(&load))}
+        None=>artwork.poll(String::new(),||None),
+    };
+    Some(NowPlaying {
+        title:track.title,
+        artist:track.artist,
+        album:track.album,
+        source:track.source,
+        song_id:None,
+        playing:track.playing,
+        position:track.position,
+        // MPRIS 每次读到的是即时位置，标记采样时刻供歌词推进。
+        sampled_at:Some(std::time::Instant::now()),
+        event_time_ms:None,
+        duration:track.duration,
+        artwork:image,
+        playback_type:MediaKind::Music,
+        volume:track.volume,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -633,7 +655,7 @@ pub fn control(cmd: Transport,source:&str) {
 }
 
 #[cfg(not(windows))]
-pub fn control(_cmd: Transport,_source:&str) {}
+pub fn control(cmd: Transport,_source:&str) {let _=crate::mpris::control(cmd,_source);}
 
 /// QQ 音乐自带的 `/seekto <秒>` 命令：由客户端的单实例通道转交给正在运行的 QQ 音乐，不依赖窗口和界面结构，
 /// 最小化时同样有效。22.82 起界面改由 QBCore 渲染、点击进度条的回退失效，系统跳转也只回报成功不实际跳转，
@@ -756,7 +778,7 @@ fn seek_apple(session:&windows::Media::Control::GlobalSystemMediaTransportContro
 }
 
 #[cfg(not(windows))]
-pub fn seek(_seconds:f64,_source:&str)->bool {false}
+pub fn seek(seconds:f64,source:&str)->bool {crate::mpris::seek(seconds,source)}
 
 fn seek_arrived(current:f64,target:f64,elapsed:f64)->bool {
     current.is_finite() && target.is_finite() && current>=target-3.0 && current<=target+elapsed+3.0
@@ -996,6 +1018,8 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
         let mut playback_clock=PlaybackClock::default();
         let mut memory=MediaMemory::default();
         let mut selected_source=String::new();
+        // Linux 的音量随 MPRIS 属性一起读到（`query` 已填好），不需要再单独采样。
+        #[cfg(windows)]
         let mut volume=crate::music_volume::Reader::default();
         #[cfg(windows)]
         let mut netease=netease_playback::Reader::default();
@@ -1026,7 +1050,8 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
             let native_pending=false;
             let mut np=choose_media_for_source(system,native,&selected_source,native_pending).unwrap_or_default();
             memory.update(&mut np,std::time::Instant::now());
-            np.volume=volume.poll(&np.source);
+            #[cfg(windows)]
+            {np.volume=volume.poll(&np.source);}
             if !np.source.is_empty(){selected_source=np.source.clone();}
             #[cfg(windows)]
             netease.fill_artwork(&mut np);

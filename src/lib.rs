@@ -12,6 +12,9 @@ pub mod display_layout;
 pub mod diagnostics_tool;
 #[cfg(not(windows))]
 pub mod secrets_store;
+/// Linux 的媒体播报与控制走 MPRIS（D-Bus），替代 Windows 的 SMTC。
+#[cfg(not(windows))]
+pub mod mpris;
 pub mod rtl_text;
 mod mail_privacy;
 #[cfg(windows)]

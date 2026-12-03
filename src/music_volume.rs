@@ -146,12 +146,14 @@ fn apply(source:&str,deadline:Instant,change:impl Fn(&windows::Win32::Media::Aud
     success
 }
 
+// Linux 没有 per-app 音量混合器，MPRIS 的 `Volume` 属性就是播放器自己的音量，
+// 语义与 Windows 版一致，且已随每轮 `Properties.GetAll` 一起读到（见 `crate::mpris`）。
 #[cfg(not(windows))]
 pub fn read(_source:&str)->Option<(u32,bool)>{None}
 #[cfg(not(windows))]
-pub fn set_volume(_source:&str,_percent:u32)->bool{false}
+pub fn set_volume(source:&str,percent:u32)->bool{crate::mpris::set_volume(source,percent)}
 #[cfg(not(windows))]
-pub fn set_mute(_source:&str,_muted:bool)->bool{false}
+pub fn set_mute(source:&str,muted:bool)->bool{crate::mpris::set_mute(source,muted)}
 
 #[cfg(test)]
 mod tests {

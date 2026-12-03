@@ -54,6 +54,9 @@ struct Shell {
     oled_shift: (i32, i32),
     win_x: f32,
     sys: (Option<u8>, bool, PollClock),
+    /// Linux 的系统主输出音量（百分比、是否静音），与电量共用 5 秒采样节拍。
+    #[cfg(not(windows))]
+    volume_state: Option<(u32, bool)>,
     #[cfg(windows)]
     system_state: daozai::system::Snapshot,
     #[cfg(windows)]
@@ -397,6 +400,8 @@ impl Shell {
             oled_shift: (0, 0),
             win_x: 0.0,
             sys: (None, false, PollClock::default()),
+            #[cfg(not(windows))]
+            volume_state: None,
             #[cfg(windows)]
             system_state,
             #[cfg(windows)] system_ready:false,
@@ -518,6 +523,9 @@ impl Shell {
             let (b, c) = read_power();
             if self.app.settings.show_battery && self.sys.0.is_some() && self.sys.1!=c && self.app.settings.system_hud {self.app.alert(if c {"电源已连接"}else{"已切换电池供电"},b.map(|v|daozai::tr!("当前电量 {v}%", "Battery {v}%";)).unwrap_or_else(||daozai::tr!("桌面电源状态已更新", "Power status changed").into()),5,false);}
             if self.app.settings.show_battery && b.is_some_and(|v|v<=20) && !c && self.sys.0.is_some_and(|v|v>20) {self.app.alert("电量偏低",daozai::tr!("剩余 {}% · 请连接电源", "{}% left · Connect to power";b.unwrap()),5,true);}
+            // 系统音量也是慢变量，和电量搭同一班车，避免每帧 fork wpctl。
+            #[cfg(not(windows))]
+            { self.volume_state=read_volume(); }
             self.sys = (b, c, PollClock::now());
         }
         let ppp = ctx.pixels_per_point();
@@ -525,6 +533,11 @@ impl Shell {
         #[cfg(windows)]
         let origin=self.native.as_ref().and_then(|w|w.logical_origin(ppp)).unwrap_or(origin);
         let desktop_cursor=desktop_cursor();
+        // Linux 没有便宜的全局光标查询通道（每次 fork xdotool 太贵），
+        // 但 `cursor` 要的本来就是窗口内逻辑坐标，egui 的指针位置语义完全一致。
+        #[cfg(not(windows))]
+        let cursor=ctx.input(|i|i.pointer.hover_pos().or_else(||i.pointer.latest_pos()));
+        #[cfg(windows)]
         let cursor=desktop_cursor.map(|(x,y)|Pos2::new(x as f32/ppp-origin.x,y as f32/ppp-origin.y));
         #[cfg(windows)]
         let cursor=cursor.filter(|_|!self.native.as_ref().is_some_and(|w|w.holding_through_strip()));
@@ -589,7 +602,7 @@ impl Shell {
             media: self.media.lock().map(|m| m.clone()).unwrap_or_default(),
             volume: {
                 #[cfg(windows)] { self.system_state.volume }
-                #[cfg(not(windows))] { None }
+                #[cfg(not(windows))] { self.volume_state }
             },
             bt: self.bt.clone(),
             bt_ready: self.bt_ready,
@@ -1263,10 +1276,12 @@ impl eframe::App for Shell {
                 },
                 Cmd::SetVolume(v)=>{
                     #[cfg(windows)] daozai::system::set_volume(v);
+                    #[cfg(not(windows))] set_system_volume(v);
                     self.volume_quiet=PollClock::now();
                 },
                 Cmd::ToggleMute=>{
                     #[cfg(windows)] daozai::system::toggle_mute();
+                    #[cfg(not(windows))] toggle_system_mute();
                     self.volume_quiet=PollClock::now();
                 },
                 Cmd::Copy(text)=>{ctx.copy_text(text);self.app.say(daozai::tr!("已复制", "Copied"));},
@@ -1276,6 +1291,11 @@ impl eframe::App for Shell {
                         if let Some(tray)=&self.tray {
                             tray.notify(App::notification_title(&title),App::notification_body(&title,&body).as_ref(),sound==app::NotificationSound::System);
                         }
+                    }
+                    #[cfg(not(windows))] {
+                        // Linux 没有托盘气泡，交给系统通知中心统一展示。
+                        if sound==app::NotificationSound::Health {play_alert_sound();}
+                        send_notification(App::notification_title(&title),App::notification_body(&title,&body).as_ref());
                     }
                 },
                 cmd @ (Cmd::RequestNotifications|Cmd::RequestQqNotifications)=>{
@@ -1666,6 +1686,84 @@ fn read_power() -> (Option<u8>, bool) {
     (battery, ac)
 }
 
+/// Linux 桌面通知：`notify-send` 由 libnotify 提供，deepin 自带并接入系统通知中心。
+#[cfg(not(windows))]
+fn send_notification(title: &str, body: &str) {
+    use std::process::{Command, Stdio};
+    // 失败（通知守护没运行、非桌面会话）时静默忽略；岛内提示本身仍然可见。
+    let _ = Command::new("notify-send")
+        .arg("--app-name=岛仔")
+        .arg("--icon=dialog-information")
+        .arg("--expire-time=6000")
+        .arg(title)
+        .arg(body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// 提醒音：freedesktop 主题音效，经 PulseAudio / PipeWire 播放。
+#[cfg(not(windows))]
+fn play_alert_sound() {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("paplay")
+        .arg("/usr/share/sounds/freedesktop/stereo/complete.oga")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// 系统主输出音量：`wpctl` 是 PipeWire 官方命令行，deepin 25 默认安装。
+#[cfg(not(windows))]
+fn read_volume() -> Option<(u32, bool)> {
+    use std::process::Command;
+    let output = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    // 形如 `Volume: 0.16` 或 `Volume: 0.16 [MUTED]`。
+    let level = text
+        .split(':')
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()?;
+    Some((
+        (level.clamp(0.0, 1.0) * 100.0).round() as u32,
+        text.contains("[MUTED]"),
+    ))
+}
+
+#[cfg(not(windows))]
+fn set_system_volume(percent: u32) {
+    use std::process::{Command, Stdio};
+    let level = format!("{}%", percent.min(100));
+    let _ = Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &level])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(not(windows))]
+fn toggle_system_mute() {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 #[cfg(windows)]
 fn desktop_cursor() -> Option<(i32,i32)> {
     use windows::Win32::Foundation::POINT;
@@ -1677,6 +1775,8 @@ fn desktop_cursor() -> Option<(i32,i32)> {
 
 #[cfg(not(windows))]
 fn desktop_cursor() -> Option<(i32,i32)> {
+    // 桌面级光标只被 Windows 的穿透/悬停监视用到；Linux 的指针交互走 egui 的窗口内坐标
+    // （见 `create_egui_context` 里的 `cursor`），因此这里保持 None 即可。
     None
 }
 
@@ -1941,7 +2041,9 @@ fn run() -> eframe::Result<()> {
     diagnostics::startup("初始化图形窗口");
     let viewport = egui::ViewportBuilder::default()
         .with_title("岛仔").with_icon(daozai::theme::app_icon())
-        .with_inner_size([app::CANVAS_W, app::WIN_H])
+        // Windows 需要左右留白做毛玻璃背面采样；Linux 没有采样也没有输入透传，
+        // 窗口必须与画布等宽，否则右侧空白会挡住桌面点击。
+        .with_inner_size(if cfg!(windows) {[app::CANVAS_W, app::WIN_H]} else {[app::WIN_W, app::WIN_H]})
         .with_decorations(false)
         .with_transparent(true)
         .with_active(false)
