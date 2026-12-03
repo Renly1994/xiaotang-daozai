@@ -48,7 +48,23 @@ pub(crate) const CALENDAR_H: f32 = 216.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
 pub const BAR_H: f32 = 30.0; // 收起药丸高
 pub(crate) const HUD_W: f32 = 260.0;
-pub(crate) const LYRIC_BAR_W: f32 = 300.0;
+pub(crate) const LYRIC_BAR_W: f32 = 212.0;
+/// 歌词文字区宽度：一行约 12 个汉字，更长的句子在区内往返滚动。
+pub(crate) const LYRIC_TEXT_W: f32 = LYRIC_BAR_W-80.0;
+
+/// 长歌词在文字区内往返滚动的横向位移：两端各停留 0.9 秒，滚动约 30 px/s。
+fn lyric_marquee_offset(elapsed: f32, overflow: f32) -> f32 {
+    if overflow<=0.0 {return 0.0;}
+    const HOLD:f32=0.9;
+    const SPEED:f32=30.0;
+    let travel=(overflow/SPEED).max(0.001);
+    let t=elapsed.max(0.0).rem_euclid(2.0*(HOLD+travel));
+    let f=if t<=HOLD {0.0}
+        else if t<=HOLD+travel {smoothstep(0.0,1.0,(t-HOLD)/travel)}
+        else if t<=2.0*HOLD+travel {1.0}
+        else {1.0-smoothstep(0.0,1.0,(t-2.0*HOLD-travel)/travel)};
+    overflow*f.clamp(0.0,1.0)
+}
 pub(crate) const HUD_TRACK_X: f32 = 48.0;
 pub(crate) const HUD_TRACK_W: f32 = 150.0;
 pub const BAR_W_MIN: f32 = 44.0; // 极简小条
@@ -992,6 +1008,12 @@ pub struct App {
     island_lyric_layout: Option<std::sync::Arc<egui::Galley>>,
     #[cfg(feature="sdk-js")]
     island_lyric_style_map: Vec<(usize,bool)>,
+    /// 当前歌词句的起始时间：长句滚动按已播放时长推进。
+    island_lyric_start: f32,
+    /// 岛上歌词激活时保留区（未被隐藏的图标组）令岛体变宽的增量；0 = 全部隐藏。
+    lyric_retain_width: f32,
+    /// 歌词条在胶囊内的左偏移：排列把图标放到歌词前面时大于 0。
+    lyric_slot_x: f32,
     media_anchor: (String, f64, f64, bool),
     pub(crate) media: NowPlaying,
     pub(crate) music_artwork: Option<(std::sync::Arc<egui::ColorImage>,egui::TextureHandle)>,
@@ -1253,6 +1275,9 @@ impl App {
             island_lyric_layout: None,
             #[cfg(feature="sdk-js")]
             island_lyric_style_map: Vec::new(),
+            island_lyric_start: 0.0,
+            lyric_retain_width: 0.0,
+            lyric_slot_x: 0.0,
             media_anchor: (String::new(), 0.0, 0.0, false),
             media: NowPlaying::default(),
             music_artwork: None,
@@ -2295,7 +2320,7 @@ impl App {
         self.island_lyrics_active()&&!self.open&&!self.notice.as_ref().is_some_and(|a|a.meeting.is_some()||self.settings.notification_preview&&matches!(a.source,crate::extras::AlertSource::External(_)))
     }
 
-    /// 换句、分段和展开高亮共用时间调整；正数延后，负数提前。
+    /// 换句、长句滚动和展开高亮共用时间调整；正数延后，负数提前。
     pub(crate) fn lyric_position(&self)->f32 {(self.media.position-self.settings.lyric_delay_ms as f64/1000.0)as f32}
 
     /// 当前歌曲没有进度采样且备用读取不可用时，岛上显示歌名。
@@ -2316,33 +2341,46 @@ impl App {
     fn update_island_lyric_layout(&mut self,ctx:&egui::Context) {
         #[cfg(feature="sdk-js")]
         self.island_lyric_style_map.clear();
-        if !self.island_lyrics_active(){self.island_lyric_layout=None;return;}
+        if !self.island_lyrics_active(){self.island_lyric_layout=None;self.island_lyric_start=0.0;return;}
         let current=self.island_lyric();
         let limited=self.music_lyrics_limited();
         let lyrics=self.ly.lyrics.as_ref().filter(|lyrics|!limited && lyric_key_matches(&self.ly.key,&self.media)
             && lyrics.synced && lyrics.lines.iter().any(|line|!line.text.trim().is_empty()));
         let title=lyrics.is_none();
-        let text=if let Some((_,line))=current {line}
+        let text=if let Some((_,line))=current {line.to_owned()}
             else if let Some(lyrics)=lyrics {
-                if lyrics.index_at(self.lyric_position()).is_none() {crate::tr!("前奏", "Intro")}
-                else {crate::tr!("间奏", "Interlude")}
-            } else {self.media.title.trim()};
+                if lyrics.index_at(self.lyric_position()).is_none() {crate::tr!("前奏", "Intro").to_owned()}
+                else {crate::tr!("间奏", "Interlude").to_owned()}
+            } else {self.media.title.trim().to_owned()};
+        let current=current.map(|(index,_)|index);
         let ink=if current.is_some()||title{theme::WHITE}else{theme::GRAY};
-        let layout=|text:String| {
-            // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换，否则折行后第一行会是句子的结尾（#200）。
-            let font=theme::font(11.0,W::Semibold);
-            let text=crate::rtl_text::display_wrapped(&text,LYRIC_BAR_W-80.0,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x)).into_owned();
-            let mut job=egui::text::LayoutJob::simple(text,font,ink,LYRIC_BAR_W-80.0);
-            job.halign=egui::Align::Center;
-            job.wrap.break_anywhere=true;
-            if title {job.wrap.max_rows=1;}
-            ctx.fonts(|fonts|fonts.layout_job(job))
+        let font=theme::font(11.0,W::Semibold);
+        let galley=match current {
+            Some(index)=>{
+                // 当前句固定单行：超出文字区时由绘制阶段往返滚动，不再折行分段。
+                self.island_lyric_start=self.ly.lyrics.as_ref()
+                    .and_then(|lyrics|lyrics.lines.get(index)).map_or(0.0,|line|line.t);
+                let text=crate::rtl_text::display(&text).into_owned();
+                let mut job=egui::text::LayoutJob::simple(text,font,ink,f32::INFINITY);
+                job.halign=egui::Align::Min;
+                ctx.fonts(|fonts|fonts.layout_job(job))
+            }
+            None=>{
+                self.island_lyric_start=0.0;
+                // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换，否则折行后第一行会是句子的结尾（#200）。
+                let text=crate::rtl_text::display_wrapped(&text,LYRIC_TEXT_W,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x)).into_owned();
+                let mut job=egui::text::LayoutJob::simple(text,font,ink,LYRIC_TEXT_W);
+                job.halign=egui::Align::Center;
+                job.wrap.break_anywhere=true;
+                if title {job.wrap.max_rows=1;}
+                ctx.fonts(|fonts|fonts.layout_job(job))
+            }
         };
         #[cfg(feature="sdk-js")]
-        if let Some((index,_))=current.filter(|_|text.len()<=crate::lyrics_style::STYLED_TEXT_LIMIT && self.settings.island_lyric_style && self.plugins.lyrics_surface(true).is_some()) {
+        if let Some(index)=current.filter(|_|text.len()<=crate::lyrics_style::STYLED_TEXT_LIMIT && self.settings.island_lyric_style && self.plugins.lyrics_surface(true).is_some()) {
             let font=theme::font(11.0,W::Semibold);
             let max=LYRIC_BAR_W-80.0;
-            let (mut job,mut map)=crate::lyrics_style::job(text,font.clone(),ink,max,|s|
+            let (mut job,mut map)=crate::lyrics_style::job(&text,font.clone(),ink,max,|s|
                 ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x));
             job.halign=egui::Align::Center;
             job.wrap.break_anywhere=true;
@@ -2372,19 +2410,6 @@ impl App {
             self.island_lyric_layout=Some(galley);
             return;
         }
-        let mut galley=layout(text.to_owned());
-        if let Some((index,_))=current.filter(|_|galley.rows.len()>1) {
-            let lyrics=self.ly.lyrics.as_ref().unwrap();
-            let start=lyrics.lines[index].t;
-            let end=lyrics.lines.iter().skip(index+1).find(|line|line.t>start).map_or(self.media.duration as f32,|line|line.t);
-            let progress=if end>start {((self.lyric_position()-start)/(end-start)).clamp(0.0,1.0)}else{0.0};
-            // 按当前句的时间范围与各段字数切换，暂停和跳转直接跟随播放位置。
-            let total:usize=galley.rows.iter().map(|row|row.glyphs.len()).sum();
-            let mut count=0;
-            let page=galley.rows.iter().position(|row|{count+=row.glyphs.len();progress*(total as f32)<count as f32}).unwrap_or(galley.rows.len()-1);
-            let segment=galley.rows[page].glyphs.iter().map(|glyph|glyph.chr).collect::<String>();
-            galley=layout(segment.trim().to_owned());
-        }
         self.island_lyric_layout=Some(galley);
     }
 
@@ -2392,7 +2417,101 @@ impl App {
     pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn lyric_focus_space(&self)->f32 {if self.pomo.running{crate::focus_bar::LYRIC_WIDTH+10.0}else{0.0}}
-    fn lyric_bar_width(&self)->f32 {LYRIC_BAR_W+if self.pet_enabled(){48.0}else{0.0}+self.lyric_focus_space()}
+    /// 歌词条固定宽度（一行约 12 个汉字），超长句在文字区内往返滚动；
+    /// 保留项一律排在右侧保留区，歌词条内不再为岛仔预留 48px。
+    pub(crate) fn lyric_bar_width(&self)->f32 {
+        LYRIC_BAR_W+self.lyric_focus_space()
+    }
+
+    /// 岛上歌词激活时，槽位是否按 `island_lyrics_hide` 配置被隐藏（默认全隐 = 现行为）。
+    fn lyric_hides_slot(&self, slot: usize) -> bool {
+        for (index, (_, slots)) in crate::model::LYRIC_HIDE_ICONS.iter().enumerate() {
+            if slots.contains(&slot) {
+                return self.settings.island_lyrics_hide.get(index).copied().unwrap_or(true);
+            }
+        }
+        true // 未注册槽位按隐藏处理。
+    }
+
+    /// 歌词胶囊的从左到右排列：歌词条 + 未被隐藏的图标；未设置时歌词在最前，
+    /// 图标沿用 `resident_order`（通知固定跟随在末尾）。
+    pub(crate) fn island_lyrics_order_items(&self) -> Vec<usize> {
+        use crate::model::{LYRIC_ORDER_ICONS, LYRIC_ORDER_LYRIC};
+        if crate::model::valid_lyric_order(&self.settings.island_lyrics_order) {
+            return self.settings.island_lyrics_order.clone();
+        }
+        // 上游把 resident_order 改成 ResidentItem 枚举（支持插件项）；歌词胶囊只排内置图标，
+        // 插件项忽略；未设置/解析失败时退回默认顺序。
+        let resident: Vec<usize> = self.settings.resident_order.iter()
+            .filter_map(|item| match item {
+                bar::ResidentItem::Builtin(slot) => Some(*slot),
+                bar::ResidentItem::Plugin(_) => None,
+            })
+            .collect();
+        let resident = if resident.is_empty() { bar::DEFAULT_ORDER.to_vec() } else { resident };
+        let mut order = vec![LYRIC_ORDER_LYRIC];
+        order.extend(resident.into_iter().filter(|slot| LYRIC_ORDER_ICONS.contains(slot)));
+        if !order.contains(&bar::BELL) { order.push(bar::BELL); }
+        order
+    }
+
+    /// 按排列写入歌词条偏移、胶囊加宽量和各图标槽位的目标中心：
+    /// 图标需要排在歌词前面时，歌词条不再贴着胶囊左缘。
+    fn layout_island_lyric_items(&mut self, layout: &mut bar::Layout) {
+        self.lyric_retain_width = 0.0;
+        self.lyric_slot_x = 0.0;
+        if !self.island_lyrics_active() { return; }
+        let quota_span = |layout: &bar::Layout| {
+            let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+            for slot in layout.quota_slots() {
+                if let Some(x) = layout.x[slot] {
+                    min = min.min(x - layout.widths[slot] / 2.0);
+                    max = max.max(x + layout.widths[slot] / 2.0);
+                }
+            }
+            (min.is_finite() && max.is_finite()).then_some((min, max))
+        };
+        let lyric = self.lyric_bar_width();
+        let mut items: Vec<(usize, f32)> = Vec::new();
+        for slot in self.island_lyrics_order_items() {
+            if slot == crate::model::LYRIC_ORDER_LYRIC {
+                items.push((slot, lyric));
+            } else if self.lyric_hides_slot(slot) {
+                continue;
+            } else if slot == bar::QUOTA {
+                if let Some((min, max)) = quota_span(layout) { items.push((slot, max - min)); }
+            } else if layout.x.get(slot).copied().flatten().is_some() && layout.widths.get(slot).copied().unwrap_or(0.0) > 0.0 {
+                items.push((slot, layout.widths[slot]));
+            }
+        }
+        let gap = 16.0;
+        // 歌词条自带左右留白，贴着胶囊边缘时不再额外加边距。
+        let left_pad = if items.first().is_some_and(|(slot, _)| *slot == crate::model::LYRIC_ORDER_LYRIC) { 0.0 } else { 16.0 };
+        let right_pad = if items.last().is_some_and(|(slot, _)| *slot == crate::model::LYRIC_ORDER_LYRIC) { 0.0 } else { 16.0 };
+        let total = items.iter().map(|(_, width)| width).sum::<f32>()
+            + gap * items.len().saturating_sub(1) as f32 + left_pad + right_pad;
+        let mut cursor = left_pad;
+        let mut centers = Vec::with_capacity(items.len());
+        for &(slot, width) in &items {
+            if slot == crate::model::LYRIC_ORDER_LYRIC { self.lyric_slot_x = cursor; }
+            centers.push((slot, cursor + width / 2.0 - total / 2.0));
+            cursor += width + gap;
+        }
+        self.lyric_retain_width = (total - lyric).max(0.0);
+        for (slot, center) in centers {
+            if slot == crate::model::LYRIC_ORDER_LYRIC { continue; }
+            if slot == bar::QUOTA {
+                if let Some((min, max)) = quota_span(layout) {
+                    let delta = center - (min + max) / 2.0;
+                    for index in layout.quota_slots() {
+                        if let Some(x) = layout.x[index] { layout.x[index] = Some(x + delta); }
+                    }
+                }
+            } else {
+                layout.x[slot] = Some(center);
+            }
+        }
+    }
     fn notice_size(&self,a:&Alert)->(f32,f32) {
         if matches!(a.source, crate::extras::AlertSource::MailCode(..)) { return (270.0,60.0); }
         let (width,height)=if a.meeting.is_some(){(360.0,136.0)}else if a.source==crate::extras::AlertSource::Internal && a.title=="蓝牙设备"{(HUD_W,48.0)}else if a.is_hud(){(HUD_W,38.0)}else{(334.0,44.0)};
@@ -2419,7 +2538,7 @@ impl App {
             return self.side_base_size(self.effective_minimal()&&self.notification_bell().is_none());
         }
         if self.island_lyrics_active() {
-            (self.lyric_bar_width(),BAR_H)
+            (self.lyric_bar_width() + self.lyric_retain_width.max(0.0), BAR_H)
         } else if self.effective_minimal()&&self.notification_bell().is_none() {
             (BAR_W_MIN, BAR_H_MIN)
         } else {
@@ -2665,9 +2784,11 @@ impl App {
             }).collect();
             layout.reorder(&order);
         }
+        // 6.6 需求 2：岛上歌词激活时逐图标隐藏（island_lyrics_hide，默认全隐）；
+        // 未隐藏的图标按设置排列在歌词条前后（见 `layout_island_lyric_items`）。
+        self.layout_island_lyric_items(&mut layout);
         if self.pet_enabled() {
             if let Some(a)=self.notice.as_ref().filter(|_|!self.compact_notices()&&!self.open){layout.x[bar::PET]=Some(22.0-(self.notice_size(a).0+self.pet_space())/2.0);}
-            else if self.island_lyrics_active() {layout.x[bar::PET]=Some(60.0-self.lyric_bar_width()/2.0);}
         }
         let centered=!self.island_lyrics_active() && (self.notice.is_none() || self.open);
         self.resident.step(layout,dt,ctx.style().animation_time>0.0&&bar::animations_enabled(),centered);
@@ -3084,7 +3205,7 @@ impl App {
             if ctx.input(|i|i.pointer.any_pressed()&&i.pointer.interact_pos().is_some_and(|p|!rect.contains(p)&&!notice_rect.is_some_and(|r|r.contains(p)))){self.notice_details=false;}
         }
         let pet_alpha=self.pet_a*(1.0-smoothstep(0.0,0.3,pc));
-        if pet_alpha>0.004 && !minimal_pill {
+        if pet_alpha>0.004 && !minimal_pill && !(self.island_lyrics_active()&&self.lyric_hides_slot(bar::PET)) {
             let y=(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0;
             // 吉祥物跟随皮肤换色：浅色底上变成深色版本，保持清晰。
             let fit=if self.notice.is_some(){1.0}else{self.resident_fit()};
@@ -4105,11 +4226,17 @@ impl App {
         let base=&fitted;
         let lyric=self.island_lyric().map(|(index,_)|index);
         let lyric_alpha=if self.island_lyrics_active() {1.0-smoothstep(0.0,0.35,p)}else{0.0};
+        // 6.6 需求 2：隐藏的图标随歌词条浮现而淡出；未隐藏的保持可见。
+        // （先抽成向量再闭包，避免闭包借用 &self 挡住后面的可变借用。）
+        let keeps: Vec<bool> = (0..10).map(|slot| !(self.island_lyrics_active() && self.lyric_hides_slot(slot))).collect();
+        let lyric_hide = |slot: usize| if keeps.get(slot).copied().unwrap_or(false) { 1.0 } else { 1.0 - lyric_alpha };
         if let Some(galley)=self.island_lyric_layout.clone().filter(|_|lyric_alpha>0.003) {
             let c=base.faded(lyric_alpha);
             let content_width=self.lyric_bar_width()-self.lyric_focus_space();
             let width=self.w.pos.max(content_width);
-            let left=local_cx-width/2.0;
+            // 有图标排在歌词前面时歌词条向右让位；宽度动画途中不越出胶囊。
+            let left=local_cx-width/2.0+self.lyric_slot_x.min((width-content_width).max(0.0));
+            let bar_width=content_width+self.lyric_focus_space();
             let center_y=BAR_H/2.0;
             if let Some((image,texture))=&self.music_artwork {
                 let [width,height]=image.size;
@@ -4128,8 +4255,11 @@ impl App {
             }
             let shown=c.ui.ctx().animate_value_with_time(id,index as f32,0.18);
             let fade=1.0-(index as f32-shown).abs().min(1.0);
-            let position=c.pos(left+content_width-LYRIC_BAR_W/2.0,center_y-galley.size().y/2.0+(1.0-fade)*3.0);
+            let text_y=center_y-galley.size().y/2.0+(1.0-fade)*3.0;
             let ink=if lyric.is_some(){theme::WHITE}else{theme::GRAY};
+            let area_left=left+40.0;
+            #[cfg(feature="sdk-js")]
+            let position=c.pos(left+content_width-LYRIC_BAR_W/2.0,text_y);
             #[cfg(feature="sdk-js")]
             let styled=if let Some((i,lyrics,surface))=lyric.zip(self.ly.lyrics.as_ref()).zip(self.plugins.lyrics_surface(true))
                 .map(|((i,lyrics),surface)|(i,lyrics,surface)).filter(|_|self.settings.island_lyric_style && !self.island_lyric_style_map.is_empty()) {
@@ -4140,16 +4270,26 @@ impl App {
             } else {false};
             #[cfg(not(feature="sdk-js"))]
             let styled=false;
-            if !styled {c.painter.galley(position,galley,ink);}
+            if !styled {
+                let text_width=galley.rect.width();
+                let x=if lyric.is_some() {
+                    if text_width>LYRIC_TEXT_W+0.5 {
+                        // 超过一行约 12 个汉字：按播放进度在文字区内往返滚动。
+                        let elapsed=(self.lyric_position()-self.island_lyric_start).max(0.0);
+                        area_left-lyric_marquee_offset(elapsed,text_width-LYRIC_TEXT_W)
+                    } else {area_left+(LYRIC_TEXT_W-text_width)/2.0}
+                } else {left+content_width/2.0};
+                c.painter.with_clip_rect(c.rect(area_left,0.0,LYRIC_TEXT_W,BAR_H)).galley(c.pos(x,text_y),galley,ink);
+            }
             paint::playback_bars(&c,left+content_width-21.0,center_y,self.t,self.media.playing,theme::WHITE);
             if self.pomo.running {
                 let alpha=smoothstep(0.88,1.0,(width-content_width)/self.lyric_focus_space());
-                crate::focus_bar::draw(&c.faded(alpha),left+width-14.0-crate::focus_bar::LYRIC_WIDTH/2.0,center_y,self.t,&self.pomo,self.phase_secs(self.pomo.phase),true);
+                crate::focus_bar::draw(&c.faded(alpha),left+bar_width-14.0-crate::focus_bar::LYRIC_WIDTH/2.0,center_y,self.t,&self.pomo,self.phase_secs(self.pomo.phase),true);
             }
         }
-        if lyric_alpha>=0.997 {return;}
-        let header=base.faded(1.0-lyric_alpha);
-        let base=&header;
+        if lyric_alpha>=0.997 && self.lyric_retain_width<=0.0 {return;}
+        // 歌词激活时只淡出未保留的图标；保留的图标由 `lyric_hide` 逐项控制，不能再被整组乘掉。
+        let header_alpha=1.0-lyric_alpha;
         let m = anim::ease_in_out(smoothstep(0.0, 0.85, p));
         let clock = self.settings.clock_text(&env.clock);
         let show_battery=self.settings.show_battery && env.battery.is_some();
@@ -4186,21 +4326,21 @@ impl App {
         // 电池：位置/大小连续插值
         let bk = lerp(1.0, 0.8*fit, m);
         let bpos = (lerp(pb.0, hb.0, m), lerp(pb.1, hb.1, m));
-        if show_battery {paint::battery(&base.faded(lerp(layout.clearance(bar::BATTERY),1.0,m)), bpos.0, bpos.1, env.battery, env.charging, bk);}
+        if show_battery {paint::battery(&base.faded(lerp(layout.clearance(bar::BATTERY),1.0,m)*lyric_hide(bar::BATTERY)), bpos.0, bpos.1, env.battery, env.charging, bk);}
 
         // 时钟：两个字号沿同一路径交叉淡化，避免逐帧换字号
         let cpos = (lerp(pcx, hc, m), lerp(21.0, 23.0, m));
-        let a_pill = (1.0 - smoothstep(0.25, 0.6, m)) * clock_clearance;
+        let a_pill = (1.0 - smoothstep(0.25, 0.6, m)) * clock_clearance * lyric_hide(bar::CLOCK);
         let a_head = smoothstep(0.35, 0.75, m);
         if self.settings.show_clock && a_pill > 0.0 {
             paint::clock(&base.faded(a_pill),cpos.0,cpos.1,&clock,size::PILL_CLOCK);
         }
         if a_head > 0.0 {
-            paint::clock(&base.faded(a_head),cpos.0,cpos.1-0.5,&clock,size::CLOCK*fit);
+            paint::clock(&base.faded(a_head*header_alpha),cpos.0,cpos.1-0.5,&clock,size::CLOCK*fit);
         }
-        // 日期随内容淡入，从药丸方向轻轻滑出
+        // 日期随内容淡入，从药丸方向轻轻滑出；歌词激活时日期不属于保留项，一起淡出。
         if reveal > 0.0 {
-            base.faded(reveal).text(hd + (1.0 - reveal) * 10.0, 22.5, &env.date, size::DATE*fit, W::Regular, Color32::from_rgb(210, 210, 214), H::Left);
+            base.faded(reveal*header_alpha).text(hd + (1.0 - reveal) * 10.0, 22.5, &env.date, size::DATE*fit, W::Regular, Color32::from_rgb(210, 210, 214), H::Left);
         }
         if self.open && reveal>0.95 && p>0.98 && !self.is_editing() && !self.drag_hot {
             if let Some(screen)=env.screen {
@@ -4238,7 +4378,7 @@ impl App {
         if has_music && (p>0.1 || layout.x[bar::MUSIC].is_some()) {
             let x=lerp(local_cx+layout.x[bar::MUSIC].unwrap_or(0.0),367.0-self.header_music_shift(),m);
             let y=lerp(15.0,18.0,m);
-            paint::playback_bars(base,x,y,self.t,self.media.playing,theme::WHITE);
+            paint::playback_bars(&base.faded(lyric_hide(bar::MUSIC)),x,y,self.t,self.media.playing,theme::WHITE);
             if self.open && reveal>0.6 && base.hit(x-13.0,y-14.0,26.0,28.0,"header-music")
                 .on_hover_text(crate::tr!("返回音乐播放页", "Back to Music"))
                 .on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){self.show_page(0);}
@@ -4247,22 +4387,23 @@ impl App {
         let date_alpha=compact_alpha*clock_clearance;
         if date_alpha>0.004 {
             if let Some(day)=resident_day {
-                day.draw_after_clock(&base.faded(date_alpha),pcx,self.settings.show_clock.then_some(clock.as_str()));
+                day.draw_after_clock(&base.faded(date_alpha*header_alpha),pcx,self.settings.show_clock.then_some(clock.as_str()));
             }
         }
         if !self.compact_notices()&&p<0.1 {
             if let (Some(at),Some(x))=(self.notification_bell(),layout.x[bar::BELL]){
-                let x=local_cx+x;paint::bell(&base.scaled(x,14.0,1.2),x,14.0,theme::WHITE,paint::bell_swing(self.t-at));
-                base.circle(x+4.0,9.5,2.0,Color32::from_rgb(255,72,72));
+                let bell=base.faded(lyric_hide(bar::BELL));
+                let x=local_cx+x;paint::bell(&bell.scaled(x,14.0,1.2),x,14.0,theme::WHITE,paint::bell_swing(self.t-at));
+                bell.circle(x+4.0,9.5,2.0,Color32::from_rgb(255,72,72));
                 if self.module_on(MAIL_PAGE)&&base.hit(x-14.0,3.0,28.0,25.0,"bell-mail").clicked(){self.show_page(MAIL_PAGE);}
             }
         }
         if compact_alpha>0.004 {
             let c=base.faded(compact_alpha);let c=if compact_alpha<0.8{c.ghost()}else{c};
-            self.draw_quota_bar(&c,local_cx,&layout);
-            if let Some(x)=layout.x[bar::PERFORMANCE] {self.performance_bar(&c,local_cx+x);}
-            self.draw_wireless_bar(&c,local_cx,&layout);
-            if let Some(x)=layout.x[bar::WEATHER] { self.draw_pill_weather(&c,local_cx+x,&layout); }
+            self.draw_quota_bar(&c.faded(lyric_hide(bar::QUOTA)),local_cx,&layout);
+            if let Some(x)=layout.x[bar::PERFORMANCE] {self.performance_bar(&c.faded(header_alpha),local_cx+x);}
+            self.draw_wireless_bar(&c.faded(header_alpha),local_cx,&layout);
+            if let Some(x)=layout.x[bar::WEATHER] { self.draw_pill_weather(&c.faded(lyric_hide(bar::WEATHER)),local_cx+x,&layout); }
             #[cfg(feature="sdk-js")]
             {
                 let theme = self.pinned_canvas_theme();
@@ -4291,7 +4432,7 @@ impl App {
             }
         }
         if self.pomo.running && compact_alpha>0.004 {
-            crate::focus_bar::draw(&base.faded(compact_alpha),local_cx+layout.x[bar::FOCUS].unwrap(),15.0,self.t,&self.pomo,self.phase_secs(self.pomo.phase),false);
+            crate::focus_bar::draw(&base.faded(compact_alpha*lyric_hide(bar::FOCUS)),local_cx+layout.x[bar::FOCUS].unwrap(),15.0,self.t,&self.pomo,self.phase_secs(self.pomo.phase),false);
         }
     }
 
