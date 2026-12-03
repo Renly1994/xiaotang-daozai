@@ -126,10 +126,10 @@ fn launch_compatible_with(prefer_vulkan:bool,options:eframe::NativeOptions,launc
         }
         result=>result,
     };
-    match first {
-        Err(eframe::Error::Wgpu(_)) if !prefer_vulkan=>launch(compatible(options,eframe::wgpu::Backends::VULKAN)),
-        result=>result,
-    }
+    // Direct3D 12 失败后不再自动尝试 Vulkan：装了多个虚拟显示适配器的机器上，
+    // vulkan-1.dll 会在枚举时进程级崩溃（0xc0000005），Rust 的错误捕获接不住。
+    // 把错误交回 run_with 的 OpenGL 兜底；Vulkan 仅在 prefer_vulkan 时显式启用。
+    first
 }
 
 pub fn run(options:eframe::NativeOptions,launch:impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
@@ -231,15 +231,15 @@ mod tests {
     }
 
     #[test]
-    fn compatible_rendering_prefers_direct3d_12_then_vulkan(){
+    fn compatible_rendering_does_not_auto_retry_vulkan_after_dx12_failure(){
         let mut backends=Vec::new();
         let result=launch_compatible(eframe::NativeOptions::default(),&mut |options|{
             let eframe::egui_wgpu::WgpuSetup::CreateNew(setup)=options.wgpu_options.wgpu_setup else{panic!("应创建兼容图形设备")};
             backends.push(setup.instance_descriptor.backends);
-            if backends.len()==1 {Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSuitableAdapterFound("测试".into())))} else {Ok(())}
+            Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSuitableAdapterFound("测试".into())))
         });
-        assert!(result.is_ok());
-        assert_eq!(backends,[eframe::wgpu::Backends::DX12,eframe::wgpu::Backends::VULKAN],"先 Direct3D 12，失败再 Vulkan");
+        assert!(result.is_err(),"Direct3D 12 失败应把错误交回 run_with 的 OpenGL 兜底");
+        assert_eq!(backends,[eframe::wgpu::Backends::DX12],"不能再自动尝试 Vulkan");
     }
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
             if options.renderer==eframe::Renderer::Wgpu {Err(no_adapter())} else {Ok(())}
         });
         assert!(result.is_ok());
-        assert_eq!(renderers,[eframe::Renderer::Wgpu,eframe::Renderer::Wgpu,eframe::Renderer::Glow],"DX12、Vulkan 都没有设备时退回 OpenGL");
+        assert_eq!(renderers,[eframe::Renderer::Wgpu,eframe::Renderer::Glow],"DX12 没有设备时直接退回 OpenGL，不再自动尝试 Vulkan");
     }
 
     #[test]
