@@ -1008,7 +1008,11 @@ impl App {
                 #[cfg(windows)]
                 self.say(if crate::clipboard::copy_history(&items[index].text) { crate::tr!("已复制", "Copied") } else { crate::tr!("复制失败，请重试", "Couldn't copy. Try again.") });
                 #[cfg(not(windows))]
-                _cmds.push(Cmd::Copy(items[index].text.clone()));
+                {
+                    // 复制出去的内容不该再被监听到、把旧条目顶到最前。
+                    crate::clipboard::note_self_copy(&items[index].text);
+                    _cmds.push(Cmd::Copy(items[index].text.clone()));
+                }
             }
             Some((index, 1)) => {
                 if !self.clipboard.lock().toggle_pin(index) { self.say(crate::tr!("最多固定 {max} 条", "Up to {max} pinned items"; max=crate::clipboard::MAX_PINNED)); }

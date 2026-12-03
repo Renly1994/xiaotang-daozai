@@ -122,6 +122,10 @@ mod crop_front_buffer;
 pub mod wechat;
 #[cfg(windows)]
 pub mod tray;
+/// Linux 托盘走 StatusNotifierItem（zbus），与 Windows 的 Shell_NotifyIcon 是两套实现。
+#[cfg(not(windows))]
+#[path = "tray/linux.rs"]
+pub mod tray;
 
 #[cfg(test)]
 mod ui_tests;

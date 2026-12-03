@@ -1905,7 +1905,6 @@ impl App {
 
     pub fn save_window_before_exit(&self){self.window_layout().close();}
 
-    #[cfg(windows)]
     pub fn start_tray(&self,state:crate::tray::State)->Option<crate::tray::Tray>{
         let layout=self.settings_window.clone();
         let update=self.updates.exit_action();

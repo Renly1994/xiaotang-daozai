@@ -95,7 +95,6 @@ struct Shell {
     material_source: Option<String>,
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
     material_failed: bool,
-    #[cfg(windows)]
     tray: Option<daozai::tray::Tray>,
     #[cfg(windows)]
     autostart: (daozai::model::AutostartState, PollClock),
@@ -334,7 +333,11 @@ impl Shell {
         let media = smtc::shared();
         let media_enabled=smtc::spawn_poller(media.clone(),cc.egui_ctx.clone());
         media_enabled.store(app.settings.visible_pages[0],std::sync::atomic::Ordering::Relaxed);
-        #[cfg(windows)]
+        #[cfg(not(windows))]
+        daozai::tray::set_wake({
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        });
         let tray = if profiling_island(){None}else{app.start_tray(daozai::tray::State {
             pet: app.settings.pet,
             minimal: app.settings.minimal,
@@ -466,7 +469,6 @@ impl Shell {
             material_source: None,
             #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
             material_failed: false,
-            #[cfg(windows)]
             tray,
             #[cfg(windows)]
             autostart: Default::default(),
@@ -486,7 +488,6 @@ impl Shell {
         }
     }
 
-    #[cfg(windows)]
     fn poll_tray(&mut self) {
         use daozai::tray::{self, Event};
         let events = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
@@ -510,16 +511,17 @@ impl Shell {
         }
     }
 
-    #[cfg(windows)]
     fn set_autostart(&mut self, on: bool) {
         use daozai::model::AutostartState;
         let result = daozai::tray::set_autostart(on);
         let status = daozai::tray::autostart_status();
-        self.autostart = (status, PollClock::now());
+        #[cfg(windows)]
+        { self.autostart = (status, PollClock::now()); }
         if let Err(error) = result {
             self.app.say(error);
             return;
         }
+        #[cfg(windows)]
         let message = match (on, status) {
             (true, AutostartState::DisabledByWindows) => {
                 if open_path(std::path::Path::new("ms-settings:startupapps")).is_ok() {
@@ -529,6 +531,13 @@ impl Shell {
                 }
             }
             (true, AutostartState::On) => daozai::tr!("已设为开机启动", "Starts with Windows"),
+            (false, AutostartState::Off) => daozai::tr!("已取消开机启动", "Launch at startup disabled"),
+            _ => daozai::tr!("无法确认开机启动状态", "Could not verify startup status"),
+        };
+        // Linux 的 autostart 就是一个 .desktop 文件，写成功即生效，没有被系统禁用的中间态。
+        #[cfg(not(windows))]
+        let message = match (on, status) {
+            (true, AutostartState::On) => daozai::tr!("已设为开机启动", "Starts with the desktop"),
             (false, AutostartState::Off) => daozai::tr!("已取消开机启动", "Launch at startup disabled"),
             _ => daozai::tr!("无法确认开机启动状态", "Could not verify startup status"),
         };
@@ -732,7 +741,6 @@ impl eframe::App for Shell {
         self.poll_wireless(ctx);
         // 设置里改了岛体大小：下一帧起主窗口按新倍率栅格化，定位逻辑随像素比变化同步调整画布。
         #[cfg(windows)] eframe::set_root_viewport_scale(self.app.settings.island_scale());
-        #[cfg(windows)]
         self.poll_tray();
         #[cfg(windows)]
         let foreground_changed=self.native.as_mut().is_some_and(|window|window.take_foreground_change());
@@ -2043,11 +2051,13 @@ fn disable_material(app: &mut App, ctx: &egui::Context, error: String, _installe
 fn run() -> eframe::Result<()> {
     // 自动重启或「立即重启」拉起的新进程：先等旧进程退出，再做单实例检查。
     diagnostics::wait_for_previous_instance();
-    // 单实例（与原版同名互斥体）
-    #[cfg(windows)]
+    // 单实例：Windows 抢互斥体，Linux 抢会话总线上的 org.daozai.Island。
     if !profiling_island() && !daozai::tray::single_instance() {
         if !daozai::tray::activate_existing(std::env::args().any(|arg|arg=="--calendar")) {
+            #[cfg(windows)]
             diagnostics::report("岛仔已在运行，但暂时无法打开窗口。\n请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 daozai.exe 后重试。", "已有实例可能正在启动或已无响应。请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 daozai.exe，再重新启动。");
+            #[cfg(not(windows))]
+            diagnostics::report("岛仔已在运行，但暂时无法打开窗口。\n请稍后重试；若仍无法打开，请结束 daozai 进程后重新启动。", "已有实例可能正在启动或已无响应。请稍后重试；若仍无法打开，请结束 daozai 进程后再试。");
         }
         return Ok(());
     }

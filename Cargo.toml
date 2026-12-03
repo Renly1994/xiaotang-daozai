@@ -79,6 +79,10 @@ wasmi = { version = "=0.46.0", optional = true, default-features = false, featur
 # 若发行版改用 Wayland，可在 Cargo.lock 更新后追加 wayland feature。
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11"] }
+# 托盘走 org.kde.StatusNotifierItem：要在总线上导出对象并接收方法调用，gdbus 做不到。
+zbus = "4"
+# 剪贴板历史直接读 X11 选择区（XFixes 通知 + SelectionRequest 应答），不依赖 xclip。
+x11rb = { version = "0.13", features = ["xfixes"] }
 
 [target.'cfg(windows)'.dependencies]
 bytemuck = { version = "1", features = ["derive"], optional = true }

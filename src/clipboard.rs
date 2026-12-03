@@ -143,13 +143,24 @@ pub fn preview(text: &str) -> String {
 
 // ---------------------------------------------------------------- Windows 监听
 
+/// Linux 的监听走 X11 选择区，实现见 `clipboard/x11.rs`。
+#[cfg(not(windows))]
+mod x11;
+
 /// 剪贴板监听的持有者；销毁时让监听线程退出并注销系统监听，不等待线程结束。
 pub struct Watcher {
     #[cfg(windows)]
     stop: Arc<win::Stop>,
+    #[cfg(not(windows))]
+    stop: Arc<x11::Stop>,
 }
 
 #[cfg(windows)]
+impl Drop for Watcher {
+    fn drop(&mut self) { self.stop.request(); }
+}
+
+#[cfg(not(windows))]
 impl Drop for Watcher {
     fn drop(&mut self) { self.stop.request(); }
 }
@@ -165,8 +176,40 @@ pub fn watch(shared: Shared, repaint: impl Fn() + Send + 'static) -> Option<Watc
     Some(Watcher { stop })
 }
 
+/// Linux：X11 没有系统级监听，自己连一条连接盯 CLIPBOARD 的属主变更。
 #[cfg(not(windows))]
-pub fn watch(_shared: Shared, _repaint: impl Fn() + Send + 'static) -> Option<Watcher> { Some(Watcher {}) }
+pub fn watch(shared: Shared, repaint: impl Fn() + Send + 'static) -> Option<Watcher> {
+    let stop = Arc::new(x11::Stop::default());
+    let thread_stop = stop.clone();
+    std::thread::Builder::new().name("daozai-clipboard".into()).spawn(move || {
+        x11::run(shared, Box::new(repaint), &thread_stop);
+    }).ok()?;
+    Some(Watcher { stop })
+}
+
+/// 「刚被我们自己复制出去」的内容：监听线程看到它时不插新记录，只当作一次普通复制。
+/// 带时间戳是为了避免失败或延迟的复制把后面的内容误判成自己干的。
+#[cfg(not(windows))]
+static SELF_COPY: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+
+#[cfg(not(windows))]
+pub fn note_self_copy(text: &str) {
+    if let Ok(mut slot) = SELF_COPY.lock() {
+        *slot = Some((text.to_string(), std::time::Instant::now()));
+    }
+}
+
+#[cfg(not(windows))]
+fn take_self_copy(text: &str) -> bool {
+    let Ok(mut slot) = SELF_COPY.lock() else { return false };
+    match slot.as_ref() {
+        Some((marked, at)) if marked == text && at.elapsed() < std::time::Duration::from_secs(5) => {
+            *slot = None;
+            true
+        }
+        _ => false,
+    }
+}
 
 #[cfg(windows)]
 const HISTORY_COPY_FORMAT: &str = "Daozai.ClipboardHistoryCopy";
