@@ -8,6 +8,9 @@ mod airpods;
 pub mod compat;
 #[cfg(windows)]
 mod windows;
+/// Linux 的蓝牙走 BlueZ（系统 D-Bus）：设备列表、识别与电量都在这里。
+#[cfg(not(windows))]
+mod bluez;
 #[cfg(windows)]
 mod receivers;
 #[cfg(windows)]
@@ -120,10 +123,13 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {self.stop.store(true,std::sync::atomic::Ordering::Relaxed);}
 }
-pub fn spawn(store:compat::Store)->Service {
+/// 起蓝牙采集线程。`wake` 只在有新快照时被调用（Linux 靠它驱动重绘；
+/// Windows 那份由系统观察线程自带节拍，不使用它）。
+pub fn spawn(store:compat::Store,wake:impl Fn()+Send+'static)->Service {
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
     let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(windows)] {
+        let _=wake;
         let stopped=stop.clone();
         let airpods_active=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let active=airpods_active.clone();
@@ -131,7 +137,9 @@ pub fn spawn(store:compat::Store)->Service {
         Service{rx,stop,airpods_active:Some(airpods_active)}
     }
     #[cfg(not(windows))] {
-        let _=(tx,store);
+        let _=store;
+        let stopped=stop.clone();
+        let _=std::thread::Builder::new().name("daozai-bluetooth".into()).spawn(move||bluez::run(tx,stopped,wake));
         Service{rx,stop}
     }
 }

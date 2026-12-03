@@ -12,6 +12,8 @@ pub mod display_layout;
 pub mod diagnostics_tool;
 #[cfg(not(windows))]
 pub mod secrets_store;
+/// Linux 桌面 D-Bus 访问层（gdbus）：媒体播报与蓝牙共用。
+pub mod dbus;
 /// Linux 的媒体播报与控制走 MPRIS（D-Bus），替代 Windows 的 SMTC。
 #[cfg(not(windows))]
 pub mod mpris;

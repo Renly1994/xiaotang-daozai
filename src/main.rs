@@ -100,7 +100,6 @@ struct Shell {
     #[cfg(windows)]
     autostart: (daozai::model::AutostartState, PollClock),
     /// v0.5.4：蓝牙音频设备（后台线程推送）与音量回声的静默窗口。
-    #[cfg(windows)]
     bt_rx: Option<daozai::bt::Service>,
     bt: Vec<daozai::bt::Device>,
     bt_ready: bool,
@@ -126,6 +125,45 @@ struct Shell {
 fn module_off() -> &'static str { daozai::tr!("该功能已在「页面管理」中关闭", "This feature is disabled in Pages") }
 
 impl Shell {
+    /// 蓝牙设备：只在需要时起后台采集线程，每帧取最新快照。
+    /// Windows 走 WinRT/WMI（另加 2.4G 接收器的 USB 通道），Linux 走 BlueZ；两边的 `Device` 语义一致。
+    fn poll_wireless(&mut self,ctx:&egui::Context){
+        let wireless_on=self.app.module_on(app::BLUETOOTH_PAGE);
+        if self.app.settings.bluetooth_notifications || wireless_on {
+            if self.bt_rx.is_none() {
+                let ctx=ctx.clone();
+                // 兼容包（接收器识别表 + 增强组件）只有 Windows 的采集线程会读；
+                // Linux 走 BlueZ，BlueZ 自己给电量和图标，这里传空 store 保持签名一致。
+                #[cfg(windows)]
+                let store=self.app.wireless_compat_store();
+                #[cfg(not(windows))]
+                let store: daozai::bt::compat::Store = Default::default();
+                self.bt_rx=Some(daozai::bt::spawn(store,move||ctx.request_repaint()));
+            }
+        } else {
+            self.bt_rx=None;
+            self.bt.clear();
+            self.bt_ready=false;
+        }
+        if let Some(service)=&self.bt_rx {
+            #[cfg(windows)]
+            service.set_airpods_active(wireless_on);
+            while let Ok(found)=service.rx.try_recv(){self.bt=found;self.bt_ready=true;}
+        }
+        // 2.4G 接收器要靠 USB HID 通道读电量，只有 Windows 有。
+        #[cfg(windows)]
+        if wireless_on {
+            let service=self.receiver_rx.get_or_insert_with(||{
+                let ctx=ctx.clone();
+                daozai::bt::spawn_receivers(self.app.wireless_compat_store(),move||ctx.request_repaint())
+            });
+            while let Ok(found)=service.rx.try_recv(){self.receivers=found;}
+        } else {
+            self.receiver_rx=None;
+            self.receivers.clear();
+        }
+    }
+
     /// 按模块开关启停后台服务：关闭的模块不保留任何线程，重新开启时从头对齐配置。
     fn reconcile_modules(&mut self,ctx:&egui::Context){
         let mail_on=self.app.module_on(app::MAIL_PAGE);
@@ -432,7 +470,6 @@ impl Shell {
             tray,
             #[cfg(windows)]
             autostart: Default::default(),
-            #[cfg(windows)]
             bt_rx: None,
             bt: Vec::new(),
             bt_ready: false,
@@ -692,6 +729,7 @@ impl eframe::App for Shell {
         }
         if self.media_fast_until.is_some_and(|until|Instant::now()>=until){self.media_fast_until=None;}
         self.media_enabled.set_interval(if self.media_fast_until.is_some(){smtc::POLL_FAST}else{self.app.media_poll_interval()});
+        self.poll_wireless(ctx);
         // 设置里改了岛体大小：下一帧起主窗口按新倍率栅格化，定位逻辑随像素比变化同步调整画布。
         #[cfg(windows)] eframe::set_root_viewport_scale(self.app.settings.island_scale());
         #[cfg(windows)]
@@ -817,29 +855,6 @@ impl eframe::App for Shell {
                 self.backdrop=None;
             }
             mark!("系统状态与取样");
-            let wireless_on=self.app.module_on(app::BLUETOOTH_PAGE);
-            if self.app.settings.bluetooth_notifications || wireless_on {
-                if self.bt_rx.is_none() {self.bt_rx=Some(daozai::bt::spawn(self.app.wireless_compat_store()));}
-            } else {
-                self.bt_rx=None;
-                self.bt.clear();
-                self.bt_ready=false;
-            }
-            if let Some(service)=&self.bt_rx {
-                service.set_airpods_active(wireless_on);
-                while let Ok(found)=service.rx.try_recv(){ self.bt=found; self.bt_ready=true; }
-            }
-            if wireless_on {
-                let service=self.receiver_rx.get_or_insert_with(||{
-                    let ctx=ctx.clone();
-                    daozai::bt::spawn_receivers(self.app.wireless_compat_store(),move||ctx.request_repaint())
-                });
-                while let Ok(found)=service.rx.try_recv(){self.receivers=found;}
-            } else {
-                self.receiver_rx=None;
-                self.receivers.clear();
-            }
-            mark!("蓝牙与无线");
             let previous_pending=self.app.pending_messengers.clone();
             for event in self.messengers.poll_taskbar(ctx,&self.app.settings){match event{
                 TaskbarEvent::Status(client,status)=>self.app.set_messenger_status(client,status),
