@@ -646,13 +646,16 @@ pub mod secrets {
 
 #[cfg(not(windows))]
 pub mod secrets {
-    pub fn save(_email: &str, _password: &str) -> Result<(), String> {
-        Err(crate::tr!("仅 Windows 支持凭据管理器", "Credential Manager is available on Windows only").into())
+    /// Linux 下凭据保存在本用户专属目录（0600），替代 Windows 凭据管理器。
+    pub fn save(email: &str, password: &str) -> Result<(), String> {
+        crate::secrets_store::save(super::SERVICE, &email.to_ascii_lowercase(), password)
     }
-    pub fn load(_email: &str) -> Result<String, String> {
-        Err(crate::tr!("仅 Windows 支持凭据管理器", "Credential Manager is available on Windows only").into())
+    pub fn load(email: &str) -> Result<String, String> {
+        crate::secrets_store::load(super::SERVICE, &email.to_ascii_lowercase())
     }
-    pub fn delete(_email: &str) {}
+    pub fn delete(email: &str) {
+        crate::secrets_store::delete(super::SERVICE, &email.to_ascii_lowercase());
+    }
 }
 
 // ---------------------------------------------------------------- 收信服务

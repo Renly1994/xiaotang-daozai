@@ -109,6 +109,7 @@ fn launch_compatible(options:eframe::NativeOptions,launch:&mut impl FnMut(eframe
 }
 
 /// `prefer_vulkan`：Direct3D 12 在这台电脑上内存失控过（见 `renderer::request_backend_fallback`），先用 Vulkan。
+#[cfg(windows)]
 fn launch_compatible_with(prefer_vulkan:bool,options:eframe::NativeOptions,launch:&mut impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
     if prefer_vulkan {
         match launch(compatible(options.clone(),eframe::wgpu::Backends::VULKAN)) {
@@ -130,6 +131,13 @@ fn launch_compatible_with(prefer_vulkan:bool,options:eframe::NativeOptions,launc
         Err(eframe::Error::Wgpu(_)) if !prefer_vulkan=>launch(compatible(options,eframe::wgpu::Backends::VULKAN)),
         result=>result,
     }
+}
+
+/// Linux 没有 DX12：兼容渲染只尝试 Vulkan，失败由 `run_with` 回退到 OpenGL。
+/// `prefer_vulkan` 保留签名以对齐 Windows 分支，Linux 下不重复尝试同一后端。
+#[cfg(not(windows))]
+fn launch_compatible_with(_prefer_vulkan:bool,options:eframe::NativeOptions,launch:&mut impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
+    launch(compatible(options,eframe::wgpu::Backends::VULKAN))
 }
 
 pub fn run(options:eframe::NativeOptions,launch:impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
@@ -238,8 +246,14 @@ mod tests {
             backends.push(setup.instance_descriptor.backends);
             if backends.len()==1 {Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSuitableAdapterFound("测试".into())))} else {Ok(())}
         });
-        assert!(result.is_ok());
-        assert_eq!(backends,[eframe::wgpu::Backends::DX12,eframe::wgpu::Backends::VULKAN],"先 Direct3D 12，失败再 Vulkan");
+        #[cfg(windows)]
+        { assert!(result.is_ok()); assert_eq!(backends,[eframe::wgpu::Backends::DX12,eframe::wgpu::Backends::VULKAN],"先 Direct3D 12，失败再 Vulkan"); }
+        #[cfg(not(windows))]
+        {
+            // Linux 只尝试 Vulkan 一次；失败原样返回，由 run_with 回退 OpenGL。
+            assert!(result.is_err());
+            assert_eq!(backends,[eframe::wgpu::Backends::VULKAN],"Linux 不尝试 DX12，也不重复尝试 Vulkan");
+        }
     }
 
     #[test]
@@ -337,7 +351,10 @@ mod tests {
             if options.renderer==eframe::Renderer::Wgpu {Err(no_adapter())} else {Ok(())}
         });
         assert!(result.is_ok());
+        #[cfg(windows)]
         assert_eq!(renderers,[eframe::Renderer::Wgpu,eframe::Renderer::Wgpu,eframe::Renderer::Glow],"DX12、Vulkan 都没有设备时退回 OpenGL");
+        #[cfg(not(windows))]
+        assert_eq!(renderers,[eframe::Renderer::Wgpu,eframe::Renderer::Glow],"Linux 只有 Vulkan，失败后退回 OpenGL");
     }
 
     #[test]
@@ -415,10 +432,18 @@ mod adapter_tests {
             (result.is_ok(),tried)
         };
         use eframe::wgpu::Backends;
-        assert_eq!(backends(true,&[]),(true,vec![Backends::VULKAN]),"先用 Vulkan");
-        assert_eq!(backends(true,&[Backends::VULKAN]),(true,vec![Backends::VULKAN,Backends::DX12]),"Vulkan 不可用时回到 DX12");
-        assert_eq!(backends(true,&[Backends::VULKAN,Backends::DX12]),(false,vec![Backends::VULKAN,Backends::DX12]),"不重复尝试 Vulkan");
-        assert_eq!(backends(false,&[]),(true,vec![Backends::DX12]));
+        #[cfg(windows)]
+        {
+            assert_eq!(backends(true,&[]),(true,vec![Backends::VULKAN]),"先用 Vulkan");
+            assert_eq!(backends(true,&[Backends::VULKAN]),(true,vec![Backends::VULKAN,Backends::DX12]),"Vulkan 不可用时回到 DX12");
+            assert_eq!(backends(true,&[Backends::VULKAN,Backends::DX12]),(false,vec![Backends::VULKAN,Backends::DX12]),"不重复尝试 Vulkan");
+            assert_eq!(backends(false,&[]),(true,vec![Backends::DX12]));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(backends(true,&[]),(true,vec![Backends::VULKAN]),"Linux 只用 Vulkan");
+            assert_eq!(backends(false,&[]),(true,vec![Backends::VULKAN]),"Linux 不尝试 DX12");
+        }
     }
 
     #[test]

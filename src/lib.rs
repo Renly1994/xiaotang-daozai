@@ -10,6 +10,8 @@
 pub mod sdk_spike;
 pub mod display_layout;
 pub mod diagnostics_tool;
+#[cfg(not(windows))]
+pub mod secrets_store;
 pub mod rtl_text;
 mod mail_privacy;
 #[cfg(windows)]

@@ -75,7 +75,8 @@ rrule = "0.14.0"
 rquickjs = "0.8"
 wasmi = { version = "=0.46.0", optional = true, default-features = false, features = ["std"] }
 
-# Linux 下 winit 至少要一个后端才能编译（只用于开发/录制，正式目标是 Windows）。
+# Linux 下 winit 需要显示后端：deepin 默认 X11 会话，启用 x11 即可。
+# 若发行版改用 Wayland，可在 Cargo.lock 更新后追加 wayland feature。
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11"] }
 

@@ -72,6 +72,7 @@ impl WechatWakeShortcut {
     }
 }
 
+#[cfg(windows)]
 fn env_dir(key: &str) -> PathBuf {
     PathBuf::from(std::env::var(key).unwrap_or_else(|_| ".".into()))
 }
@@ -80,7 +81,43 @@ pub fn config_dir() -> PathBuf {
     if let Ok(root) = std::env::var("DAOZAI_DATA_DIR") {
         return PathBuf::from(root);
     }
-    env_dir("APPDATA").join("Daozai")
+    #[cfg(windows)]
+    { env_dir("APPDATA").join("Daozai") }
+    #[cfg(not(windows))]
+    { linux_config_root(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME")) }
+}
+
+/// Linux 配置根目录：优先 XDG_CONFIG_HOME（须为绝对路径），否则 ~/.config，
+/// 最后兜底当前目录。纯函数，便于测试且不与并行测试争抢环境变量。
+#[cfg(not(windows))]
+fn linux_config_root(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> PathBuf {
+    let root = xdg
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    root.join("daozai")
+}
+
+#[cfg(test)]
+mod config_dir_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn linux_config_root_prefers_xdg_then_home() {
+        use std::ffi::OsString;
+        let xdg = Some(OsString::from("/tmp/daozai-xdg-test"));
+        assert_eq!(linux_config_root(xdg, None), PathBuf::from("/tmp/daozai-xdg-test/daozai"));
+
+        let home = Some(OsString::from("/home/tester"));
+        assert_eq!(linux_config_root(None, home.clone()), PathBuf::from("/home/tester/.config/daozai"));
+
+        // 相对路径的 XDG 不应被采纳。
+        assert_eq!(linux_config_root(Some(OsString::from("relative")), home.clone()), PathBuf::from("/home/tester/.config/daozai"));
+        // 都没有时兜底当前目录的相对路径（保持原行为）。
+        assert_eq!(linux_config_root(None, None), PathBuf::from("./daozai"));
+    }
 }
 
 fn read_kv(path: &Path) -> Vec<(String, String)> {

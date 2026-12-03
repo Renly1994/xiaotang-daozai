@@ -551,7 +551,10 @@ impl Shell {
             date,
             battery: self.sys.0,
             charging: self.sys.1,
-            network: Some(self.system_state.network),
+            network: {
+                #[cfg(windows)] { Some(self.system_state.network) }
+                #[cfg(not(windows))] { None }
+            },
             cursor,
             desktop_cursor,
             primary_down:{
@@ -584,7 +587,10 @@ impl Shell {
                 #[cfg(not(windows))] {None}
             },
             media: self.media.lock().map(|m| m.clone()).unwrap_or_default(),
-            volume: self.system_state.volume,
+            volume: {
+                #[cfg(windows)] { self.system_state.volume }
+                #[cfg(not(windows))] { None }
+            },
             bt: self.bt.clone(),
             bt_ready: self.bt_ready,
             receivers: self.receivers.clone(),
@@ -1553,6 +1559,29 @@ mod repaint_tests {
     }
 }
 
+#[cfg(test)]
+mod local_time_tests {
+    use super::*;
+
+    #[test]
+    fn local_now_returns_real_date_not_epoch_placeholder() {
+        let (clock, today, date) = local_now();
+        // 时钟必须是 HH:MM:SS。
+        let parts: Vec<&str> = clock.split(':').collect();
+        assert_eq!(parts.len(), 3, "时钟格式错误：{clock}");
+        assert!(parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit())), "时钟格式错误：{clock}");
+        assert!(parts[0].parse::<u32>().unwrap() < 24 && parts[1].parse::<u32>().unwrap() < 60 && parts[2].parse::<u32>().unwrap() < 60);
+        // 日期必须是 YYYY-MM-DD，且不是 1970 占位符。
+        let dp: Vec<&str> = today.split('-').collect();
+        assert_eq!(dp.len(), 3, "日期格式错误：{today}");
+        let year: i32 = dp[0].parse().expect("年份应为数字");
+        assert!(year >= 2020, "日期不能是 1970 占位符：{today}");
+        // 展示日期不能含 "1月1日 周四" 这类硬编码残留。
+        assert!(!date.contains("1970"), "展示日期含占位符：{date}");
+        assert!(!date.is_empty());
+    }
+}
+
 #[cfg(windows)]
 fn local_now() -> (String, String, String) {
     use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -1575,9 +1604,23 @@ fn local_now() -> (String, String, String) {
 
 #[cfg(not(windows))]
 fn local_now() -> (String, String, String) {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
-    (format!("{h:02}:{m:02}:{s:02}"), "1970-01-01".into(), daozai::tr!("1月1日 周四", "Thu, Jan 1").into())
+    use chrono::Datelike;
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    let weekday = now.weekday().num_days_from_sunday() as usize;
+    let date = if daozai::locale::is_english() {
+        let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        format!("{}, {} {}", days[weekday], months[(now.month() as usize).clamp(1, 12) - 1], now.day())
+    } else {
+        let wd = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+        format!("{}月{}日 {}", now.month(), now.day(), wd[weekday])
+    };
+    (
+        format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second()),
+        format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day()),
+        date,
+    )
 }
 
 #[cfg(windows)]
@@ -1594,7 +1637,33 @@ fn read_power() -> (Option<u8>, bool) {
 
 #[cfg(not(windows))]
 fn read_power() -> (Option<u8>, bool) {
-    (None, true)
+    use std::fs;
+    use std::path::Path;
+    let root = Path::new("/sys/class/power_supply");
+    let Ok(entries) = fs::read_dir(root) else { return (None, true) };
+    let mut battery = None;
+    let mut ac = true;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let kind = fs::read_to_string(dir.join("type")).unwrap_or_default();
+        let kind = kind.trim();
+        if kind == "Battery" {
+            if let Ok(cap) = fs::read_to_string(dir.join("capacity")) {
+                if let Ok(pct) = cap.trim().parse::<u8>() {
+                    battery = Some(pct.min(100));
+                }
+            }
+            // 无外接电源时，即便 BAT 状态为 Unknown 也按未接电处理。
+            if let Ok(state) = fs::read_to_string(dir.join("status")) {
+                if state.trim() == "Discharging" { ac = false; }
+            }
+        } else if kind == "Mains" {
+            if let Ok(online) = fs::read_to_string(dir.join("online")) {
+                ac = online.trim() == "1";
+            }
+        }
+    }
+    (battery, ac)
 }
 
 #[cfg(windows)]
@@ -1639,7 +1708,15 @@ fn open_path_result(p:&std::path::Path,result:windows::core::Result<()>,choose:i
 }
 
 #[cfg(not(windows))]
-fn open_path(_p: &std::path::Path)->Result<(),String> {Ok(())}
+fn open_path(p: &std::path::Path) -> Result<(), String> {
+    use std::process::Command;
+    // deepin/常见 Linux 桌面用 xdg-open 交给默认应用处理。
+    if p.exists() {
+        Command::new("xdg-open").arg(p).spawn()
+            .map_err(|e| daozai::tr!("无法启动 xdg-open：{}", "Could not start xdg-open: {}"; e.to_string()))?;
+    }
+    Ok(())
+}
 
 #[cfg(all(test,windows))]
 mod open_path_tests {

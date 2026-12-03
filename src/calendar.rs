@@ -321,13 +321,19 @@ pub mod secrets {
 
 #[cfg(not(windows))]
 pub mod secrets {
-    pub fn save(_cfg: &super::Config, _password: &str) -> Result<(), String> {
-        Err(crate::tr!("仅 Windows 支持凭据管理器", "Credential Manager is available on Windows").into())
+    /// Linux 下凭据保存在本用户专属目录（0600），替代 Windows 凭据管理器。
+    pub fn save(cfg: &super::Config, password: &str) -> Result<(), String> {
+        crate::secrets_store::save(super::SERVICE, &name(cfg), password)
     }
-    pub fn load(_cfg: &super::Config) -> Result<String, String> {
-        Err(crate::tr!("仅 Windows 支持凭据管理器", "Credential Manager is available on Windows").into())
+    pub fn load(cfg: &super::Config) -> Result<String, String> {
+        crate::secrets_store::load(super::SERVICE, &name(cfg))
     }
-    pub fn delete(_cfg: &super::Config) {}
+    pub fn delete(cfg: &super::Config) {
+        crate::secrets_store::delete(super::SERVICE, &name(cfg));
+    }
+    fn name(cfg: &super::Config) -> String {
+        format!("{}:{}", cfg.provider.key(), cfg.username.trim().to_ascii_lowercase())
+    }
 }
 
 // ---------------------------------------------------------------- 粘贴拆分
