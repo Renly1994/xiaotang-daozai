@@ -18,7 +18,7 @@ pub(crate) const CLIP_ROWS: usize = 4;
 pub(crate) const TODO_ROWS_VISIBLE: usize = 5;
 /// 待办页「其他清单」下拉框一屏可滚动的清单行数。
 pub(crate) const TODO_LISTS_VISIBLE: usize = 5;
-pub(crate) const MUSIC_VOLUME_RECT: Rect = Rect::from_min_max(Pos2::new(345.0,6.0),Pos2::new(389.0,104.0));
+const MUSIC_VOLUME_RECT: Rect = Rect::from_min_max(Pos2::new(345.0,6.0),Pos2::new(389.0,104.0));
 
 fn mmss(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
