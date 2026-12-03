@@ -838,9 +838,9 @@ impl App {
                     self.notice=None;if is_power{return;}if is_focus{self.pomo.running=true;}else if a.page<6{
                         self.show_page(a.page);
                         if a.page==4 {
-                            let order=self.todos.display_order(&self.today);
+                            let order=self.todo_order(&self.today);
                             if let Some(index)=order.iter().position(|&i|self.todos.items[i].text==a.body && !self.todos.items[i].done_for(&self.today)){
-                                self.todo_first=index;
+                                self.todo_first=index.min(self.todo_scroll_max());
                             }
                         }
                     }else{self.settings_tab=6;self.open_settings();}
@@ -1082,18 +1082,34 @@ mod tests {
     }
 }
 
-pub(crate) struct TaskDraft {index:usize,original:String,text:String,due:String,error:String,focused:bool,reminder_only:bool,pub(crate) repeat:u8,pub(crate) picker:crate::task_picker::ReminderPicker}
+pub(crate) struct TaskDraft {pub(crate) index:usize,original:String,text:String,pub(crate) due:String,error:String,focused:bool,reminder_only:bool,pub(crate) repeat:u8,pub(crate) picker:crate::task_picker::ReminderPicker}
 impl App {
     pub(crate) fn open_task_dialog(&mut self,index:usize){
         self.todo_choosing=false;
         if let Some(task)=self.todos.items.get(index){
-            let draft=TaskDraft{index,original:task.text.clone(),text:task.text.clone(),due:task.due.clone().unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:task.repeat,picker:crate::task_picker::ReminderPicker::new(task.due.as_deref())};
+            let draft=TaskDraft{index,original:task.text.clone(),text:task.text.clone(),due:task.due.clone().unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:task.repeat,picker:crate::task_picker::ReminderPicker::new(task.due.as_deref(),&self.today,&self.clock)};
             self.show_page(4);self.task_dialog=Some(draft);
         }
     }
     pub(crate) fn open_task_reminder(&mut self,index:usize){
+        self.open_task_reminder_at(index,None);
+    }
+    /// 新建待办后的提醒步骤：`seed` 只作为时间轮初值（例如日历里选中的日期），
+    /// 不写进 `TodoItem.due`，因此不会在用户按「完成」之前同步到滴答。
+    pub(crate) fn open_task_reminder_at(&mut self,index:usize,seed:Option<String>){
         self.open_task_dialog(index);
-        if let Some(d)=self.task_dialog.as_mut(){d.reminder_only=true;d.picker.show();}
+        let today=self.today.clone();
+        let clock=self.clock.clone();
+        if let Some(d)=self.task_dialog.as_mut(){
+            d.reminder_only=true;
+            if d.due.is_empty(){
+                if let Some(seed)=seed{
+                    d.due=seed.clone();
+                    d.picker=crate::task_picker::ReminderPicker::new(Some(&seed),&today,&clock);
+                }
+            }
+            d.picker.show();
+        }
     }
     pub(crate) fn draw_task_editor(&mut self,c:&Card){
         if self.task_dialog.as_ref().is_some_and(|draft|draft.picker.open){self.draw_task_reminder(c);return;}
@@ -1114,7 +1130,8 @@ impl App {
         let repeat=self.task_dialog.as_ref().map(|d|d.repeat).unwrap_or(0);
         let quick=if repeat==crate::model::REPEAT_ALL{crate::tr!("不重复", "No Repeat")}else{crate::tr!("每天", "Daily")};
         if setting_button(c,289.0,81.0,77.0,quick,false,"task-repeat-all"){
-            if let Some(d)=self.task_dialog.as_mut(){d.repeat=if d.repeat==crate::model::REPEAT_ALL{0}else{crate::model::REPEAT_ALL};}
+            // 不在岛仔创建/修改重复任务；点击只提醒去滴答添加。
+            self.say(crate::tr!("请在滴答清单添加重复任务", "Add recurring tasks in Dida"));
         }
         if let Some(d)=&self.task_dialog {
             let summary=if d.repeat!=0{crate::model::repeat_label(d.repeat)}else{crate::tr!("只做一次", "Once").into()};
@@ -1142,7 +1159,8 @@ impl App {
         // 新建内容与下一步共用这一帧，避免同一次回车又提交了空提醒。
         if !first_focus && ui.input(|i|i.key_pressed(egui::Key::Enter)){self.save_task_editor();}
     }
-    /// 七个星期按钮（一…日），点一下切换；全不选即一次性待办。
+    /// 七个星期按钮（一…日）。重复任务不参与同步，岛仔不创建/修改重复任务，
+    /// 点击只提醒去滴答添加；已有重复任务的本地数据原样保留（不同步）。
     fn task_repeat_chips(&mut self,c:&Card,x:f32,y:f32,w:f32,h:f32,step:f32){
         let repeat=self.task_dialog.as_ref().map(|d|d.repeat).unwrap_or(0);
         for (day,name) in crate::model::weekday_names().iter().enumerate() {
@@ -1151,7 +1169,7 @@ impl App {
             let (r,b)=crate::paint::capsule(c,cx,y,w,h,&format!("task-repeat-{day}"),if on{Color32::from_rgb(39,94,150)}else{theme::BTN},theme::BTN_HOVER);
             b.centered_text(cx+w/2.0,y+h/2.0,name,if h<18.0{9.5}else{10.5},W::Semibold,if on{theme::WHITE}else{theme::GRAY},H::Center);
             if r.on_hover_text(crate::tr!("每周{name}", "Every {name}";)).clicked(){
-                if let Some(d)=self.task_dialog.as_mut(){d.repeat^=1<<day;d.error.clear();}
+                self.say(crate::tr!("请在滴答清单添加重复任务", "Add recurring tasks in Dida"));
             }
         }
     }
@@ -1190,7 +1208,8 @@ impl App {
             let item=&mut self.todos.items[d.index];
             if item.repeat!=d.repeat{item.done_on=None;}
             item.text=d.text.trim().into();item.due=due.unwrap();item.reminded=false;item.reminded_on=None;item.repeat=d.repeat;
-            self.todos.save();self.say(crate::tr!("待办已保存", "Task saved"));return;
+            let id=item.id;
+            self.todos.save();self.dida.mark_dirty(id,self.t);self.say(crate::tr!("待办已保存", "Task saved"));return;
         }
         self.task_dialog=Some(d);
     }
@@ -2873,6 +2892,46 @@ impl App {
                         let on=self.settings_feature_header(ui,crate::app::TODO_PAGE,crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),|_,_|{});
                         let _=on;
                         #[cfg(feature="sdk-js")] self.plugins.settings(ui,"tasks",on);
+                        // 滴答清单：口令入口从待办页浮层迁到这里，常规输入框可直接粘贴。
+                        settings_label(ui,crate::tr!("滴答清单同步", "Dida sync"));
+                        let dida_status=self.dida.status.clone();
+                        settings_card(ui,|ui|{
+                            let ctx=&ui.ctx().clone();
+                            let gray=settings_color(ctx,Color32::from_gray(185),Color32::from_gray(82));
+                            let (state,color)=if !dida_status.connected{
+                                (crate::tr!("未连接", "Not connected").to_string(),gray)
+                            }else if let Some(error)=&dida_status.error{
+                                (error.clone(),Color32::from_rgb(230,150,40))
+                            }else if dida_status.syncing{
+                                (crate::tr!("同步中…", "Syncing…").to_string(),gray)
+                            }else if dida_status.pending>0{
+                                (crate::tr!("{} 项待上传", "{} pending upload"; dida_status.pending),gray)
+                            }else if !dida_status.last_sync.is_empty(){
+                                (crate::tr!("已连接 · 最后同步 {}", "Connected · last synced {}"; dida_status.last_sync),gray)
+                            }else{
+                                (crate::tr!("已连接 · 等待首次同步", "Connected · waiting for first sync").to_string(),gray)
+                            };
+                            ui.add(egui::Label::new(egui::RichText::new(state).size(12.5).color(color)).wrap());
+                            if dida_status.connected {
+                                ui.horizontal(|ui|{if ui.button(crate::tr!("断开", "Disconnect")).clicked(){self.dida.disconnect();}});
+                                settings_hint(ui,crate::tr!("断开后删除保存在 Windows 凭据管理器中的口令；本地待办和滴答上的任务都不会被删除。", "Disconnecting removes the token stored in Windows Credential Manager; local tasks and tasks on Dida are kept."));
+                            }else{
+                                let input_width=(ui.available_width()-64.0-48.0-2.0*ui.spacing().item_spacing.x).max(100.0);
+                                settings_control_row(ui,crate::tr!("API 口令", "API token"),64.0,|ui|{
+                                    let field=ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.dida_token_draft).vertical_align(egui::Align::Center).password(!self.dida_token_show).hint_text(crate::tr!("粘贴滴答 API 口令", "Paste your Dida API token")));
+                                    if ui.add_sized([48.0,30.0],egui::Button::new(if self.dida_token_show{crate::tr!("隐藏", "Hide")}else{crate::tr!("显示", "Show")})).clicked(){self.dida_token_show=!self.dida_token_show;}
+                                    field
+                                });
+                                ui.horizontal(|ui|{
+                                    if ui.add_enabled(!self.dida_token_draft.trim().is_empty(),egui::Button::new(crate::tr!("连接", "Connect"))).clicked(){
+                                        let token=self.dida_token_draft.trim().to_string();
+                                        self.dida.set_token(&token);
+                                        self.dida_token_draft.clear();
+                                    }
+                                });
+                                settings_hint(ui,crate::tr!("在 滴答清单 → 设置 → 开发者 → API 口令 生成后粘贴到这里；口令只保存在 Windows 凭据管理器中。", "Generate a token in Dida → Settings → Developer → API token, then paste it here. The token is only stored in Windows Credential Manager."));
+                            }
+                        });
                         ui.add_space(12.0);
                         let on=self.settings_feature_header(ui,crate::app::SHELF_PAGE,crate::tr!("临时收纳文件与剪贴板", "Temporary file shelf and clipboard"),|_,_|{});
                         ui.add_enabled_ui(on,|ui|{

@@ -1,5 +1,5 @@
 //! 岛内右侧的日期、小时和分钟滚轮。
-use chrono::{Datelike,Duration,Local,NaiveDate,NaiveDateTime,Timelike};
+use chrono::{Datelike,Duration,Local,NaiveDate,NaiveDateTime,NaiveTime,Timelike};
 use eframe::egui::{self,Color32};
 use crate::paint::{capsule,Card,H};
 use crate::theme::{self,W};
@@ -54,12 +54,18 @@ pub(crate) struct ReminderPicker {
     positions:[i64;3],
     wheels:[WheelInput;3],
     error:String,
+    /// 「现在」取应用环境的日期与时（HH:MM:SS）：日期轮不能早于它、保存时不能选早于它的时刻，
+    /// 「今天/明天」标签也以它为准。只在解析不到时回退系统墙钟。
+    now:NaiveDateTime,
 }
 impl ReminderPicker {
-    pub fn new(due:Option<&str>)->Self {
+    pub fn new(due:Option<&str>,today:&str,clock:&str)->Self {
+        let now=NaiveDate::parse_from_str(today,"%Y-%m-%d").ok().and_then(|date|{
+            NaiveTime::parse_from_str(clock,"%H:%M:%S").ok().map(|time|date.and_hms_opt(time.hour(),time.minute(),time.second())).flatten()})
+            .unwrap_or_else(||Local::now().naive_local());
         let selected=due.and_then(|text|NaiveDateTime::parse_from_str(text,"%Y-%m-%d %H:%M").ok())
-            .unwrap_or_else(||(Local::now()+Duration::minutes(15)).naive_local());
-        Self{open:false,focus:false,repeat_note:None,origin:selected.date(),positions:[0,selected.hour() as i64,selected.minute() as i64],wheels:[WheelInput::default();3],error:String::new()}
+            .unwrap_or_else(||now+Duration::minutes(15));
+        Self{open:false,focus:false,repeat_note:None,origin:selected.date(),positions:[0,selected.hour() as i64,selected.minute() as i64],wheels:[WheelInput::default();3],error:String::new(),now}
     }
     pub fn show(&mut self){self.open=true;self.focus=true;}
     fn selected(&self)->NaiveDateTime {
@@ -71,14 +77,14 @@ impl ReminderPicker {
         let next=self.positions[column].saturating_add(steps);
         if column==0 {
             let Some(date)=Duration::try_days(next).and_then(|delta|self.origin.checked_add_signed(delta)) else{return};
-            self.positions[0]=(date.max(Local::now().date_naive())-self.origin).num_days();
+            self.positions[0]=(date.max(self.now.date())-self.origin).num_days();
         }else{self.positions[column]=next;}
         self.error.clear();
     }
     fn label(&self,column:usize,position:i64)->String {
         if column!=0{return format!("{:02}",position.rem_euclid(if column==1{24}else{60}));}
         let Some(date)=Duration::try_days(position).and_then(|delta|self.origin.checked_add_signed(delta)) else{return String::new()};
-        let today=Local::now().date_naive();
+        let today=self.now.date();
         if date<today{return String::new();}
         match (date-today).num_days(){
             0=>crate::tr!("今天", "Today").into(),
@@ -127,7 +133,9 @@ impl ReminderPicker {
         let (save,b)=capsule(c,307.0,108.0,63.0,20.0,"task-reminder-save",Color32::from_rgb(10,132,255),Color32::from_rgb(35,150,255));
         b.centered_text(338.5,118.0,crate::tr!("完成", "Done"),10.0,W::Semibold,theme::WHITE,H::Center);
         if save.clicked(){
-            if self.repeat_note.as_deref().is_none_or(str::is_empty) && self.selected()<=Local::now().naive_local(){self.error=crate::tr!("请选择晚于当前的时间", "Choose a later time").into();}
+            // 基准取应用环境的 `now`（由 today+clock 派生），不用系统墙钟：
+            // 真实运行时两者一致，测试里 today 被 mock，用墙钟会让「明天」被判成过期。
+            if self.repeat_note.as_deref().is_none_or(str::is_empty) && self.selected()<=self.now{self.error=crate::tr!("请选择晚于当前的时间", "Choose a later time").into();}
             else{return Some(PickerAction::Save);}
         }
         None
@@ -139,7 +147,7 @@ mod tests {
     use super::*;
     #[test]
     fn wheels_wrap_time_and_cross_months_without_invalid_dates(){
-        let mut picker=ReminderPicker::new(Some("2028-02-28 23:59"));
+        let mut picker=ReminderPicker::new(Some("2028-02-28 23:59"),"2028-01-01","00:00:00");
         picker.adjust(0,1);picker.adjust(1,1);picker.adjust(2,1);
         assert_eq!(picker.due(),"2028-02-29 00:00");
         picker.adjust(0,1);assert_eq!(picker.due(),"2028-03-01 00:00");
@@ -147,7 +155,8 @@ mod tests {
     }
     #[test]
     fn date_wheel_stops_at_today_and_ignores_date_overflow(){
-        let mut picker=ReminderPicker::new(None);picker.adjust(0,-10000);
+        let today=Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let mut picker=ReminderPicker::new(None,&today,"00:00:00");picker.adjust(0,-10000);
         assert_eq!(picker.selected().date(),Local::now().date_naive());
         let due=picker.due();picker.adjust(0,i64::MAX);assert_eq!(picker.due(),due);
         assert_eq!(picker.label(0,picker.positions[0]),"今天");

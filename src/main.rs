@@ -276,6 +276,8 @@ impl Shell {
         #[cfg(all(windows, feature = "sdk-material"))]
         let material_debug = daozai::material::debug_requested();
         app.render_compat_running=running_compat;
+        // 7.5：启动滴答同步后台线程（网络请求不进入 UI 线程；程序退出即停）。
+        app.start_dida();
         #[cfg(feature="record")] let quota_demo=std::env::var("DAOZAI_QUOTA_DEMO").is_ok();
         #[cfg(not(feature="record"))] let quota_demo=false;
         diagnostics::startup("迁移配置");

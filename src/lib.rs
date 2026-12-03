@@ -49,6 +49,7 @@ pub mod mail_manage;
 mod mail_manage_ui;
 pub mod clipboard;
 pub mod side_dock;
+pub mod dida_sync;
 mod task_picker;
 pub mod model;
 pub mod locale;
