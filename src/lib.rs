@@ -100,6 +100,13 @@ pub mod composition;
 pub mod layered;
 #[cfg(windows)]
 pub mod system;
+/// Linux 的系统快照：音量、网络、锁定键。字段与 `system::Snapshot` 一致，
+/// 消费代码在 `main.rs` 里只写一份。
+#[cfg(not(windows))]
+pub mod system_linux;
+/// X11 输入形状（岛外点击穿透）与全局指针/锁定键查询。
+#[cfg(not(windows))]
+pub mod x11_surface;
 pub mod paint;
 pub mod shape;
 mod fluid;

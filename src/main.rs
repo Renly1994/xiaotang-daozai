@@ -54,13 +54,20 @@ struct Shell {
     oled_shift: (i32, i32),
     win_x: f32,
     sys: (Option<u8>, bool, PollClock),
-    /// Linux 的系统主输出音量（百分比、是否静音），与电量共用 5 秒采样节拍。
-    #[cfg(not(windows))]
-    volume_state: Option<(u32, bool)>,
+    /// 系统快照（音量/网络/锁定键）。Linux 与 Windows 同形，消费代码只写一份。
     #[cfg(windows)]
     system_state: daozai::system::Snapshot,
-    #[cfg(windows)]
+    #[cfg(not(windows))]
+    system_state: daozai::system_linux::Snapshot,
     system_ready: bool,
+    /// X11 顶层窗口的输入形状与全局指针（Windows 由分层窗口承担同样职责）。
+    #[cfg(not(windows))]
+    surface: Option<daozai::x11_surface::Surface>,
+    #[cfg(not(windows))]
+    surface_ready: bool,
+    /// 上一次向 WM 重申「常驻最上层」的时刻（dde-kwin 会丢掉映射前的请求）。
+    #[cfg(not(windows))]
+    above_at: PollClock,
     #[cfg(windows)]
     system_rx: std::sync::mpsc::Receiver<daozai::system::Observation>,
     fullscreen: Option<daozai::display_layout::Bounds>,
@@ -441,11 +448,17 @@ impl Shell {
             oled_shift: (0, 0),
             win_x: 0.0,
             sys: (None, false, PollClock::default()),
-            #[cfg(not(windows))]
-            volume_state: None,
             #[cfg(windows)]
             system_state,
-            #[cfg(windows)] system_ready:false,
+            #[cfg(not(windows))]
+            system_state: Default::default(),
+            system_ready:false,
+            #[cfg(not(windows))]
+            surface:None,
+            #[cfg(not(windows))]
+            surface_ready:false,
+            #[cfg(not(windows))]
+            above_at: PollClock::default(),
             #[cfg(windows)] system_rx,
             fullscreen:None,
             input_state:daozai::input::Monitor::new(initial_input),
@@ -569,20 +582,38 @@ impl Shell {
             let (b, c) = read_power();
             if self.app.settings.show_battery && self.sys.0.is_some() && self.sys.1!=c && self.app.settings.system_hud {self.app.alert(if c {"电源已连接"}else{"已切换电池供电"},b.map(|v|daozai::tr!("当前电量 {v}%", "Battery {v}%";)).unwrap_or_else(||daozai::tr!("桌面电源状态已更新", "Power status changed").into()),5,false);}
             if self.app.settings.show_battery && b.is_some_and(|v|v<=20) && !c && self.sys.0.is_some_and(|v|v>20) {self.app.alert("电量偏低",daozai::tr!("剩余 {}% · 请连接电源", "{}% left · Connect to power";b.unwrap()),5,true);}
-            // 系统音量也是慢变量，和电量搭同一班车，避免每帧 fork wpctl。
+            // 音量/网络/锁定键也是慢变量，和电量搭同一班车，避免每帧 fork 外部命令。
             #[cfg(not(windows))]
-            { self.volume_state=read_volume(); }
+            {
+                let new=daozai::system_linux::Snapshot::read();
+                // 切换输出设备时系统会恢复该设备的音量；等它稳定后再提示调节。
+                if new.audio_endpoint!=self.system_state.audio_endpoint {self.volume_quiet=PollClock::now();}
+                if self.system_ready && self.app.settings.system_hud {
+                    for (title,body) in new.changes(&self.system_state) {
+                        if title=="系统音量" && !self.volume_quiet.ready(Duration::from_millis(900)) { continue; }
+                        self.app.alert(title,body,5,false);
+                    }
+                }
+                self.system_state=new;
+                self.system_ready=true;
+            }
             self.sys = (b, c, PollClock::now());
         }
         let ppp = ctx.pixels_per_point();
+        #[cfg(windows)]
         let origin = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min).unwrap_or(Pos2::new(self.win_x, 0.0));
         #[cfg(windows)]
         let origin=self.native.as_ref().and_then(|w|w.logical_origin(ppp)).unwrap_or(origin);
+        #[cfg(windows)]
         let desktop_cursor=desktop_cursor();
-        // Linux 没有便宜的全局光标查询通道（每次 fork xdotool 太贵），
-        // 但 `cursor` 要的本来就是窗口内逻辑坐标，egui 的指针位置语义完全一致。
+        // 输入形状把岛外的透明区域摘掉后，egui 在那片区域收不到任何鼠标事件；
+        // 指针位置必须自己向 X 服务器要，否则「极简细条穿透」之后岛再也唤不回来。
         #[cfg(not(windows))]
-        let cursor=ctx.input(|i|i.pointer.hover_pos().or_else(||i.pointer.latest_pos()));
+        let desktop_cursor=self.surface.as_ref().and_then(|surface|surface.pointer());
+        #[cfg(not(windows))]
+        let cursor=desktop_cursor
+            .and_then(|(x,y)|self.surface.as_ref().and_then(|s|s.origin()).map(|(ox,oy)|Pos2::new((x-ox) as f32/ppp,(y-oy) as f32/ppp)))
+            .or_else(||ctx.input(|i|i.pointer.hover_pos()));
         #[cfg(windows)]
         let cursor=desktop_cursor.map(|(x,y)|Pos2::new(x as f32/ppp-origin.x,y as f32/ppp-origin.y));
         #[cfg(windows)]
@@ -610,10 +641,7 @@ impl Shell {
             date,
             battery: self.sys.0,
             charging: self.sys.1,
-            network: {
-                #[cfg(windows)] { Some(self.system_state.network) }
-                #[cfg(not(windows))] { None }
-            },
+            network: Some(self.system_state.network),
             cursor,
             desktop_cursor,
             primary_down:{
@@ -646,10 +674,7 @@ impl Shell {
                 #[cfg(not(windows))] {None}
             },
             media: self.media.lock().map(|m| m.clone()).unwrap_or_default(),
-            volume: {
-                #[cfg(windows)] { self.system_state.volume }
-                #[cfg(not(windows))] { self.volume_state }
-            },
+            volume: self.system_state.volume,
             bt: self.bt.clone(),
             bt_ready: self.bt_ready,
             receivers: self.receivers.clone(),
@@ -1178,6 +1203,47 @@ impl eframe::App for Shell {
                 }
             }
         }
+        // Windows 靠分层窗口把透明区域从命中测试里摘掉；X11 的对应物是 SHAPE 的
+        // ShapeInput：只影响事件投递，不影响绘制。不设的话整块 640×402 窗口都会
+        // 吃掉点击，岛下面什么都点不到。
+        #[cfg(not(windows))]
+        {
+            if !self.surface_ready {
+                self.surface_ready = true;
+                use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+                self.surface = _frame
+                    .window_handle()
+                    .ok()
+                    .and_then(|handle| match handle.as_raw() {
+                        RawWindowHandle::Xlib(x) => Some(x.window as u32),
+                        RawWindowHandle::Xcb(x) => Some(x.window.get()),
+                        _ => None,
+                    })
+                    .and_then(daozai::x11_surface::Surface::attach);
+            }
+            if let Some(surface) = self.surface.as_mut() {
+                // 每隔几秒重申一次置顶：WM 重启、切工作区、被别的置顶窗口抢过之后都能自愈。
+                if self.above_at.ready(Duration::from_secs(5)) {
+                    surface.stay_above();
+                    self.above_at = PollClock::now();
+                }
+                let mut areas: Vec<(f32, f32, f32, f32)> = Vec::new();
+                // 极简细条只感应悬停（靠全局光标），点击仍交给下层应用。
+                if !out.click_through {
+                    areas.push((out.hit.left(), out.hit.top(), out.hit.width(), out.hit.height()));
+                }
+                for extra in [out.notice_hit, out.file_drop_zone].into_iter().flatten() {
+                    areas.push((extra.left(), extra.top(), extra.width(), extra.height()));
+                }
+                let screen = ctx.screen_rect();
+                let rects = daozai::x11_surface::pixel_rects(
+                    &areas,
+                    ctx.pixels_per_point(),
+                    (screen.width(), screen.height()),
+                );
+                surface.set_input(&rects);
+            }
+        }
         #[cfg(all(windows, feature = "sdk-material"))]
         if let Some((material, window)) = self.material.as_mut().zip(self.native.as_mut()) {
             // 原生定位、裁剪及样式更新完毕后，再确认截图排除和采样位置。
@@ -1682,30 +1748,38 @@ fn read_power() -> (Option<u8>, bool) {
 fn read_power() -> (Option<u8>, bool) {
     use std::fs;
     use std::path::Path;
-    let root = Path::new("/sys/class/power_supply");
-    let Ok(entries) = fs::read_dir(root) else { return (None, true) };
+    // 目录顺序不确定，而 Mains 与 Battery 可能同时给出结论（插着电、电池却在放电），
+    // 谁最后读到谁生效会让电源提醒在「已连接 / 电池供电」之间反复跳。
+    // 所以先收齐再定论：有 Mains 就以它为准，没有才退回电池的充放电状态。
     let mut battery = None;
-    let mut ac = true;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let kind = fs::read_to_string(dir.join("type")).unwrap_or_default();
-        let kind = kind.trim();
-        if kind == "Battery" {
-            if let Ok(cap) = fs::read_to_string(dir.join("capacity")) {
-                if let Ok(pct) = cap.trim().parse::<u8>() {
-                    battery = Some(pct.min(100));
+    let mut mains = None;
+    let mut discharging = false;
+    if let Ok(entries) = fs::read_dir(Path::new("/sys/class/power_supply")) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let kind = fs::read_to_string(dir.join("type")).unwrap_or_default();
+            match kind.trim() {
+                // 多电池机器取第一块，避免另一块把结论改来改去。
+                "Battery" => {
+                    if battery.is_none() {
+                        battery = fs::read_to_string(dir.join("capacity")).ok().and_then(|cap| cap.trim().parse::<u8>().ok()).map(|pct| pct.min(100));
+                    }
+                    if fs::read_to_string(dir.join("status")).is_ok_and(|state| state.trim() == "Discharging") {
+                        discharging = true;
+                    }
                 }
-            }
-            // 无外接电源时，即便 BAT 状态为 Unknown 也按未接电处理。
-            if let Ok(state) = fs::read_to_string(dir.join("status")) {
-                if state.trim() == "Discharging" { ac = false; }
-            }
-        } else if kind == "Mains" {
-            if let Ok(online) = fs::read_to_string(dir.join("online")) {
-                ac = online.trim() == "1";
+                // 只有台式机的电源才叫 Mains；USB-C 供电的机器报 USB，同样算外接电源。
+                "Mains" | "USB" => {
+                    if let Ok(online) = fs::read_to_string(dir.join("online")) {
+                        mains = Some(mains.unwrap_or(false) || online.trim() == "1");
+                    }
+                }
+                _ => {}
             }
         }
     }
+    // 没有外接电源也没有电池（台式机）：按接通电源处理，不弹切换提醒。
+    let ac = mains.unwrap_or(!discharging);
     (battery, ac)
 }
 
@@ -1739,31 +1813,6 @@ fn play_alert_sound() {
 }
 
 /// 系统主输出音量：`wpctl` 是 PipeWire 官方命令行，deepin 25 默认安装。
-#[cfg(not(windows))]
-fn read_volume() -> Option<(u32, bool)> {
-    use std::process::Command;
-    let output = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    // 形如 `Volume: 0.16` 或 `Volume: 0.16 [MUTED]`。
-    let level = text
-        .split(':')
-        .nth(1)?
-        .split_whitespace()
-        .next()?
-        .parse::<f64>()
-        .ok()?;
-    Some((
-        (level.clamp(0.0, 1.0) * 100.0).round() as u32,
-        text.contains("[MUTED]"),
-    ))
-}
-
 #[cfg(not(windows))]
 fn set_system_volume(percent: u32) {
     use std::process::{Command, Stdio};
