@@ -10,7 +10,7 @@ impl Placement {
 }
 #[derive(Clone,Copy)]
 struct Area {rect:Rect,scale:f32}
-struct Fit {placement:Placement,scale:f32,minimum:Vec2}
+struct Fit {placement:Placement,minimum:Vec2}
 fn fit(saved:Placement,areas:&[Area],frame:Vec2)->Option<Fit>{
     if !saved.valid(){return None;}
     let position=Pos2::from(saved.position);
@@ -20,7 +20,7 @@ fn fit(saved:Placement,areas:&[Area],frame:Vec2)->Option<Fit>{
     let minimum=MIN_SIZE.min(available);let size=Vec2::from(saved.size).max(minimum).min(available);
     let limit=area.rect.max-(size+frame)*area.scale;
     let position=position.clamp(area.rect.min,limit.max(area.rect.min));
-    Some(Fit{placement:Placement{position:position.into(),size:size.into()},scale:area.scale,minimum})
+    Some(Fit{placement:Placement{position:position.into(),size:size.into()},minimum})
 }
 
 #[derive(Default)]
@@ -52,11 +52,10 @@ impl State {
         let Some(saved)=self.current.or(self.saved) else{return false;};let ppp=ctx.pixels_per_point();
         let frame=ctx.input(|i|i.viewport().outer_rect.zip(i.viewport().inner_rect).map(|(outer,inner)|(outer.size()-inner.size()).max(Vec2::ZERO))).unwrap_or(egui::vec2(16.0,40.0));
         let Some(fitted)=fit(saved,areas,frame)else{return false;};
-        // 命令按当前窗口倍率换算；恢复目标位于另一块屏幕时仍发送正确的物理尺寸。
-        let ratio=fitted.scale/ppp;
+        // 位置按移动前的倍率换算。窗口移到目标屏后，后续尺寸命令会按该屏的 DPI 换算逻辑尺寸。
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::from(fitted.placement.position)/ppp));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(fitted.minimum*ratio));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(fitted.placement.size)*ratio));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(fitted.minimum));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(fitted.placement.size)));
         ctx.request_repaint();true
     }
     pub(crate) fn observe(&mut self,ctx:&egui::Context){
@@ -109,7 +108,7 @@ mod tests {
     fn settings_window_restoration_fits_current_monitors_and_dpi(){
         let screens=[area(0.0,0.0,1920.0,1040.0,1.0),area(-2560.0,-400.0,2560.0,1400.0,1.5)];
         let saved=Placement{position:[-2200.0,-200.0],size:[900.0,600.0]};
-        let restored=fit(saved,&screens,egui::vec2(16.0,40.0)).unwrap();assert_eq!(restored.placement,saved);assert_eq!(restored.scale,1.5);
+        let restored=fit(saved,&screens,egui::vec2(16.0,40.0)).unwrap();assert_eq!(restored.placement,saved);
         let moved=fit(saved,&screens[..1],egui::vec2(16.0,40.0)).unwrap();assert_eq!(moved.placement.position,[0.0,0.0]);
         for scale in [1.0,1.25,1.5,2.0]{
             let screen=area(100.0,50.0,1366.0,700.0,scale);
@@ -120,14 +119,17 @@ mod tests {
         for size in [[f32::NAN,600.0],[900.0,-1.0]]{assert!(fit(Placement{size,..saved},&screens,Vec2::ZERO).is_none());}
     }
     #[test]
-    fn settings_window_commands_use_target_screen_scale_without_resizing_the_root(){
+    fn settings_window_moves_before_applying_logical_sizes_without_resizing_the_root(){
         let ctx=egui::Context::default();let id=egui::ViewportId::from_hash_of("settings-restore-test");
         let state=State{path:None,current:Some(Placement{position:[-2000.0,0.0],size:[900.0,600.0]}),..Default::default()};
         let raw=egui::RawInput{viewport_id:id,viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),..Default::default()})).collect(),..Default::default()};
         let output=ctx.run(raw,|ctx|assert!(state.restore_in(ctx,&[area(-2560.0,-400.0,2560.0,1400.0,1.5)])));
         let commands=&output.viewport_output[&id].commands;
-        assert!(commands.iter().any(|command|matches!(command,egui::ViewportCommand::InnerSize(size) if *size==egui::vec2(1350.0,900.0))));
-        assert!(commands.iter().any(|command|matches!(command,egui::ViewportCommand::OuterPosition(position) if *position==egui::pos2(-2000.0,0.0))));
+        assert!(matches!(commands.as_slice(), [
+            egui::ViewportCommand::OuterPosition(position),
+            egui::ViewportCommand::MinInnerSize(minimum),
+            egui::ViewportCommand::InnerSize(size),
+        ] if *position==egui::pos2(-2000.0,0.0) && *minimum==MIN_SIZE && *size==egui::vec2(900.0,600.0)));
         assert!(!output.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v|v.commands.iter().any(|command|matches!(command,egui::ViewportCommand::InnerSize(_)))));
     }
     #[test]
