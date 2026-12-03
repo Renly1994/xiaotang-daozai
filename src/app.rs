@@ -3661,15 +3661,21 @@ impl App {
 
     /// 设置页预览用的岛体底色：没有真实模糊，毛玻璃按较实的玻璃表现。
     pub(crate) fn preview_fill(&self)->Color32 {
+        let opacity=self.settings.island_opacity();
         match self.effective_skin() {
-            model::Skin::GlassDark=>{let (r,g,b)=glass::GROUND_DARK;Color32::from_rgba_unmultiplied(r,g,b,215)}
-            model::Skin::GlassLight=>{let [r,g,b]=glass::LIGHT_GROUND.map(|v|(v*255.0).round() as u8);Color32::from_rgba_unmultiplied(r,g,b,225)}
+            model::Skin::GlassDark=>{let (r,g,b)=glass::GROUND_DARK;paint::alpha(Color32::from_rgba_unmultiplied(r,g,b,215),opacity)}
+            model::Skin::GlassLight=>{let [r,g,b]=glass::LIGHT_GROUND.map(|v|(v*255.0).round() as u8);paint::alpha(Color32::from_rgba_unmultiplied(r,g,b,225),opacity)}
             _=>self.glass_fill(),
         }
     }
 
-    /// 岛体底色：经典为纯黑；奶油为暖白；毛玻璃按当前着色量叠加深色或浅色玻璃。
+    /// 岛体底色：经典为纯黑；奶油为暖白；毛玻璃按当前着色量叠加深色或浅色玻璃。按设置里的不透明度整体淡出。
     fn glass_fill(&self)->Color32 {
+        paint::alpha(self.base_glass_fill(),self.settings.island_opacity())
+    }
+
+    /// 未应用「透明度」设置的岛体底色。
+    fn base_glass_fill(&self)->Color32 {
         #[cfg(feature="sdk-js")]
         if let Some(skin)=self.plugins.active_skin().filter(|skin|matches!(skin.base,model::Skin::Classic|model::Skin::Cream)) {
             let [r,g,b]=skin.palette.paper;
@@ -3709,6 +3715,11 @@ impl App {
                 let p=map.apply(Pos2::new(x,y))-rect.min;
                 self.fluid.compose(p.x,p.y,rect.width(),rect.height(),expand)
             });
+            // 悬浮云的底色是逐顶点渐变，按同一份不透明度缩放每个顶点，避免出现「半透明的岛配实心底色」。
+            let opacity=self.settings.island_opacity();
+            if opacity<1.0 {
+                for vertex in &mut mesh.vertices {vertex.color=paint::alpha(vertex.color,opacity);}
+            }
             if self.dock()!=model::Dock::Top && !pill {
                 for vertex in &mut mesh.vertices {vertex.pos=map.apply(vertex.pos);}
             }

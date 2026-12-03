@@ -183,6 +183,7 @@ mod archive {
                 "dock" => Dock::ALL.iter().any(|dock| dock.key() == value),
                 "settings_theme" => matches!(value, "system" | "light" | "dark"),
                 "island_size" => value.parse::<u32>().is_ok(),
+                "island_opacity" => value.parse::<u32>().is_ok(),
                 "island_offset" => value.parse::<i32>().is_ok(),
                 "glass_blur" | "minimal" | "pet" => flag,
                 _ => false,

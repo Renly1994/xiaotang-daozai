@@ -1472,6 +1472,21 @@ fn island_size_slider(ui:&mut egui::Ui,value:&mut u32)->egui::Response {
     response
 }
 
+/// 岛体底色的不透明度滑块：拖动时先存草稿，松手才写回设置，避免每一帧都保存。
+fn island_opacity_slider(ui:&mut egui::Ui,value:&mut u32)->egui::Response {
+    let id=ui.make_persistent_id("island-opacity-draft");
+    let mut draft=ui.data(|d|d.get_temp::<u32>(id)).unwrap_or(*value);
+    let response=ui.add(egui::Slider::new(&mut draft,crate::model::ISLAND_OPACITY_MIN..=crate::model::ISLAND_OPACITY_MAX)
+        .step_by(crate::model::ISLAND_OPACITY_STEP as f64).suffix("%"));
+    if ui.input(|i|i.pointer.primary_down()) {
+        if response.changed(){ui.data_mut(|d|d.insert_temp(id,draft));}
+    }else{
+        *value=crate::model::island_opacity_value(draft);
+        ui.data_mut(|d|d.remove::<u32>(id));
+    }
+    response
+}
+
 pub(crate) fn settings_hint(ui:&mut egui::Ui,text:&str){
     let ctx=&ui.ctx().clone();
     ui.add(egui::Label::new(egui::RichText::new(text).size(11.5).color(settings_color(ctx,Color32::from_gray(170),Color32::from_gray(92)))).wrap());
@@ -2695,6 +2710,15 @@ impl App {
                                 }).response
                             });
                             settings_hint(ui,crate::tr!("只影响岛体，放大后文字和图标依旧清晰。", "Resize the island while keeping its text and icons sharp."));
+                            ui.separator();
+                            settings_control_row(ui,crate::tr!("透明度", "Opacity"),56.0,|ui|{
+                                ui.horizontal_wrapped(|ui|{
+                                    ui.spacing_mut().slider_width=(ui.available_width()-150.0).clamp(64.0,180.0);
+                                    island_opacity_slider(ui,&mut self.settings.island_opacity);
+                                    if ui.add_enabled(self.settings.island_opacity!=100,egui::Button::new(crate::tr!("恢复默认", "Reset"))).clicked(){self.settings.island_opacity=100;}
+                                }).response
+                            });
+                            settings_hint(ui,crate::tr!("只调岛体底色和毛玻璃的浓度，文字、图标和边框保持不透明；最低 10%。", "Adjusts the background and glass tint only; text, icons and the rim stay fully opaque."));
                         });
                         settings_label(ui,crate::tr!("岛体显示", "Island Display"));
                         settings_card(ui,|ui|{
