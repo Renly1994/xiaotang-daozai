@@ -188,7 +188,7 @@ Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系
 
 自动更新提示集中在启动时，稍晚查到的版本可在「关于」查看。需要反馈问题时，可以从设置、开始菜单或免安装包使用「收集岛仔诊断」，直接生成 ZIP 文件。
 
-**系统**：Windows 10／11 x64。默认使用 OpenGL，初始化失败时自动尝试 Direct3D 12。Windows 11 已进行本机实测，Windows 10、不同显卡及多屏组合仍需更多反馈。暂不提供 macOS、Linux 或 ARM64 成品包。
+**系统**：Windows 10／11 x64。默认使用 OpenGL，初始化失败时自动尝试 Direct3D 12。Windows 11 已进行本机实测，Windows 10、不同显卡及多屏组合仍需更多反馈。Linux 版已能用同一份代码编译运行（deepin 25 / X11 实测），安装包用 `scripts/package-linux.sh` 自行构建，功能对照与已知缺口见 [Linux 说明](docs/LINUX.md)。暂不提供 macOS 与 ARM64 成品包。
 
 当前程序未做商业代码签名，Windows 可能提示未知发布者；请核对仓库来源与文件校验值。更多操作见 [使用指南](docs/USAGE.md)。
 
