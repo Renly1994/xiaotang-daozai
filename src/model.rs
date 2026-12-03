@@ -319,6 +319,38 @@ impl From<bool> for AutostartState {
     }
 }
 
+/// 岛上歌词激活时可逐项隐藏的常驻图标：`(名称, 对应槽位)`，顺序即音乐页开关顺序。
+/// 与 `island_lyrics_hide` 的 Vec 下标一一对应（额度占三个环形槽位）。
+pub const LYRIC_HIDE_ICONS: [(&str, &[usize]); 8] = [
+    ("时钟", &[crate::bar_layout::CLOCK]),
+    ("电池", &[crate::bar_layout::BATTERY]),
+    ("额度", &[crate::bar_layout::QUOTA, crate::bar_layout::QUOTA + 1, crate::bar_layout::QUOTA + 2]),
+    ("天气", &[crate::bar_layout::WEATHER]),
+    ("音乐", &[crate::bar_layout::MUSIC]),
+    ("番茄", &[crate::bar_layout::FOCUS]),
+    ("通知", &[crate::bar_layout::BELL]),
+    ("宠物", &[crate::bar_layout::PET]),
+];
+
+/// 岛上歌词胶囊的排列中代表歌词条本身的位置；其余值对应 `LYRIC_ORDER_ICONS` 的槽位。
+pub const LYRIC_ORDER_LYRIC: usize = 99;
+/// 可以单独排列的常驻图标（与 `LYRIC_HIDE_ICONS` 一一对应，额度算一项）。
+pub const LYRIC_ORDER_ICONS: [usize; 8] = [
+    crate::bar_layout::CLOCK,
+    crate::bar_layout::BATTERY,
+    crate::bar_layout::QUOTA,
+    crate::bar_layout::WEATHER,
+    crate::bar_layout::MUSIC,
+    crate::bar_layout::FOCUS,
+    crate::bar_layout::BELL,
+    crate::bar_layout::PET,
+];
+pub fn valid_lyric_order(order: &[usize]) -> bool {
+    order.len() == LYRIC_ORDER_ICONS.len() + 1
+        && order.contains(&LYRIC_ORDER_LYRIC)
+        && LYRIC_ORDER_ICONS.iter().all(|slot| order.iter().filter(|value| *value == slot).count() == 1)
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub display_id: String,
@@ -394,6 +426,12 @@ pub struct Settings {
     pub island_lyrics:bool,
     pub island_lyric_style:bool,
     pub expanded_lyric_style:bool,
+    /// 岛上歌词激活时逐图标是否隐藏（顺序与音乐页开关一致，见 `LYRIC_HIDE_ICONS`；
+    /// 默认全 true = 激活时全部隐藏的现行为）。
+    pub island_lyrics_hide: Vec<bool>,
+    /// 歌词胶囊上各部分的从左到右排列（含 `LYRIC_ORDER_LYRIC` 与 `LYRIC_ORDER_ICONS`；
+    /// 空 = 歌词在左，图标按 `resident_order` 跟随）。
+    pub island_lyrics_order: Vec<usize>,
     pub lyric_delay_ms:i32,
     pub hide_fullscreen: bool,
     pub exclude_from_capture: bool,
@@ -443,7 +481,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true], hidden_settings_pages: [false; 11], page_order: [0,1,2,3,4,5,6,7,8,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true], hidden_settings_pages: [false; 11], page_order: [0,1,2,3,4,5,6,7,8,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, island_lyrics_hide: vec![true; LYRIC_HIDE_ICONS.len()], island_lyrics_order: Vec::new(), island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
     }
 }
 
@@ -517,6 +555,11 @@ impl Settings {
                 "avoid_browsers" => s.avoid_browsers = v != "0",
                 "avoid_apps" => s.avoid_apps = serde_json::from_str(&v).unwrap_or_default(),
                 "resident_order" => s.resident_order = crate::bar_layout::ResidentItem::parse_order(&v),
+                "island_lyrics_order" => {
+                    if let Ok(order)=v.split(',').map(str::parse::<usize>).collect::<Result<Vec<_>,_>>() {
+                        if valid_lyric_order(&order){s.island_lyrics_order=order;}
+                    }
+                }
                 "show_page_shortcuts" => s.show_page_shortcuts = v == "1",
                 "hide_page_arrows" => s.hide_page_arrows = v == "1",
                 "page_order" => {
@@ -593,6 +636,11 @@ impl Settings {
                 "island_lyrics" => s.island_lyrics=v=="1",
                 "island_lyric_style" => s.island_lyric_style=v=="1",
                 "expanded_lyric_style" => s.expanded_lyric_style=v=="1",
+                "island_lyrics_hide" => {
+                    let mut hide: Vec<bool> = serde_json::from_str(&v).unwrap_or_default();
+                    hide.resize(LYRIC_HIDE_ICONS.len(), true);
+                    s.island_lyrics_hide = hide;
+                }
                 "lyric_delay_ms" => s.lyric_delay_ms=v.parse::<i32>().unwrap_or(-350).clamp(-5000,5000),
                 "hide_fullscreen" => s.hide_fullscreen = v != "0",
                 "exclude_from_capture" => s.exclude_from_capture = v == "1",
@@ -708,6 +756,8 @@ impl Settings {
                 ("island_lyrics".into(),(self.island_lyrics as u8).to_string()),
                 ("island_lyric_style".into(),(self.island_lyric_style as u8).to_string()),
                 ("expanded_lyric_style".into(),(self.expanded_lyric_style as u8).to_string()),
+                ("island_lyrics_hide".into(),serde_json::to_string(&self.island_lyrics_hide).unwrap_or_default()),
+                ("island_lyrics_order".into(),self.island_lyrics_order.iter().map(usize::to_string).collect::<Vec<_>>().join(",")),
                 ("lyric_delay_ms".into(),self.lyric_delay_ms.to_string()),
                 ("hide_fullscreen".into(), (self.hide_fullscreen as u8).to_string()),
                 ("exclude_from_capture".into(), (self.exclude_from_capture as u8).to_string()),
@@ -1262,6 +1312,38 @@ mod tests {
         assert!(legacy_disabled);
         assert!(enabled.exclude_from_capture && !enabled.hide_fullscreen);
         assert!(!disabled.exclude_from_capture && !disabled.hide_fullscreen);
+    }
+
+    #[test]
+    fn island_lyrics_order_round_trips_and_rejects_incomplete_lists() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("daozai-lyrics-order-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.txt");
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+        let mut order = vec![LYRIC_ORDER_LYRIC];
+        order.extend(LYRIC_ORDER_ICONS);
+        let mut settings = Settings::default();
+        settings.island_lyrics_order = order.clone();
+        settings.save();
+        let loaded = Settings::load();
+        fs::write(&path, b"island_lyrics_order=99,0,1\n").unwrap();
+        let incomplete = Settings::load();
+        match previous {
+            Some(previous) => std::env::set_var("DAOZAI_DATA_DIR", previous),
+            None => std::env::remove_var("DAOZAI_DATA_DIR"),
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(loaded.island_lyrics_order, order, "保存后应恢复完整的歌词排列");
+        assert!(valid_lyric_order(&order));
+        assert!(!valid_lyric_order(&[LYRIC_ORDER_LYRIC, crate::bar_layout::CLOCK]));
+        assert!(!valid_lyric_order(&[LYRIC_ORDER_LYRIC, crate::bar_layout::CLOCK, crate::bar_layout::CLOCK]));
+        assert!(incomplete.island_lyrics_order.is_empty(), "缺项或重复的排列应回退到默认");
+        assert!(Settings::default().island_lyrics_order.is_empty(), "默认排列由常驻顺序推导");
     }
 
     #[test]
