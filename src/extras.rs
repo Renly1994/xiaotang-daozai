@@ -362,6 +362,21 @@ impl App {
         if self.notice.as_ref().is_some_and(|a|a.health()==Some(kind)){self.notice=None;}
         if self.hud_notice.as_ref().is_some_and(|a|a.health()==Some(kind)){self.hud_notice=None;}
     }
+    /// 点右侧常驻图标：喝水直接记一杯，久坐只重新计时。
+    /// 横幅上的「知道了」仍然只确认不记录，两种语义分开保留。
+    pub(crate) fn acknowledge_health_badge(&mut self,kind:HealthReminder) {
+        match kind {
+            HealthReminder::Water=>self.drink_water(),
+            HealthReminder::Sit=>self.confirm_health_reminder(kind),
+        }
+    }
+    /// 常驻图标的悬停提示：两种提醒点击后的结果不同。
+    pub(crate) fn health_badge_hint(&self,kind:HealthReminder)->String {
+        match kind {
+            HealthReminder::Water=>crate::tr!("{} · 点击记录 {} ml", "{} · Click to log {} mL";kind.label(),self.settings.serving_ml),
+            HealthReminder::Sit=>crate::tr!("{} · 点击确认，重新计时", "{} · Click to acknowledge and reset";kind.label()),
+        }
+    }
     pub(crate) fn phase_secs(&self, phase: Phase) -> f32 {
         (match phase {
             Phase::Focus => self.settings.focus_minutes,

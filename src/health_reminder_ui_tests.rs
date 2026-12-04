@@ -36,10 +36,10 @@ fn health_reminders_wait_without_repeating_or_advancing_timers(){
 }
 
 #[test]
-fn health_badges_confirm_independently_and_do_not_record_water(){
+fn health_badges_log_water_and_confirm_sit_independently(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=due();
     click_badge(&mut h,"water");
-    assert_eq!(h.app.water.drunk_ml,0,"点击常驻只确认，不记录喝水量");
+    assert_eq!(h.app.water.drunk_ml,250,"点击喝水常驻等同横幅的「喝一口」");
     assert!((h.app.last_reminder-h.t).abs()<0.1);
     h.hover(H::local(280.0,80.0),1.0);
     click_badge(&mut h,"sit");
