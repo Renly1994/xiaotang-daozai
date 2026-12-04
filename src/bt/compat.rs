@@ -13,6 +13,7 @@ const BUILTIN: &[u8] = include_bytes!("../../assets/builtin-usb-receivers.json")
 pub(super) enum BatteryProtocol {
     CompX,
     CompXKeyboard,
+    BloodyEs,
     InphicIn10,
     LogitechHidpp20,
     EndgameXm2we,
@@ -126,6 +127,7 @@ impl ReceiverTable {
             }
             let battery_protocol = match receiver.battery_protocol.as_deref() {
                 Some("compx") => Some(BatteryProtocol::CompX),
+                Some("bloody-es") => Some(BatteryProtocol::BloodyEs),
                 Some("compx-keyboard") => Some(BatteryProtocol::CompXKeyboard),
                 Some("inphic-in10") => Some(BatteryProtocol::InphicIn10),
                 Some("logitech-hidpp-2") => Some(BatteryProtocol::LogitechHidpp20),

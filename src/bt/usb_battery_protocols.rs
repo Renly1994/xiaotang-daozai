@@ -6,6 +6,7 @@
 //!
 //! 完整许可声明见 THIRD_PARTY_NOTICES.txt。
 
+mod bloody_es;
 mod compx_keyboard;
 mod feature_mice;
 mod hyperx;
@@ -33,6 +34,7 @@ pub(super) fn read(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Opt
         BatteryProtocol::CompX => {
             read_vendor_collection(instance, 0xff02, COMPX_REPORT_LEN, read_compx)
         }
+        BatteryProtocol::BloodyEs => bloody_es::read(instance),
         BatteryProtocol::CompXKeyboard => compx_keyboard::read(instance),
         BatteryProtocol::InphicIn10 => inphic::read_in10(instance),
         BatteryProtocol::LogitechHidpp20 => {
