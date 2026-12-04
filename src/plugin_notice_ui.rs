@@ -576,7 +576,7 @@ mod tests {
         let mut app = App::new(&ctx, Default::default());
         app.settings.notifications = true;
         let source = "sdk:yzq.codextask";
-        let thread = "01a23c1a-2f9f-7131-887c-b1cce949d643";
+        let thread = "01900000-0000-7000-8000-000000000001";
         let mut card = notice(source, "codex-done");
         card.session = None;
         card.codex_thread_id = Some(thread.into());
@@ -600,7 +600,7 @@ mod tests {
         app.settings.notifications = true;
         app.settings.notification_preview = true;
         let source = "sdk:yzq.codextask";
-        let thread = "01a23c1a-2f9f-7131-887c-b1cce949d643";
+        let thread = "01900000-0000-7000-8000-000000000001";
         let mut card = notice(source, "codex-banner");
         card.title = Some("Codex 任务完成".into());
         card.session = None;
