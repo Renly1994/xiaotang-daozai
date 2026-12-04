@@ -6,6 +6,52 @@ const ID: &str = "example.sticky-notes";
 const TODAY: &str = "2026-11-23";
 const MANIFEST: &str = include_str!("examples/sticky-notes/plugin.json");
 
+#[cfg(windows)]
+#[test]
+fn codex_notice_support_is_advertised_to_notice_scripts() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("main.js"), r#"function refresh(input) {
+        if (input.supports_codex_notice !== true) throw new Error('Missing host support flag');
+        return {status:{state:'idle',label:'probe'},notice:{id:'probe',title:'probe',
+            codexThreadId:'01900000-0000-7000-8000-000000000001'}};
+    }"#)?;
+    let package = Package::read(&fixture.manifest)?;
+    let output = package.render(&Values::new(), &Value::Null, TODAY)?;
+    assert_eq!(output.notice.unwrap().codex_thread_id.as_deref(), Some("01900000-0000-7000-8000-000000000001"));
+    Ok(())
+}
+
+#[test]
+fn codex_notice_validates_thread_ids_and_keeps_legacy_notices() -> Result<()> {
+    let legacy: ScriptNotice = serde_json::from_value(json!({"id":"done","title":"已完成"}))?;
+    assert!(legacy.valid());
+    for thread in ["01900000-0000-7000-8000-000000000001", "thr_example_123"] {
+        let notice: ScriptNotice = serde_json::from_value(json!({"id":"done","title":"已完成","codexThreadId":thread}))?;
+        assert!(notice.valid());
+    }
+    for thread in ["", "../auth.json", "https://example.com", "codex://threads/abc", "abc\" --command"] {
+        let notice: ScriptNotice = serde_json::from_value(json!({"id":"done","title":"已完成","codexThreadId":thread}))?;
+        assert!(!notice.valid(), "{thread}");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn codex_notice_keeps_its_thread_when_queued_for_display() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut host = fixture.host()?;
+    host.interactions.notices.insert(ID.into(), serde_json::from_value(json!({
+        "id":"codex-done", "title":"Codex 任务完成",
+        "codexThreadId":"01900000-0000-7000-8000-000000000001"
+    }))?);
+    let events = host.take_script_notices(true, 0);
+    assert!(matches!(&events[..], [crate::plugin_notice::Event::Completed(notice)]
+        if notice.codex_thread_id.as_deref() == Some("01900000-0000-7000-8000-000000000001")
+            && notice.source == format!("sdk:{ID}") && notice.session.is_none()));
+    Ok(())
+}
+
 struct Fixture {
     root: PathBuf,
     manifest: PathBuf,

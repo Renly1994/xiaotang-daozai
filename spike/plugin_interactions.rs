@@ -153,11 +153,14 @@ pub(super) struct ScriptNotice {
     id: String,
     title: String,
     body: Option<String>,
+    #[serde(default, rename = "codexThreadId")]
+    codex_thread_id: Option<String>,
 }
 
 impl ScriptNotice {
     pub(super) fn valid(&self) -> bool {
         valid_text(&self.id, 128)
+            && self.codex_thread_id.as_deref().is_none_or(super::super::codex_tasks::valid_thread)
             && valid_text(&self.title, 40)
             && self.body.as_deref().is_none_or(|body| {
                 body.chars().count() <= 120 && body.chars().all(|ch| ch == '\n' || !ch.is_control())
@@ -966,6 +969,7 @@ impl LocalPlugins {
                     name,
                     id: notice.id,
                     session: None,
+                    codex_thread_id: notice.codex_thread_id,
                     markdown: notice.body.unwrap_or_default(),
                     title: Some(notice.title),
                     action_label: None,
