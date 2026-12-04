@@ -3531,8 +3531,9 @@ impl App {
             if cy< -slot || cy>height+slot {continue;}
             kind.icon(&inner,x,cy,0.8);
             inner.circle(x+10.0,cy-9.0,2.6,Color32::from_rgb(255,59,48));
-            let button=crate::quota_ui::bar_tooltip(inner.hit(0.0,cy-slot/2.0,UNREAD_W,slot,kind.id().to_string()),crate::tr!("{} · 点击确认，重新计时", "{} · Click to acknowledge and reset";kind.label()));
-            if button.clicked(){self.confirm_health_reminder(kind);}
+            let hint=self.health_badge_hint(kind);
+            let button=crate::quota_ui::bar_tooltip(inner.hit(0.0,cy-slot/2.0,UNREAD_W,slot,kind.id().to_string()),hint);
+            if button.clicked(){self.acknowledge_health_badge(kind);}
         }
         if max_scroll>0.0 {
             // 还有没露出的图标：上下边缘各一条淡淡的指示。
@@ -3579,7 +3580,8 @@ impl App {
             let start=if k==0{0.0}else{(if horizontal{x}else{y})-step/2.0};
             let end=if k+1==icons{length}else{(if horizontal{x}else{y})+step/2.0};
             let button=if horizontal{c.hit(start,0.0,end-start,BAR_H,kind.id().to_string())}else{c.hit(0.0,start,32.0,end-start,kind.id().to_string())};
-            if crate::quota_ui::bar_tooltip(button,crate::tr!("{} · 点击确认，重新计时", "{} · Click to acknowledge and reset";kind.label())).clicked(){self.confirm_health_reminder(kind);}
+            let hint=self.health_badge_hint(kind);
+            if crate::quota_ui::bar_tooltip(button,hint).clicked(){self.acknowledge_health_badge(kind);}
         }
     }
     /// 展开面板，让旁边的未读胶囊露出来。
