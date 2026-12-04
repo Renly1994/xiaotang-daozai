@@ -58,7 +58,8 @@ fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
     match protocol {
         CompXKeyboard => Some(DeviceKind::Keyboard),
         Haute4ds => Some(DeviceKind::Gamepad),
-        InphicIn10 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax => {
+        InphicIn10 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax
+        | BloodyEs => {
             Some(DeviceKind::Mouse)
         }
         HyperXCloudIiCore | HyperXCloudIiiS | HyperXCloudAlpha2 | SteelSeriesNova7 | SteelSeriesNovaElite => {
