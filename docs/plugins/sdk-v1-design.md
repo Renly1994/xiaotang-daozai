@@ -616,6 +616,8 @@ function refresh({settings}) {
   - 插件启用时取当前快照，前台输入状态或锁定灯变化后自动刷新，连续变化合并成最新值。单独展示输入状态时无需定时器，可搭配 `island.pinned` 常驻。同时声明外部数据源的插件随原有取数节奏读取最新快照。
   - `--plugin-test` 的模拟 JSON 可给出顶层 `inputState` 字段，例如 `{"inputState":{"capsLock":false,"numLock":true,"scrollLock":false,"language":"zh-CN","mode":"alphanumeric","method":"微软拼音"}}`。未提供模拟值时按尚未采样处理。
 - **数字键切页**。独立状态页同时声明 `event`、`navigation.goto`、`events: ["keyboard.key"]` 和 `keyboardKeys: ["1","2"]`。用户点击插件页标题旁的「键盘切页」，岛仔获得焦点后才发送声明过的单个数字 `event:{name,id,at,key}`。收起、失焦、编辑输入、锁屏或按 Esc 时退出。事件可返回 `{goto:"music"}`，只跳到已开启的内置页面。页面键与 `navigation.shortcuts` 一致。
+- **全局快捷键读取选区（Windows）**。独立状态页同时声明 `event`、`selection.read` 和 `events: ["selection.triggered"]`。用户在该插件的「插件授权」里主动开启并选择快捷键后，宿主才向 Windows 注册该组合。同一时间仅允许授权一个插件。插件关闭、岛仔锁屏或因全屏而隐藏时暂停注册，撤销授权、卸载和更新后需重新授权。
+- 按下快捷键时，宿主尝试通过 Windows UI Automation 读取同一前台应用中的单个非空选区（最多 512 个 UTF-16 代码单元）。读取成功时，只有获授权的插件收到一次 `event:{name:"selection.triggered",at,text}`。密码字段、焦点变化、不支持的控件和超时均无事件。此接口只通过 UI Automation 读取，保留原焦点和剪贴板内容；展示和复制可使用现有状态页交互。当前接口不包含将选中文字作为参数发送到网络的能力。
 - **拖放并另存**。Windows 的独立状态页或纯常驻插件声明 `file.drop` 和 `fileDrop: {extensions:["xml","srt","csv"]}`。用户把文件放到展开的插件页，宿主将本次文本文件交给 `fileDrop({files,settings})`。每项为 `{name,text}`，不含文件路径。输入最多 8 项，单文件 128 KiB，合计 512 KiB，仅 UTF-8。返回 `{files:[{source:0,text,extension:"xml"}]}`，`source` 按输入从 0 编号。每个输入最多对应一个输出，省略 `extension` 沿用源扩展名。用户确认保存后，岛仔在源文件旁创建新文件，遇到重名自动加入序号。
 - **Codex 任务**。 Windows 的独立状态页或纯常驻插件声明 `codex.tasks`，向用户申请本机任务状态。接入 Hook、读取快照和点击回到会话见 [Codex 任务插件](codex-tasks.md)。
 - **DeepSeek Harness**。通过本机通知来源接入，支持完成提醒、状态卡、审批和答题。[DeepSeek Harness 接入说明](deepseek-harness.md)

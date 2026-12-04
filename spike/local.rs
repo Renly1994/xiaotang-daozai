@@ -9,6 +9,9 @@ mod device_use;
 pub(crate) mod plugin_file_drop;
 #[path = "plugin_keyboard.rs"]
 pub(crate) mod plugin_keyboard;
+#[cfg(windows)]
+#[path = "plugin_selection.rs"]
+mod plugin_selection;
 #[path = "appearance_assets.rs"]
 pub(crate) mod appearance_assets;
 #[path = "pet_body.rs"]
@@ -283,6 +286,9 @@ struct Record {
     codex_tasks_granted: bool,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection_shortcut: Option<plugin_selection::Shortcut>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     source_refresh_seconds: Option<u32>,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "is_false")]
@@ -486,6 +492,7 @@ impl Manifest {
 
     fn has_settings_content(&self) -> bool {
         self.has_settings() || self.settings_info.is_some() || self.has_surface(Surface::IslandPinned)
+            || self.has_capability("selection.read")
     }
 
     fn decode(contents: &str) -> Result<Self> {
@@ -648,6 +655,12 @@ impl Manifest {
             || m.keyboard_keys.as_deref().is_some_and(|keys| m.owner != "status" || !plugin_keyboard::valid_keys(keys))
         {
             return Err(fail("键盘切页仅适用于状态页，须同时声明 keyboard.key、navigation.goto 和不重复的数字键"));
+        }
+        let selection = m.events.as_ref().is_some_and(|events| events.contains(&EventName::SelectionTriggered));
+        if selection != m.has_capability("selection.read")
+            || selection && (!cfg!(windows) || m.owner != "status")
+        {
+            return Err(fail("划词读取需要 Windows 独立状态页，并同时声明 selection.read 和 selection.triggered"));
         }
         if (m.has_capability("codex.tasks") || m.has_capability("file.drop")) && (!cfg!(windows) || m.owner != "status") {
             return Err(fail("Codex 任务与文件拖放需要 Windows 独立状态页"));
@@ -1432,6 +1445,8 @@ pub struct LocalPlugins {
     status: BTreeMap<String, std::result::Result<(u64, PluginStatus), StatusHealth>>,
     interactions: InteractionState,
     keyboard_jump: Option<(String, usize)>,
+    #[cfg(windows)]
+    selection: plugin_selection::Session,
     input_state: Option<crate::input::PluginInputState>,
     #[cfg(windows)]
     device_use: device_use::Monitor,
@@ -1488,6 +1503,8 @@ impl LocalPlugins {
             status: BTreeMap::new(),
             interactions: InteractionState::default(),
             keyboard_jump: None,
+            #[cfg(windows)]
+            selection: Default::default(),
             input_state: None,
             #[cfg(windows)]
             device_use: Default::default(),
@@ -1804,6 +1821,8 @@ impl LocalPlugins {
             #[cfg(windows)]
             codex_tasks_granted: false,
             #[cfg(windows)]
+            selection_shortcut: None,
+            #[cfg(windows)]
             source_refresh_seconds: None,
             #[cfg(windows)]
             market_revoked: false,
@@ -1990,6 +2009,52 @@ impl LocalPlugins {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn set_selection_shortcut(&mut self, id: &str, shortcut: Option<plugin_selection::Shortcut>) -> Result<()> {
+        let mut record = self.installed(id)?;
+        if !record.package.as_ref().unwrap().manifest.has_capability("selection.read") {
+            return Err(fail("此插件未声明划词读取能力"));
+        }
+        if shortcut.is_some() && self.records.iter().any(|(owner, other)| {
+            owner != id && other.selection_shortcut.is_some()
+        }) {
+            return Err(fail(crate::tr!("请先撤销另一个插件的划词授权", "Revoke selection access for the other plugin first")));
+        }
+        if record.selection_shortcut != shortcut {
+            record.selection_shortcut = shortcut;
+            self.put(id, record)?;
+            self.forget_view(id);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn selection_owner(&self) -> Option<(String, plugin_selection::Shortcut)> {
+        self.records.iter().find_map(|(id, record)| {
+            let shortcut = record.selection_shortcut?;
+            (record.enabled && !record.market_revoked && record.owner_on(false, false, false)
+                && record.subscribes_to(EventName::SelectionTriggered)).then(|| (id.clone(), shortcut))
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn poll_selection(&mut self, ctx: &eframe::egui::Context, visible: bool) {
+        let owner = visible.then(|| self.selection_owner()).flatten();
+        self.interactions.discard_selections(owner.as_ref().map(|(id, _)| id.as_str()));
+        if let Some((id, started, text)) = self.selection.poll(ctx, owner) {
+            self.deliver_selection(id, started, text);
+        }
+    }
+
+    #[cfg(windows)]
+    fn deliver_selection(&mut self, id: String, started: Instant, text: String) {
+        if started.elapsed() < plugin_selection::MAX_AGE
+            && self.selection_owner().is_some_and(|(owner, _)| owner == id)
+        {
+            self.interactions.queue_selection(id, started, text);
+        }
+    }
+
     pub(crate) fn set_input_state(&mut self, state: crate::input::PluginInputState) {
         if self.input_state.as_ref() == Some(&state) {
             return;
@@ -2041,6 +2106,7 @@ impl LocalPlugins {
             {
                 r.device_use_granted = false;
                 r.codex_tasks_granted = false;
+                r.selection_shortcut = None;
             }
             r.status_page_disabled = false;
             r.status_page_settings_hidden = false;
@@ -2395,6 +2461,10 @@ impl LocalPlugins {
             #[cfg(not(windows))]
             let settings_refresh = false;
             let call = if settings_refresh { Call::Refresh } else { self.interactions.pop_call(&id) };
+            #[cfg(windows)]
+            if matches!(&call, Call::Selection { started, .. } if started.elapsed() >= plugin_selection::MAX_AGE) {
+                continue;
+            }
             let pinned_entry = call.pinned_entry(self.interactions.entry_for(&id)).cloned();
             let worker_entry = pinned_entry.clone();
             let is_action = matches!(&call, Call::Action { .. } | Call::Interaction { .. });
@@ -2463,6 +2533,11 @@ impl LocalPlugins {
                 };
                 if worker_cancelled.load(Ordering::Acquire) {
                     return Err("读取已取消".into());
+                }
+                #[cfg(windows)]
+                if matches!(&call, Call::Selection { started, .. } if started.elapsed() >= plugin_selection::MAX_AGE) {
+                    worker_cancelled.store(true, Ordering::Release);
+                    return Err("划词事件已过期".into());
                 }
                 let package = r.package.as_ref().unwrap();
                 if matches!(&call, Call::Refresh)

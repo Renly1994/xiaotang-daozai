@@ -53,6 +53,8 @@ pub(super) enum EventName {
     DeviceUse,
     #[serde(rename = "keyboard.key")]
     KeyboardKey,
+    #[serde(rename = "selection.triggered")]
+    SelectionTriggered,
 }
 
 #[derive(Clone, Serialize)]
@@ -101,6 +103,8 @@ pub(super) enum Call {
     Interaction { id: String, form: Values, outcome: InteractionOutcome, entry: Option<PinnedEntry> },
     Event(FocusFinished),
     HostEvent(EventName, Value),
+    #[cfg(windows)]
+    Selection { started: std::time::Instant, text: String },
 }
 
 impl Call {
@@ -141,6 +145,13 @@ impl Call {
             Self::HostEvent(name, mut event) => {
                 event["name"] = json!(name);
                 input["event"] = event;
+                "JSON.stringify(event(__input))"
+            }
+            #[cfg(windows)]
+            Self::Selection { text, .. } => {
+                input["event"] = json!({
+                    "name": EventName::SelectionTriggered, "at": chrono::Utc::now().timestamp(), "text": text,
+                });
                 "JSON.stringify(event(__input))"
             }
         }
@@ -256,6 +267,25 @@ impl InteractionState {
 
     pub(super) fn has_call(&self, id: &str) -> bool {
         self.calls.contains_key(id)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn queue_selection(&mut self, id: String, started: std::time::Instant, text: String) {
+        let queue = self.calls.entry(id).or_default();
+        queue.retain(|call| !matches!(call, Call::Selection { .. }));
+        queue.push_back(Call::Selection { started, text });
+    }
+
+    #[cfg(windows)]
+    pub(super) fn discard_selections(&mut self, active: Option<&str>) {
+        self.calls.retain(|id, queue| {
+            queue.retain(|call| match call {
+                Call::Selection { started, .. } => active == Some(id.as_str())
+                    && started.elapsed() < super::plugin_selection::MAX_AGE,
+                _ => true,
+            });
+            !queue.is_empty()
+        });
     }
 
     pub(super) fn pop_call(&mut self, id: &str) -> Call {
@@ -501,6 +531,9 @@ impl LocalPlugins {
     }
 
     pub(super) fn queue_host_event(&mut self, id: &str, name: EventName, event: Value) -> bool {
+        if name == EventName::SelectionTriggered {
+            return false;
+        }
         if !self.records.get(id).is_some_and(|record| record.enabled && record.subscribes_to(name)) {
             return false;
         }
