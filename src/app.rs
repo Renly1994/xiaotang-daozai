@@ -2569,6 +2569,8 @@ impl App {
         }
         let mut cmds = Vec::new();
 
+        #[cfg(all(windows, feature="sdk-js"))]
+        self.plugins.poll_selection(&ctx, !env.recording && !env.screen_locked && !env.fullscreen_hidden);
         self.tick(env, dt, elapsed);
         #[cfg(all(windows, feature="sdk-js"))]
         self.tick_codex_live(&ctx, env);

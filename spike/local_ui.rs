@@ -2489,6 +2489,8 @@ impl LocalPlugins {
         let device_use = manifest.declares_device_use().then(|| self.device_use_granted(id));
         #[cfg(windows)]
         let codex_tasks = manifest.has_capability("codex.tasks").then(|| self.codex_tasks_granted(id));
+        #[cfg(windows)]
+        let selection = manifest.has_capability("selection.read").then_some(record.selection_shortcut);
         let standalone = standalone_settings_page(manifest);
         let grouped = id == "daozai.days" || standalone;
         let mut sections = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -2579,7 +2581,7 @@ impl LocalPlugins {
             self.open_source_dialog(ui, id);
         }
         #[cfg(windows)]
-        if device_use.is_some() || codex_tasks.is_some() {
+        if device_use.is_some() || codex_tasks.is_some() || selection.is_some() {
             settings_label(ui, crate::tr!("插件授权", "Plugin permissions"));
             settings_card(ui, |ui| {
                 if let Some(granted) = device_use {
@@ -2600,6 +2602,10 @@ impl LocalPlugins {
                             self.notice = error.to_string();
                         }
                     }
+                }
+                if let Some(shortcut) = selection {
+                    if device_use.is_some() || codex_tasks.is_some() { ui.separator(); }
+                    self.selection_permission(ui, id, shortcut);
                 }
             });
         }
@@ -2631,6 +2637,41 @@ impl LocalPlugins {
                 };
                 ui.data_mut(|data| data.insert_temp(notice_id, notice));
             }
+        }
+    }
+
+    #[cfg(windows)]
+    fn selection_permission(&mut self, ui: &mut egui::Ui, id: &str, shortcut: Option<plugin_selection::Shortcut>) {
+        let mut chosen = shortcut;
+        if plugin_setting_switch_row(ui, "selection-grant", crate::tr!("快捷键读取选区", "Read selection on shortcut"),
+            crate::tr!("按下指定的全局快捷键时，将前台应用的选中文字发送给此插件。",
+                "Send selected text from the foreground app to this plugin when you press the chosen global shortcut."),
+            shortcut.is_some(), true)
+        {
+            chosen = shortcut.is_none().then(plugin_selection::Shortcut::default);
+        }
+        if let Some(mut key) = chosen {
+            settings_control_row(ui, crate::tr!("全局快捷键", "Global shortcut"), 80., |ui| {
+                egui::ComboBox::from_id_salt("selection-shortcut").selected_text(key.label()).show_ui(ui, |ui| {
+                    for option in plugin_selection::Shortcut::ALL {
+                        ui.selectable_value(&mut key, option, option.label());
+                    }
+                }).response
+            });
+            chosen = Some(key);
+            if key == plugin_selection::Shortcut::CtrlTab {
+                settings_hint(ui, crate::tr!("生效时会占用其他应用的 Ctrl+Tab。", "While active, this takes Ctrl+Tab from other apps."));
+            }
+            if self.selection.conflicts(id, key) {
+                settings_hint(ui, crate::tr!("无法注册快捷键，请换一个组合，或释放占用后重新授权。",
+                    "Couldn't register the shortcut. Choose a different combination or free it and enable access again."));
+            }
+        }
+        if shortcut != chosen {
+            if let Err(error) = self.set_selection_shortcut(id, chosen) {
+                self.notice = error.to_string();
+            }
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 
