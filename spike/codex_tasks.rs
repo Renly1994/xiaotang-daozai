@@ -137,7 +137,7 @@ fn directory() -> PathBuf {
     root.join("codex-task-hooks")
 }
 
-fn valid_thread(value: &str) -> bool {
+pub(crate) fn valid_thread(value: &str) -> bool {
     if let Some(suffix) = value.strip_prefix("thr_") {
         return (3..=60).contains(&suffix.len())
             && suffix

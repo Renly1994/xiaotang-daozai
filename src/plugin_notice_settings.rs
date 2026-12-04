@@ -47,6 +47,14 @@ impl App {
         if !self.settings.notifications {
             return;
         }
+        #[cfg(feature = "sdk-js")]
+        if let Some(thread) = self.codex_notice_target(source, id, session) {
+            let opened = crate::sdk_spike::codex_tasks::open_thread(&thread).is_ok();
+            self.receive_plugin_notice(Event::Opened {
+                source: source.to_owned(), id: id.to_owned(), ok: opened,
+            });
+            return;
+        }
         let sent = self
             .plugin_notice_host
             .bridge
