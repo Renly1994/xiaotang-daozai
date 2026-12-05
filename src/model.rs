@@ -873,14 +873,20 @@ impl TodoList {
                 // 每周重复的标记写成 `r<星期位>`（旧版本读到会当作未完成的普通待办）。
                 let mut parts = line.splitn(3, '|');
                 let flag = parts.next().unwrap_or("o");
+                // 原文标记位于记录头，不占用任意正文可能使用的前缀。
+                let plain = flag.starts_with("@plain:");
+                let flag = flag.strip_prefix("@plain:").unwrap_or(flag);
                 let when = parts.next().unwrap_or("-");
                 let raw = parts.next().unwrap_or("").trim();
                 let repeat = flag.strip_prefix('r').and_then(|bits| bits.parse::<u8>().ok()).unwrap_or(0) & REPEAT_ALL;
-                let (due, reminded_field, text) = if let Some(rest) = raw.strip_prefix("@due:") {
+                let (due, reminded_field, text) = if let Some(rest) = raw.strip_prefix("@due:").filter(|_| !plain) {
                     let mut fields = rest.splitn(3, '|');
-                    let due = fields.next().unwrap_or("").to_string();
-                    let reminded = fields.next().unwrap_or("0").to_string();
-                    (Some(due), reminded, fields.next().unwrap_or("").to_string())
+                    match (fields.next(), fields.next(), fields.next()) {
+                        (Some(due), Some(reminded), Some(text)) if !text.is_empty() =>
+                            (Some(due.to_string()), reminded.to_string(), text.to_string()),
+                        // 不完整的旧记录仍可能是普通正文，不能丢掉整项。
+                        _ => (None, "0".to_string(), raw.to_string()),
+                    }
                 } else { (None, "0".to_string(), raw.to_string()) };
                 if text.is_empty() {
                     continue;
@@ -920,6 +926,7 @@ impl TodoList {
                 let reminded = if i.is_repeating() { i.reminded_on.clone().unwrap_or_else(|| "0".into()) } else { (i.reminded as u8).to_string() };
                 match &i.due {
                     Some(due) => format!("{state}|@due:{due}|{reminded}|{text}\n"),
+                    None if text.trim().starts_with("@due:") => format!("@plain:{state}|{text}\n"),
                     None => format!("{state}|{text}\n"),
                 }
             })
@@ -1321,6 +1328,94 @@ mod tests {
         for worker in workers{worker.join().unwrap().unwrap();}
         let content=fs::read(&path).unwrap();assert_eq!(content.len(),128*1024);assert!(content.iter().all(|b|*b==content[0]));
         assert_eq!(fs::read_dir(&dir).unwrap().count(),1);fs::remove_file(path).unwrap();fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn todo_literal_reminder_prefix_round_trips_without_creating_a_reminder() {
+        let texts = [
+            "@due:",
+            "@due: 复查合同",
+            "@due:2026-12-08 09:00|0|整理",
+            "@due:2026-12-08 09:00|1|@due:正文|保留",
+            "@plain:o|-|@due:正文",
+            "普通正文|保留分隔符",
+        ];
+        for text in texts {
+            for (repeat, done_on) in [(0, None), (0, Some("2026-12-05")), (REPEAT_WORKDAYS, Some("2026-12-04"))] {
+                let item = TodoItem { repeat, done_on: done_on.map(str::to_owned), ..TodoItem::new(text) };
+                let list = TodoList { items: vec![item.clone()] };
+                let serialized = list.serialize();
+                let restored = TodoList::parse(&serialized);
+                assert_eq!(restored.items.len(), 1, "lost {text:?} from {serialized:?}");
+                let actual = &restored.items[0];
+                assert_eq!(actual.text, item.text);
+                assert_eq!(actual.due, item.due);
+                assert_eq!(actual.repeat, item.repeat);
+                assert_eq!(actual.done_on, item.done_on);
+                assert!(!actual.reminded);
+                assert!(actual.reminded_on.is_none());
+                assert_eq!(restored.serialize(), serialized, "encoding must be stable");
+            }
+        }
+    }
+
+    #[test]
+    fn todo_legacy_incomplete_reminder_records_keep_their_original_text() {
+        for text in ["@due:", "@due: 复查合同", "@due:foo|0", "@due:2026-12-08 09:00|0|"] {
+            let restored = TodoList::parse(&format!("o|-|{text}\n"));
+            assert_eq!(restored.items.len(), 1, "lost legacy text {text:?}");
+            assert_eq!(restored.items[0].text, text);
+            assert!(restored.items[0].due.is_none());
+            let reloaded = TodoList::parse(&restored.serialize());
+            assert_eq!(reloaded.items[0].text, text);
+            assert!(reloaded.items[0].due.is_none());
+        }
+    }
+
+    #[test]
+    fn todo_legacy_records_keep_their_reminders_and_serialization() {
+        let legacy = concat!(
+            "o|-|普通正文|保留\n",
+            "x|2026-12-05|已完成\n",
+            "r31|2026-12-04|每周任务\n",
+            "o|-|@due:2026-12-08 09:00|0|提醒|正文\n",
+            "x|2026-12-05|@due:2026-12-05 09:00|1|@due:正文\n",
+            "r5|2026-11-02|@due:2026-11-02 09:30|2026-11-02|周会|资料\n",
+            "o|-|@due:||旧版非标准提醒\n",
+        );
+        let restored = TodoList::parse(legacy);
+        assert_eq!(restored.items.len(), 7);
+        assert_eq!(restored.serialize(), legacy.replace("@due:||旧版", "@due:|0|旧版"));
+        assert_eq!(restored.items[3].due.as_deref(), Some("2026-12-08 09:00"));
+        assert!(!restored.items[3].reminded);
+        assert!(restored.items[4].reminded);
+        let weekly = &restored.items[5];
+        assert_eq!(weekly.repeat, 5);
+        assert_eq!(weekly.done_on.as_deref(), Some("2026-11-02"));
+        assert_eq!(weekly.reminded_on.as_deref(), Some("2026-11-02"));
+        assert_eq!(weekly.text, "周会|资料");
+        assert_eq!(restored.items[6].due.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn todo_literal_reminder_prefix_survives_saving_and_loading() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = std::env::temp_dir().join(format!("daozai-todo-literal-prefix-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+        let list = TodoList { items: vec![TodoItem::new("@due:2026-12-08 09:00|0|整理")] };
+        list.save();
+        let loaded = TodoList::load();
+        match previous {
+            Some(path) => std::env::set_var("DAOZAI_DATA_DIR", path),
+            None => std::env::remove_var("DAOZAI_DATA_DIR"),
+        }
+        fs::remove_file(dir.join("todo.txt")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].text, list.items[0].text);
+        assert!(loaded.items[0].due.is_none());
     }
 
     #[test]
