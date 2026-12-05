@@ -116,6 +116,9 @@ struct Shell {
     /// 置物架模块开启且记录剪贴板时才监听系统剪贴板。
     clipboard_watch: Option<daozai::clipboard::Watcher>,
     quota: daozai::quota::Service,
+    /// 米家：登录、拉设备、开关设备都在后台线程完成，这里只收事件。
+    mihome: daozai::mihome::Service,
+    mihome_at: PollClock,
     quota_sig: Option<(bool,Vec<daozai::quota::Account>)>,
     quota_at: PollClock,
 }
@@ -441,6 +444,7 @@ impl Shell {
             cal_sig: None,
             clipboard_watch: None,
             quota: daozai::quota::Service::start(), quota_sig: None, quota_at: PollClock::default(),
+            mihome: daozai::mihome::Service::start(), mihome_at: PollClock::default(),
         }
     }
 
@@ -955,6 +959,11 @@ impl eframe::App for Shell {
             }
             while let Some(ev)=self.quota.try_recv(self.app.quota_config()){self.app.quota_event(ev);}
         }
+        // 米家：已连接且页面开着时每分钟同步一次设备状态；登录/开关的结果都从事件回来。
+        if self.app.mihome_active() && self.mihome_at.ready(Duration::from_secs(60)) {
+            if self.mihome.refresh() {self.mihome_at=PollClock::now();}
+        }
+        while let Some(ev)=self.mihome.try_recv(){self.app.mihome_event(ev);}
         mark!("邮件日程额度");
         let mut out = None;
         let pre_cost=frame_start.elapsed();
@@ -1210,6 +1219,36 @@ impl eframe::App for Shell {
                         }
                     }
                 }
+                Cmd::MiHomeScan=>{
+                    self.app.mihome.qr=None;
+                    self.app.mihome.busy=true;
+                    self.app.mihome.link=daozai::mihome::Link::Connecting;
+                    self.app.mihome.note="正在获取二维码…".into();
+                    if !self.mihome.scan(){
+                        self.app.mihome.busy=false;
+                        self.app.mihome.link=daozai::mihome::Link::Off;
+                        self.app.say("米家正在处理上一个请求，请稍等");
+                    }
+                },
+                Cmd::MiHomeCancelScan=>{
+                    self.mihome.cancel_scan();
+                    self.app.mihome.qr=None;
+                    self.app.mihome.busy=false;
+                    if matches!(self.app.mihome.link,daozai::mihome::Link::Connecting){self.app.mihome.link=daozai::mihome::Link::Off;}
+                },
+                Cmd::MiHomeRefresh=>{
+                    if self.mihome_at.ready(Duration::from_secs(5)) {
+                        if self.mihome.refresh(){self.mihome_at=PollClock::now();}
+                    }else{self.app.say("请稍后再刷新");}
+                },
+                Cmd::MiHomeToggle{did,siid,piid,on}=>{
+                    if !self.mihome.set(did.clone(),siid,piid,on){
+                        // 后台忙时把开关拨回去，避免界面停在没生效的状态。
+                        self.app.mihome.set_power(&did,!on);
+                        self.app.say("米家正在处理上一个请求，请稍等");
+                    }
+                },
+                Cmd::MiHomeForget=>{self.mihome.forget();},
                 Cmd::RestartApp=>{
                     if !self.restart_app(){self.app.say(daozai::tr!("无法重新启动岛仔，请从托盘退出后手动打开", "Could not restart Daozai. Quit from the tray and reopen it."));}
                 }
