@@ -501,6 +501,13 @@ impl App {
         }
         self.history.truncate(50);
         if self.fullscreen_hidden && a.health().is_some(){return;}
+        // 展开时横幅被 `!self.open` 挡住，玩家正在看的页面里什么都不会出现。先用岛内
+        // 胶囊提示给一行即时反馈；`notice` 本身保持到收起，收起后完整横幅仍在。
+        // 2.5 秒的瞬态提示（音量、大写锁定等）不走这条，避免刷屏。
+        if self.open && self.settings.notifications
+            && a.source==AlertSource::Internal && a.duration>3.0 {
+            self.say(a.title.clone());
+        }
         if self.settings.notifications {
             const MAX_PENDING_ALERTS: usize = 8;
             #[cfg(windows)]
@@ -680,10 +687,14 @@ impl App {
                 if matches!(&a.source,AlertSource::External(_)){a.body=crate::tr!("收到新通知 · 内容已隐藏", "New notification · Preview hidden").into();}
             }
         }
-        if self
-            .notice
-            .as_ref()
-            .is_some_and(|a| self.t - a.at > a.duration)
+        // 展开态没有横幅出口（`app.rs` 里 `banner` 带 `!self.open`，`notice_rect` 又要求
+        // `compact_notices()`），到点就清空会让提醒彻底消失。展开期间先冻结计时，
+        // 收起后横幅照常出现；队列也一并停住，避免收起时连播一串。
+        if !self.open
+            && self
+                .notice
+                .as_ref()
+                .is_some_and(|a| self.t - a.at > a.duration)
         {
             self.notice = None;
         }
