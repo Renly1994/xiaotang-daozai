@@ -210,6 +210,7 @@ impl<'app> WgpuWinitApp<'app> {
         egui_ctx: &egui::Context,
         window: Window,
     ) -> Result<(Arc<Window>, egui_wgpu::winit::Painter)> {
+        super::winit_integration::install_windows_dpi_change_workaround(&window);
         #[allow(unsafe_code, unused_mut, unused_unsafe)]
         let mut painter = pollster::block_on(egui_wgpu::winit::Painter::new(
             egui_ctx.clone(),
@@ -994,6 +995,7 @@ impl Viewport {
 
         match egui_winit::create_window(egui_ctx, event_loop, &self.builder) {
             Ok(window) => {
+                super::winit_integration::install_windows_dpi_change_workaround(&window);
                 windows_id.insert(window.id(), viewport_id);
 
                 let window = Arc::new(window);
