@@ -14,6 +14,7 @@ pub(super) enum BatteryProtocol {
     CompX,
     CompXKeyboard,
     InphicIn10,
+    InphicOm6239,
     LogitechHidpp20,
     EndgameXm2we,
     HyperXCloudIiCore,
@@ -128,6 +129,7 @@ impl ReceiverTable {
                 Some("compx") => Some(BatteryProtocol::CompX),
                 Some("compx-keyboard") => Some(BatteryProtocol::CompXKeyboard),
                 Some("inphic-in10") => Some(BatteryProtocol::InphicIn10),
+                Some("inphic-om6239") => Some(BatteryProtocol::InphicOm6239),
                 Some("logitech-hidpp-2") => Some(BatteryProtocol::LogitechHidpp20),
                 Some("endgame-xm2we") => Some(BatteryProtocol::EndgameXm2we),
                 Some("hyperx-cloud-ii-core") => Some(BatteryProtocol::HyperXCloudIiCore),
@@ -329,6 +331,7 @@ mod tests {
         for (name, protocol) in [
             ("compx-keyboard", BatteryProtocol::CompXKeyboard),
             ("inphic-in10", BatteryProtocol::InphicIn10),
+            ("inphic-om6239", BatteryProtocol::InphicOm6239),
             ("endgame-xm2we", BatteryProtocol::EndgameXm2we),
             ("hyperx-cloud-ii-core", BatteryProtocol::HyperXCloudIiCore),
             ("hyperx-cloud-iii-s", BatteryProtocol::HyperXCloudIiiS),
