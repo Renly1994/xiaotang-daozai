@@ -498,6 +498,8 @@ version 是插件版本，api 是需要的接口主版本，dataVersion 是存�
 
 `text` 可声明 `multiline: true`。输入框随内容长高，最多显示 6 行，超出可滚动。Enter 换行，Ctrl+Enter 保存设置。
 
+`text` 不能为空，最多 80 个字符。`date` 按 `2026-01-01` 填写，`time` 按 `08:30` 填写。保存时宿主要求每个设置都符合这些规则；保存失败会在对应设置下方标出原因并滚动到该处，提示里带上设置的名称；`list` 会额外指出第几行的哪个子设置。第三方插件的列表每行显示「第 N 行」和行内第一个文字值，方便定位。
+
 `timezone` 设置用中文城市名、国家或地区名、IANA 时区代码搜索，例如「纽约」「美国」「America/New_York」。保存 IANA 时区名，例如 `America/New_York`。城市与地区数据沿用 Unicode CLDR 的中文名称和 IANA 时区数据库。
 
 `list` 声明 1 至 7 个子设置 `item`，用 `maxItems` 指定最多 20 行。子设置支持 text、choice、number、date、time、switch、timezone、icon、color。保存为 JSON 数组字符串，每行对象的值仍为字符串，例如 `[{"city":"北京","zone":"Asia/Shanghai"}]`。脚本可用 `JSON.parse(settings.cities)` 读取。
