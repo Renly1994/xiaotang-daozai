@@ -23,6 +23,9 @@ impl Kind {
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Scope { #[default] Unknown, Account, Subscription, Key, Reported, Billing }
 
+/// 兼容计费接口把整站额度统一命名为「计费额度」：胶囊里省略这个通用名，只留数值。
+const GENERIC_BILLING_LABEL: &str = "计费额度";
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Amount {
     #[serde(default)]
@@ -51,7 +54,9 @@ impl Quota {
     }
     pub fn compact(&self) -> String {
         let Some(a) = self.primary() else { return self.unavailable_text().into() };
-        if a.percent_limit(){format!("{}剩余 {}",a.label,a.remaining_text())}else{a.remaining_text()}
+        // “计费额度”是整站计费的通用名，胶囊里再复述一遍没有信息量，直接给数值；
+        // 每日 / 每周这类具名周期保留名称，否则看不出是哪一档见底。
+        if a.percent_limit() && a.label!=GENERIC_BILLING_LABEL{format!("{}剩余 {}",a.label,a.remaining_text())}else{a.remaining_text()}
     }
     pub fn full(&self) -> String {
         let mut rows = vec![self.source.clone()];
@@ -71,7 +76,7 @@ impl Amount {
     fn percent_limit(&self)->bool{
         matches!(self.scope,Scope::Subscription|Scope::Billing)
             // 旧版把兼容计费接口的有限额度存为 Unknown。
-            || matches!(self.scope,Scope::Unknown) && self.label=="计费额度" && self.unit=="站点单位"
+            || matches!(self.scope,Scope::Unknown) && self.label==GENERIC_BILLING_LABEL && self.unit=="站点单位"
                 && self.used.is_some_and(|n|n.is_finite() && n>=0.0) && self.limit!=Some(100_000_000.0)
     }
     fn displayable(&self)->bool{
@@ -176,8 +181,8 @@ pub fn parse_one_api(subscription:&Value,usage:&Value)->Result<Snapshot,String> 
     // from a real numeric limit. Never present a fabricated balance or percentage.
     let ambiguous=limit==100_000_000.0;
     let remaining=if ambiguous {None}else{Some(limit-used)};
-    let windows=remaining.and_then(|r|window("计费额度",limit,r,None,None)).into_iter().collect();
-    Ok(snapshot(Kind::OneApi,vec![amount("计费额度","站点单位",remaining,if ambiguous{None}else{Some(limit)},Some(used),false,Scope::Billing)],expiry(&subscription["access_until"]),windows))
+    let windows=remaining.and_then(|r|window(GENERIC_BILLING_LABEL,limit,r,None,None)).into_iter().collect();
+    Ok(snapshot(Kind::OneApi,vec![amount(GENERIC_BILLING_LABEL,"站点单位",remaining,if ambiguous{None}else{Some(limit)},Some(used),false,Scope::Billing)],expiry(&subscription["access_until"]),windows))
 }
 
 pub fn parse_sub2api(v:&Value)->Result<Snapshot,String> {
@@ -488,6 +493,13 @@ mod tests {
         let q=Quota{source:"Sub2API".into(),expires_at:None,amounts:vec![amount("每日","USD",Some(10.0),Some(10.0),Some(0.0),false,Scope::Subscription),amount("每周","USD",Some(0.0),Some(20.0),Some(20.0),false,Scope::Subscription)]};
         assert_eq!(q.compact(),"每周剩余 0%");
     }
+    #[test] fn compact_omits_the_generic_billing_name_but_keeps_named_windows(){
+        let billing=Quota{source:"兼容计费接口".into(),expires_at:None,amounts:vec![amount(GENERIC_BILLING_LABEL,"站点单位",Some(25.0),Some(100.0),Some(75.0),false,Scope::Billing)]};
+        assert_eq!(billing.compact(),"25%");
+        assert_eq!(billing.primary().unwrap().remaining_text(),"25%");
+        let named=Quota{source:"Sub2API".into(),expires_at:None,amounts:vec![amount("每日","USD",Some(3.0),Some(10.0),Some(7.0),false,Scope::Subscription)]};
+        assert_eq!(named.compact(),"每日剩余 30%");
+    }
     #[test] fn bases_are_https_and_never_contain_credentials_or_parameters(){
         for bad in ["http://example.com","http://localhost:8080","https://u:p@example.com","https://example.com?key=secret","https://example.com/#secret","file:///tmp/a","https://example.com\\evil","https://exa mple.com"] {assert!(normalize_base_url(bad).is_err(),"{bad}");}
         assert_eq!(normalize_base_url(" https://relay.example/prefix/v1/ ").unwrap(),"https://relay.example/prefix/v1");
@@ -519,7 +531,7 @@ mod tests {
         }},||false,AUTO_TIMEOUT).unwrap();
         assert_eq!(kind,Kind::OneApi);assert_eq!(paths.len(),MAX_PROBE_REQUESTS);
         let q=snapshot.relay.unwrap();assert_eq!(q.source,"兼容计费接口");assert_eq!(q.amounts[0].remaining,Some(75.0));assert_eq!(q.amounts[0].unit,"站点单位");
-        assert_eq!(q.compact(),"计费额度剩余 75%");assert!(!q.full().contains("USD")&&!q.full().contains('$'));
+        assert_eq!(q.compact(),"75%");assert!(!q.full().contains("USD")&&!q.full().contains('$'));
     }
     #[test]
     fn auto_stops_on_broken_recognized_quota_instead_of_accepting_a_different_balance(){
@@ -644,7 +656,7 @@ mod tests {
     }
     #[test] fn compatible_billing_ratio_matches_the_settings_and_survives_old_cache() {
         let q=parse_one_api(&json!({"object":"billing_subscription","hard_limit_usd":100}),&json!({"object":"list","total_usage":7900})).unwrap().relay.unwrap();
-        assert_eq!(q.compact(),"计费额度剩余 21%");
+        assert_eq!(q.compact(),"21%");
         assert_eq!(q.primary().unwrap().remaining_text(),"21%");
         assert!(!q.full().contains("余额暂不可查询"));
         let mut old=serde_json::to_value(&q).unwrap();old["amounts"][0]["scope"]=json!("Unknown");
