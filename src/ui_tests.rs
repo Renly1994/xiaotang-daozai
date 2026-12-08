@@ -3098,11 +3098,16 @@ fn browser_minimal_closes_the_open_island_but_still_allows_deliberate_hover(){
     assert!(h.app.open);
     h.browser_at_top=Some(true);h.frame(vec![]);
     assert!(!h.app.open,"切到浏览器时不能继续保留展开状态遮挡标签栏");
+    assert!(h.app.effective_minimal(),"避让开始时原生渲染应采用极简模式的固定画布");
     assert!(!h.hit.contains(Pos2::new(WIN_W/2.0,12.0)),"收起动画期间也应让标签栏接收点击");
     h.hover(Pos2::new(WIN_W/2.0,2.0),0.25);
     assert!(!h.app.open,"短暂碰到刘海不能误触");
     h.hover(Pos2::new(WIN_W/2.0,2.0),0.6);
     assert!(h.app.open,"仍应能主动悬停打开岛");
+    assert!(h.app.effective_minimal(),"避让期间展开和换页仍应保持相同的渲染方式");
+    h.browser_at_top=Some(false);
+    h.frame(vec![]);
+    assert!(!h.app.effective_minimal(),"退出浏览器后应恢复允许紧凑画布的普通模式");
 }
 
 #[test]

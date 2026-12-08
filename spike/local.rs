@@ -1279,6 +1279,11 @@ impl Package {
         if self.manifest.has_capability("apps.launch") {
             input["localApps"] = Value::Array(launch_apps.into_iter().flatten()
                 .map(|(id, grant)| json!({"id":id, "name":grant.name, "image":format!("app:{id}")})).collect());
+            #[cfg(windows)]
+            {
+                input["localAppsLimit"] = json!(plugin_apps::MAX_LAUNCH_APPS);
+                input["supportsAppDrop"] = Value::Bool(true);
+            }
         }
         #[cfg(windows)]
         let can_request_host_launch = call.can_request_host_launch();

@@ -2416,7 +2416,7 @@ impl App {
         self.island_lyric_layout=Some(galley);
     }
 
-    pub(crate) fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active}
+    pub fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active}
     pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn lyric_focus_space(&self)->f32 {if self.pomo.running{crate::focus_bar::LYRIC_WIDTH+10.0}else{0.0}}
@@ -2739,14 +2739,17 @@ impl App {
         #[cfg(all(windows, feature="sdk-js"))]
         let (plugin_drop_hovered, dropped) = {
             self.plugin_file_drop.poll(&self.plugins);
-            let target = self.active_file_drop(env).filter(|_| {
+            let target = self.active_plugin_drop(env).filter(|_| {
                 env.cursor.is_some_and(|cursor| self.file_drop_panel(win).contains(cursor))
             });
             if let Some(id) = target.filter(|_| !dropped.is_empty()).map(str::to_owned) {
                 ctx.input_mut(|input| input.raw.dropped_files.clear());
-                if let Err(error) = self.plugin_file_drop.start(&self.plugins, &id, dropped, &ctx) {
+                let result = self.plugins.try_drop_launch_apps(&id, &dropped)
+                    .unwrap_or_else(|| self.plugin_file_drop.start(&self.plugins, &id, dropped, &ctx));
+                if let Err(error) = result {
                     self.messenger_unavailable(error);
                 }
+                ctx.request_repaint();
                 (hovering_files, Vec::new())
             } else { (hovering_files && target.is_some(), dropped) }
         };
@@ -3343,7 +3346,7 @@ impl App {
         let editing = editing || self.plugin_keyboard.is_some() && self.open;
         let shelf_drop_zone = || self.settings.visible_pages[3].then(||rel(if side {self.island_rect(win,PW,self.expanded_height()).translate(offset)} else {orient(Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,96.0)))}));
         #[cfg(all(windows, feature="sdk-js"))]
-        let file_drop_zone = self.active_file_drop(env).map(|_| rel(panel.intersect(win))).or_else(shelf_drop_zone);
+        let file_drop_zone = self.active_plugin_drop(env).map(|_| rel(panel.intersect(win))).or_else(shelf_drop_zone);
         #[cfg(not(all(windows, feature="sdk-js")))]
         let file_drop_zone = shelf_drop_zone();
         FrameOut {
@@ -3378,7 +3381,7 @@ impl App {
     }
 
     #[cfg(all(windows, feature="sdk-js"))]
-    fn active_file_drop(&self, env: &Env) -> Option<&str> {
+    fn active_plugin_drop(&self, env: &Env) -> Option<&str> {
         if !self.open || self.reveal <= 0.95 || self.drag_hot || self.drag_departing || self.is_editing()
             || self.position_drag.is_some() || self.drag_glide.is_some()
             || self.plugin_notice_detail_open() || env.screen_locked || env.fullscreen_hidden
@@ -3387,7 +3390,8 @@ impl App {
             return None;
         }
         let (id, _) = self.status_pages.get(self.page.checked_sub(PAGE_NAMES.len())?)?;
-        self.plugins.file_drop_spec(id).map(|_| id.as_str())
+        (self.plugins.accepts_launch_app_drop(id) || self.plugins.file_drop_spec(id).is_some())
+            .then_some(id.as_str())
     }
 
     #[cfg(all(windows, feature="sdk-js"))]
@@ -4431,6 +4435,12 @@ impl App {
     // 面板主体：页标题 + 页面（带切页过渡）+ 翻页箭头 + 页码豆
     // ---------------------------------------------------------------
     fn shows_hold_open(&self)->bool {
+        #[cfg(all(windows, feature="sdk-js"))]
+        if self.page.checked_sub(PAGE_NAMES.len()).and_then(|index| self.status_pages.get(index))
+            .is_some_and(|(id, _)| self.plugins.accepts_launch_app_drop(id))
+        {
+            return true;
+        }
         self.hold_open || self.page==SHELF_PAGE && self.calendar.draft.is_none() && self.task_dialog.is_none()
     }
 
@@ -4867,7 +4877,7 @@ impl App {
             if self.plugins.file_drop_spec(id).is_some() {
                 let mut top = self.plugins.status_height(id, self.plugin_page_has_native_dots());
                 if self.plugins.source_attribution(id).is_some() { top += crate::plugin_status_ui::ATTRIBUTION_HEIGHT; }
-                let hovering = self.active_file_drop(env) == Some(id.as_str())
+                let hovering = self.active_plugin_drop(env) == Some(id.as_str())
                     && env.cursor.is_some_and(|cursor| c.painter.clip_rect().contains(cursor))
                     && c.ui.input(|input| !input.raw.hovered_files.is_empty());
                 let nav_space = if self.page_shortcuts_enabled() { PAGE_SHORTCUT_ROW_H + 24.0 } else { 31.0 };
