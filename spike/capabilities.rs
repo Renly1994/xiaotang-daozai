@@ -75,6 +75,7 @@ pub(super) const CAPABILITIES: &[Capability] = &[
         role: Role::Exclusive { owner: "pages" },
     },
     Capability { name: "mail.view", runtime: "assets", role: Role::Exclusive { owner: "mail" } },
+    Capability { name: "music.bar", runtime: "assets", role: Role::Exclusive { owner: "music" } },
     Capability {
         name: "wireless.receivers",
         runtime: "assets",
@@ -198,6 +199,8 @@ mod tests {
             ("js", "status", &["status.page", "status.canvas"]),
             ("material", "appearance", &["appearance.material", "settings"]),
             ("assets", "pages", &["navigation.shortcuts"]),
+            ("assets", "mail", &["mail.view", "settings"]),
+            ("assets", "music", &["music.bar", "settings"]),
             ("assets", "wireless", &["wireless.receivers"]),
         ] {
             assert!(check(runtime, owner, &names(list)).is_ok(), "{owner} {list:?}");

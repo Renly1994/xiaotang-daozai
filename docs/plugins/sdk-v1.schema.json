@@ -124,7 +124,8 @@
           "appearance.pet-body",
           "appearance.icon",
           "appearance.font",
-          "appearance.lyrics"
+          "appearance.lyrics",
+          "music.bar"
         ]
       },
       "maxItems": 32,
@@ -1388,7 +1389,7 @@
     {
       "if": {"properties": {"runtime": {"const": "assets"}}},
       "then": {"properties": {"capabilities": {"contains": {
-        "enum": ["appearance.skin", "appearance.pet", "appearance.pet-body", "appearance.icon", "appearance.font", "appearance.lyrics", "navigation.shortcuts", "mail.view", "wireless.receivers"]
+        "enum": ["appearance.skin", "appearance.pet", "appearance.pet-body", "appearance.icon", "appearance.font", "appearance.lyrics", "navigation.shortcuts", "mail.view", "music.bar", "wireless.receivers"]
       }}}}
     },
     {
@@ -1424,6 +1425,24 @@
           "owner": {"const": "mail"},
           "entry": {"const": "mail-view.json"},
           "capabilities": {"contains": {"const": "mail.view"}, "items": {"enum": ["mail.view", "settings"]}},
+          "dataVersion": {"const": 1},
+          "refreshSeconds": {"const": 60},
+          "permissions": {"maxProperties": 0}
+        }
+      }
+    },
+    {
+      "if": {"anyOf": [
+        {"properties": {"owner": {"const": "music"}}},
+        {"properties": {"capabilities": {"contains": {"const": "music.bar"}}}}
+      ]},
+      "then": {
+        "required": ["entry", "settings"],
+        "properties": {
+          "runtime": {"const": "assets"},
+          "owner": {"const": "music"},
+          "entry": {"const": "music-bar.json"},
+          "capabilities": {"contains": {"const": "music.bar"}, "items": {"enum": ["music.bar", "settings"]}},
           "dataVersion": {"const": 1},
           "refreshSeconds": {"const": 60},
           "permissions": {"maxProperties": 0}

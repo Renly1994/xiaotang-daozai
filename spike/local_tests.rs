@@ -1433,3 +1433,119 @@ fn mail_view_is_code_free_scoped_and_follows_activation() -> Result<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn music_bar_is_code_free_scoped_and_follows_activation() -> Result<()> {
+    use crate::music_bar::{ControlsVisibility, QuickControls, SpectrumColor, SpectrumStyle};
+    let root = std::env::temp_dir().join(format!(
+        "daozai-music-bar-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+    ));
+    fs::create_dir_all(&root)?;
+    let mut host = LocalPlugins::open(root.join("host"));
+    let write_pack = |dir: &str, id: &str| -> Result<PathBuf> {
+        let dir = root.join(dir);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(COVER_FILE), include_bytes!("examples/music-bar/cover.png"))?;
+        fs::write(
+            dir.join("music-bar.json"),
+            r##"{"version":1,"spectrum":{"style":"wave","color":"accent","bars":7,"customColor":"#3EACFA"},"controls":{"mode":"prev_play_next","visibility":"always"},"spectrumStyleSetting":"style","spectrumColorSetting":"color","barCountSetting":"bars","quickControlsSetting":"mode","controlsVisibilitySetting":"vis"}"##,
+        )?;
+        let manifest = dir.join("plugin.json");
+        fs::write(
+            &manifest,
+            serde_json::to_string(&json!({
+                "id": id, "name": "音乐歌词条", "author": "测试", "version": "1.0.0", "api": 1,
+                "runtime": "assets", "entry": "music-bar.json", "cover": "cover.png",
+                "owner": "music", "capabilities": ["music.bar", "settings"], "dataVersion": 1,
+                "permissions": {},
+                "settings": [
+                    {"key": "style", "label": "样式", "type": "choice", "default": "wave", "choices": [
+                        {"value": "bars", "label": "竖条"}, {"value": "wave", "label": "波形"},
+                        {"value": "mirror", "label": "对称"}, {"value": "dots", "label": "圆点"}
+                    ]},
+                    {"key": "color", "label": "颜色", "type": "choice", "default": "accent", "choices": [
+                        {"value": "theme", "label": "皮肤"}, {"value": "accent", "label": "强调色"},
+                        {"value": "artwork", "label": "封面"}, {"value": "custom", "label": "自定义"}
+                    ]},
+                    {"key": "bars", "label": "密度", "type": "number", "default": "7", "min": 5, "max": 9, "step": 1},
+                    {"key": "mode", "label": "切歌", "type": "choice", "default": "prev_play_next", "choices": [
+                        {"value": "prev_play_next", "label": "三键"}, {"value": "prev_next", "label": "双键"}, {"value": "off", "label": "关"}
+                    ]},
+                    {"key": "vis", "label": "显示", "type": "choice", "default": "always", "choices": [
+                        {"value": "always", "label": "常驻"}, {"value": "hover", "label": "悬停"}
+                    ]}
+                ]
+            }))?,
+        )?;
+        Ok(manifest)
+    };
+    let first = write_pack("first", "example.music-bar-first")?;
+    let second = write_pack("second", "example.music-bar-second")?;
+    let mut base: Value = serde_json::from_str(&fs::read_to_string(&first)?)?;
+    for (field, bad) in [
+        ("entry", json!("other.json")),
+        ("permissions", json!({"source.read": "file"})),
+        ("owner", json!("status")),
+        ("capabilities", json!(["music.bar", "action"])),
+    ] {
+        let mut wrong = base.clone();
+        wrong[field] = bad;
+        assert!(Manifest::decode(&wrong.to_string()).is_err(), "{field} 应被拒绝");
+    }
+    base["refreshSeconds"] = json!(60);
+    let pkg = Package::read(&first)?;
+    let def = pkg.music_bar(&Values::new())?;
+    assert_eq!(def.style, SpectrumStyle::Wave);
+    assert_eq!(def.color, SpectrumColor::Accent);
+    assert_eq!(def.bars, 7);
+    assert_eq!(def.controls, QuickControls::PrevPlayNext);
+    assert_eq!(def.visibility, ControlsVisibility::Always);
+
+    let custom = pkg.music_bar(&Values::from([
+        ("style".into(), "mirror".into()),
+        ("color".into(), "custom".into()),
+        ("bars".into(), "9".into()),
+        ("mode".into(), "prev_next".into()),
+        ("vis".into(), "hover".into()),
+    ]))?;
+    assert_eq!(custom.style, SpectrumStyle::Mirror);
+    assert_eq!(custom.color, SpectrumColor::Custom([0x3E, 0xAC, 0xFA]));
+    assert_eq!(custom.bars, 9);
+    assert_eq!(custom.controls, QuickControls::PrevNext);
+    assert_eq!(custom.visibility, ControlsVisibility::Hover);
+
+    let entry = first.parent().unwrap().join("music-bar.json");
+    let original = fs::read_to_string(&entry)?;
+    for raw in [
+        r#"{"version":2}"#,
+        r#"{"version":1,"spectrum":{"bars":3}}"#,
+        r#"{"version":1,"spectrum":{"color":"custom"}}"#,
+        r#"{"version":1,"spectrumStyleSetting":"style","spectrumColorSetting":"style"}"#,
+        r#"{"version":1,"spectrumStyleSetting":"missing"}"#,
+    ] {
+        fs::write(&entry, raw)?;
+        assert!(Package::read(&first).is_err(), "无效入口应被拒绝: {raw}");
+    }
+    fs::write(&entry, original)?;
+
+    // 校验仓内示例包本身可直接解析通过
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/music-bar/plugin.json");
+    let sample_pkg = Package::read(&sample)?;
+    assert_eq!(sample_pkg.manifest.id, "example.music-bar");
+
+    host.install(&first)?;
+    host.install(&second)?;
+    host.enable("example.music-bar-first", true)?;
+    assert_eq!(host.active_music_bar().unwrap().0, "example.music-bar-first");
+    assert!(host.enable("example.music-bar-second", true).is_err());
+    host.enable("example.music-bar-first", false)?;
+    assert!(host.active_music_bar().is_none());
+    host.enable("example.music-bar-second", true)?;
+    assert_eq!(host.active_music_bar().unwrap().0, "example.music-bar-second");
+    host.uninstall("example.music-bar-second", false)?;
+    assert!(host.active_music_bar().is_none());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
