@@ -2815,6 +2815,8 @@ impl App {
                                 ui.separator();
                                 setting_row(ui,crate::tr!("展开时显示歌词", "Lyrics in Expanded View"),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled);
                                 self.show_lyrics=self.settings.lyrics_enabled;
+                                ui.separator();
+                                setting_row(ui,crate::tr!("显示歌词译文", "Show Lyric Translation"),crate::tr!("来源带译文时在原文下面多显示一行；网易云、QQ 音乐、酷狗和汽水的本地歌词都会读取","Show a translation line under the original when the source provides one (NetEase, QQ Music, and KuGou or Soda local lyrics)"),&mut self.settings.lyrics_translation);
                                 #[cfg(feature="sdk-js")]
                                 {
                                     self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Lyrics,None);

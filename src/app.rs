@@ -49,6 +49,8 @@ pub const BAR_W: f32 = 163.0; // 收起药丸宽
 pub const BAR_H: f32 = 30.0; // 收起药丸高
 pub(crate) const HUD_W: f32 = 260.0;
 pub(crate) const LYRIC_BAR_W: f32 = 300.0;
+/// 译文行比原文窄一点：右侧要留出播放律动条，左边还有封面。
+pub(crate) const TRANSLATION_BAR_W: f32 = 220.0;
 pub(crate) const HUD_TRACK_X: f32 = 48.0;
 pub(crate) const HUD_TRACK_W: f32 = 150.0;
 pub const BAR_W_MIN: f32 = 44.0; // 极简小条
@@ -994,6 +996,8 @@ pub struct App {
     pub(crate) ly_worker: Option<std::thread::JoinHandle<()>>,
     pub(crate) show_lyrics: bool,
     island_lyric_layout: Option<std::sync::Arc<egui::Galley>>,
+    /// 与原文一起显示的译文小字；没有译文或用户关掉时为 None。
+    island_lyric_translation: Option<std::sync::Arc<egui::Galley>>,
     #[cfg(feature="sdk-js")]
     island_lyric_style_map: Vec<(usize,bool)>,
     media_anchor: (String, f64, f64, bool),
@@ -1257,6 +1261,7 @@ impl App {
             ly_worker: None,
             show_lyrics: initial_lyrics,
             island_lyric_layout: None,
+            island_lyric_translation: None,
             #[cfg(feature="sdk-js")]
             island_lyric_style_map: Vec::new(),
             media_anchor: (String::new(), 0.0, 0.0, false),
@@ -2344,18 +2349,34 @@ impl App {
     fn update_island_lyric_layout(&mut self,ctx:&egui::Context) {
         #[cfg(feature="sdk-js")]
         self.island_lyric_style_map.clear();
-        if !self.island_lyrics_active(){self.island_lyric_layout=None;return;}
-        let current=self.island_lyric();
+        if !self.island_lyrics_active(){self.island_lyric_layout=None;self.island_lyric_translation=None;return;}
+        // 先把当前句拷成自有字符串：下面要给 self.island_lyric_translation 赋值，不能同时借着 &self 的行。
+        let current=self.island_lyric().map(|(index,line)|(index,line.to_owned()));
         let limited=self.music_lyrics_limited();
         let lyrics=self.ly.lyrics.as_ref().filter(|lyrics|!limited && lyric_key_matches(&self.ly.key,&self.media)
             && lyrics.synced && lyrics.lines.iter().any(|line|!line.text.trim().is_empty()));
         let title=lyrics.is_none();
-        let text=if let Some((_,line))=current {line}
+        let text=if let Some((_,line))=&current {line.as_str()}
             else if let Some(lyrics)=lyrics {
                 if lyrics.index_at(self.lyric_position()).is_none() {crate::tr!("前奏", "Intro")}
                 else {crate::tr!("间奏", "Interlude")}
             } else {self.media.title.trim()};
         let ink=if current.is_some()||title{theme::WHITE}else{theme::GRAY};
+        // 译文只在当前句确实带译文且用户没关掉时才有；岛体高度固定 30，所以用更小的字号挤在原文下面。
+        let translated=if self.settings.lyrics_translation {current.as_ref().and_then(|(index,_)|{
+            self.ly.lyrics.as_ref()?.lines.get(*index)?.translation.as_ref()
+                .map(|text|text.trim().to_owned()).filter(|text|!text.is_empty())
+        })} else {None};
+        let translation_layout=|text:String| {
+            let font=theme::font(9.0,W::Regular);
+            let text=crate::rtl_text::display_wrapped(&text,TRANSLATION_BAR_W,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),theme::GRAY).size().x)).into_owned();
+            let mut job=egui::text::LayoutJob::simple(text,font,theme::GRAY,TRANSLATION_BAR_W);
+            job.halign=egui::Align::Center;
+            job.wrap.break_anywhere=true;
+            job.wrap.max_rows=1;
+            ctx.fonts(|fonts|fonts.layout_job(job))
+        };
+        self.island_lyric_translation=translated.map(translation_layout);
         let layout=|text:String| {
             // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换，否则折行后第一行会是句子的结尾（#200）。
             let font=theme::font(11.0,W::Semibold);
@@ -2367,7 +2388,8 @@ impl App {
             ctx.fonts(|fonts|fonts.layout_job(job))
         };
         #[cfg(feature="sdk-js")]
-        if let Some((index,_))=current.filter(|_|text.len()<=crate::lyrics_style::STYLED_TEXT_LIMIT && self.settings.island_lyric_style && self.plugins.lyrics_surface(true).is_some()) {
+        if let Some((index,_))=current.as_ref().filter(|_|text.len()<=crate::lyrics_style::STYLED_TEXT_LIMIT && self.settings.island_lyric_style && self.plugins.lyrics_surface(true).is_some()) {
+            let index=*index;
             let font=theme::font(11.0,W::Semibold);
             let max=LYRIC_BAR_W-80.0;
             let (mut job,mut map)=crate::lyrics_style::job(text,font.clone(),ink,max,|s|
@@ -2401,7 +2423,8 @@ impl App {
             return;
         }
         let mut galley=layout(text.to_owned());
-        if let Some((index,_))=current.filter(|_|galley.rows.len()>1) {
+        if let Some((index,_))=current.as_ref().filter(|_|galley.rows.len()>1) {
+            let index=*index;
             let lyrics=self.ly.lyrics.as_ref().unwrap();
             let start=lyrics.lines[index].t;
             let end=lyrics.lines.iter().skip(index+1).find(|line|line.t>start).map_or(self.media.duration as f32,|line|line.t);
@@ -4206,7 +4229,16 @@ impl App {
             }
             let shown=c.ui.ctx().animate_value_with_time(id,index as f32,0.18);
             let fade=1.0-(index as f32-shown).abs().min(1.0);
-            let position=c.pos(left+content_width-LYRIC_BAR_W/2.0,center_y-galley.size().y/2.0+(1.0-fade)*3.0);
+            // 有译文时原文上移、译文落在下面，两行整体在 30 像素的药丸里居中。
+            let translation=self.island_lyric_translation.clone();
+            let (position,translation_position)=match &translation {
+                Some(translated)=>{
+                    let total=galley.size().y+translated.size().y+1.0;
+                    let top=center_y-total/2.0+(1.0-fade)*3.0;
+                    (c.pos(left+content_width-LYRIC_BAR_W/2.0,top),Some(c.pos(left+content_width-LYRIC_BAR_W/2.0,top+galley.size().y+1.0)))
+                }
+                None=>(c.pos(left+content_width-LYRIC_BAR_W/2.0,center_y-galley.size().y/2.0+(1.0-fade)*3.0),None),
+            };
             let ink=if lyric.is_some(){theme::WHITE}else{theme::GRAY};
             #[cfg(feature="sdk-js")]
             let styled=if let Some((i,lyrics,surface))=lyric.zip(self.ly.lyrics.as_ref()).zip(self.plugins.lyrics_surface(true))
@@ -4219,6 +4251,7 @@ impl App {
             #[cfg(not(feature="sdk-js"))]
             let styled=false;
             if !styled {c.painter.galley(position,galley,ink);}
+            if let (Some(translated),Some(at))=(translation.as_ref(),translation_position) {c.painter.galley(at,translated.clone(),theme::GRAY);}
             paint::playback_bars(&c,left+content_width-21.0,center_y,self.t,self.media.playing,theme::WHITE);
             if self.pomo.running {
                 let alpha=smoothstep(0.88,1.0,(width-content_width)/self.lyric_focus_space());

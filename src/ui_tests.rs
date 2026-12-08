@@ -419,6 +419,52 @@ fn complex_script_lyrics_preview(){
 }
 
 #[test]
+#[ignore="按需导出岛上与展开页的歌词译文对照图"]
+fn translation_lyrics_preview(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_SCRIPT_PREVIEW_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
+    let lines=vec![
+        crate::lyrics::LyricsLine{t:1.0,text:"When I find myself in times of trouble".into(),spans:Vec::new(),translation:Some("当我陷入困境的时候".into())},
+        crate::lyrics::LyricsLine{t:5.0,text:"Mother Mary comes to me".into(),spans:Vec::new(),translation:Some("圣母玛利亚来到我身边".into())},
+        crate::lyrics::LyricsLine{t:9.0,text:"Speaking words of wisdom".into(),spans:Vec::new(),translation:Some("说着智慧的话语".into())},
+        crate::lyrics::LyricsLine{t:13.0,text:"Let it be".into(),spans:Vec::new(),translation:Some("顺其自然".into())},
+    ];
+    for open in [false,true] {
+        for enabled in [true,false] {
+            let mut h=H::new();h.app.settings.pet=false;h.app.settings.island_lyrics=true;h.app.settings.lyrics_translation=enabled;h.app.show_lyrics=true;
+            let media=crate::smtc::NowPlaying{source:"cloudmusic.exe".into(),title:"Let It Be".into(),artist:"The Beatles".into(),duration:215.0,playing:true,position:13.5,
+                playback_type:crate::smtc::MediaKind::Music,..Default::default()};
+            h.media=media.clone();h.frame(vec![]);
+            h.app.ly=crate::app::LyricsState{key:format!("{}|{}|{:.0}",media.title,media.artist,media.duration),
+                song:Some(crate::app::LyricSong{source:media.source.clone(),title:media.title.clone(),artist:media.artist.clone(),duration:media.duration,song_id:None}),
+                lyrics:Some(crate::lyrics::Lyrics{lines:lines.clone(),synced:true}),..Default::default()};
+            if open {h.app.show_page(0);}
+            let (w,hgt)=(crate::app::CANVAS_W,WIN_H);
+            let mut raster=feature_raster_sized(w,hgt);
+            for frame in 0..90 {
+                h.t+=1.0/60.0;
+                let env=Env{t:h.t,clock:"22:08:00".into(),today:"2026-11-16".into(),date:"11月16日 周一".into(),media:h.media.clone(),bt_ready:true,..Default::default()};
+                let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(w,hgt))),time:Some(h.t),focused:true,
+                    viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(2.0),..Default::default()})).collect(),..Default::default()};
+                let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx,|ui|{
+                    h.app.frame(ui,Rect::from_min_size(ui.max_rect().min,Vec2::new(WIN_W,hgt)),&env);
+                });});
+                raster.update_textures(&output.textures_delta);
+                if frame==89 {
+                    raster.buf.fill([0.20,0.24,0.32,1.0]);raster.draw(&h.ctx.tessellate(output.shapes,output.pixels_per_point),output.pixels_per_point);
+                    let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+                    let image=image::RgbaImage::from_raw((w*2.0)as u32,(hgt*2.0)as u32,rgba).unwrap();
+                    let crop_h=if open {(h.app.expanded_height()*2.0+24.0)as u32}else{110};
+                    let file=format!("translation-{}-{}.png",if open{"page"}else{"island"},if enabled{"on"}else{"off"});
+                    image::imageops::crop_imm(&image,200,0,880,crop_h).to_image().save(dest.join(file)).unwrap();
+                }
+                raster.free_textures(&output.textures_delta);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore="按需导出进入日照视图时的涟漪与太阳滑入过程"]
 fn weather_solar_entry_preview(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());

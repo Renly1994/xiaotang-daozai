@@ -359,12 +359,26 @@ impl App {
                 }
                 // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换（#200）。
                 let text=crate::rtl_text::display_wrapped(&line.text,132.0*c.s,|s|row.painter.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x).into_owned();
+                // 当前句有译文时压成一行，译文另起一行小字；原文本来就折行时优先保留原文，不挤掉译文。
+                let translation=if active && self.settings.lyrics_translation {line.translation.as_deref().map(str::trim).filter(|text|!text.is_empty())}else{None};
                 let mut job=egui::text::LayoutJob::simple(text,font,ink,132.0*c.s);
                 job.wrap.max_rows=if active {3}else{1};
                 job.wrap.break_anywhere=true;
                 let galley=row.painter.layout_job(job);
-                let y=64.0+distance*29.0-galley.size().y/(2.0*c.s);
+                // 一行放不下的原文会折行，此时再塞译文会和下一句叠在一起，宁可这次不显示译文。
+                let translation=translation.filter(|_|galley.rows.len()<=1);
+                let text_height=galley.size().y;
+                let y=64.0+distance*29.0-text_height/(2.0*c.s);
                 row.painter.galley(row.pos(246.0,y),galley,ink);
+                if let Some(translated)=translation {
+                    let font=row.font(8.0,W::Regular);
+                    let text=crate::rtl_text::display_wrapped(translated,132.0*c.s,|s|row.painter.layout_no_wrap(s.to_owned(),font.clone(),theme::GRAY).size().x).into_owned();
+                    let mut job=egui::text::LayoutJob::simple(text,font,theme::GRAY,132.0*c.s);
+                    job.wrap.max_rows=1;
+                    job.wrap.break_anywhere=true;
+                    let translated=row.painter.layout_job(job);
+                    row.painter.galley(row.pos(246.0,y+text_height/c.s+2.0),translated,theme::GRAY);
+                }
             }
             if !lyrics.synced {col.text(246.0,39.0,crate::tr!("文本歌词", "Unsynced lyrics"),8.0,W::Regular,theme::GRAY,H::Left);}
         } else {

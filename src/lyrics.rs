@@ -72,6 +72,9 @@ pub struct LyricsLine {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) spans: Vec<TimedSpan>,
+    /// 同一句的译文或音译：网易云 `tlyric`、QQ 音乐 `trans`、酷狗与汽水 KRC 的 `[language:]` 段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -178,7 +181,7 @@ pub(crate) fn parse_lrc_without_file_offset(raw: &str) -> Lyrics {
             continue;
         }
         for t in times {
-            lines.push(LyricsLine { t, text: body.to_string(), spans: Vec::new() });
+            lines.push(LyricsLine { t, text: body.to_string(), spans: Vec::new(), translation:None });
         }
     }
     lines.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -260,7 +263,7 @@ pub fn from_plain(raw: &str) -> Lyrics {
     let lines: Vec<LyricsLine> = raw
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| LyricsLine { t: 0.0, text: l.trim().to_string(), spans: Vec::new() })
+        .map(|l| LyricsLine { t: 0.0, text: l.trim().to_string(), spans: Vec::new(), translation:None })
         .collect();
     Lyrics { lines, synced: false }
 }
@@ -410,6 +413,8 @@ fn parse_krc(raw:&str)->Lyrics {
     // 本地歌词会被轮询读取，正则只编译一次。
     let line_tag=LINE_TAG.get_or_init(||regex::Regex::new(r"^\[(\d+),(\d+)\]").unwrap());
     let word_tag=WORD_TAG.get_or_init(||regex::Regex::new(r"<(\d+),(\d+),\d+>").unwrap());
+    // 译文按文件里的歌词行序一一对应，先取出来再和逐行时间戳配上。
+    let translations=krc_translations(raw);
     let mut timed=Vec::new();
     for line in raw.lines() {
         let Some(c)=line_tag.captures(line) else{continue;};
@@ -437,20 +442,71 @@ fn parse_krc(raw:&str)->Lyrics {
             }
         }
         if !valid_spans(&text,&spans) { spans.clear(); }
-        timed.push((start,end,text,spans));
+        let index=timed.len();
+        timed.push((start,end,text,spans,index));
     }
     // KRC 的原生偏移由来源自行处理（如酷狗），不能在 LRC 回退中再按 LRC 方向应用。
     if timed.is_empty(){return parse_lrc_without_file_offset(raw);}
     timed.sort_by_key(|line|line.0);
     let mut lines=Vec::new();
-    for (i,(start,end,text,spans)) in timed.iter().enumerate() {
-        lines.push(LyricsLine{t:*start as f32/1000.0,text:text.clone(),spans:spans.clone()});
+    for (i,(start,end,text,spans,index)) in timed.iter().enumerate() {
+        let translation=translations.get(*index).filter(|t|!t.is_empty() && **t!=*text).cloned();
+        lines.push(LyricsLine{t:*start as f32/1000.0,text:text.clone(),spans:spans.clone(),translation});
         // 短暂换气保留上一句，只在至少 3 秒的间奏或尾奏清空歌词。
         if end>start && timed.get(i+1).is_none_or(|next|next.0.saturating_sub(*end)>=3000) {
-            lines.push(LyricsLine{t:*end as f32/1000.0,text:String::new(),spans:Vec::new()});
+            lines.push(LyricsLine{t:*end as f32/1000.0,text:String::new(),spans:Vec::new(),translation:None});
         }
     }
     Lyrics{synced:lines.iter().any(|line|!line.text.is_empty()),lines}
+}
+
+/// 酷狗与汽水的 KRC 把译文放在 base64 的 `[language:]` 段里：
+/// `{"content":[{"type":1,"lyricContent":[["译文一"],["译文二"]]}]}`，`type` 1 是意译、0 是音译。
+fn krc_translations(raw:&str)->Vec<String> {
+    static LANG_TAG:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
+    let tag=LANG_TAG.get_or_init(||regex::Regex::new(r"^\[language:([A-Za-z0-9+/=_\-\s]+)\]$").unwrap());
+    let Some(encoded)=raw.lines().find_map(|line|tag.captures(line.trim())) else{return Vec::new();};
+    let encoded=encoded[1].split_whitespace().collect::<String>();
+    if encoded.len()>MAX_TEXT{return Vec::new();}
+    use base64::Engine;
+    let Ok(bytes)=base64::engine::general_purpose::STANDARD.decode(&encoded) else{return Vec::new();};
+    let Ok(json)=serde_json::from_slice::<serde_json::Value>(&bytes) else{return Vec::new();};
+    let Some(items)=json.get("content").and_then(|value|value.as_array()) else{return Vec::new();};
+    let lines_of=|item:&serde_json::Value|->Vec<String> {
+        let Some(rows)=item.get("lyricContent").or_else(||item.get("content")).and_then(|v|v.as_array()) else{return Vec::new();};
+        rows.iter().map(|row|match row {
+            serde_json::Value::Array(chars)=>chars.iter().filter_map(|c|c.as_str()).collect::<String>(),
+            serde_json::Value::String(text)=>text.clone(),
+            _=>String::new(),
+        }).collect()
+    };
+    // 意译优先于音译：音译只适合当罗马音，混进译文位反而看不懂。
+    let mut best:Vec<String>=Vec::new();
+    let mut best_score=-1;
+    for item in items {
+        let score=item.get("type").and_then(|v|v.as_i64()).unwrap_or(0);
+        if score<best_score{continue;}
+        let lines=lines_of(item);
+        if lines.is_empty(){continue;}
+        if score>best_score || best.is_empty() {
+            best_score=score;
+            best=lines;
+        }
+    }
+    best.into_iter().map(|line|line.trim().to_owned()).collect()
+}
+
+/// 把独立的一份译文 LRC 按时间戳贴到原文行上；容差 0.25 秒，空译文和与原文完全相同的行跳过。
+fn apply_translation(lines:&mut [LyricsLine], raw:&str) {
+    if !lines.iter().any(|line|!line.text.trim().is_empty()){return;}
+    let translated=parse_lrc_without_file_offset(raw);
+    if translated.lines.is_empty(){return;}
+    for line in lines.iter_mut() {
+        if line.translation.is_some(){continue;}
+        let hit=translated.lines.iter().find(|t|(t.t-line.t).abs()<=0.25)
+            .map(|t|t.text.trim()).filter(|t|!t.is_empty() && *t!=line.text.trim());
+        if let Some(text)=hit {line.translation=Some(text.to_owned());}
+    }
 }
 
 pub fn fetch(track: &str, artist: &str, duration_secs: f64) -> Result<Lyrics, FetchError> {
@@ -511,7 +567,8 @@ fn read_cache(path:&std::path::Path)->Option<Lyrics> {
     let lyrics=if let Some(json)=raw.strip_prefix("DAOZAI_TIMED_LYRICS_1\n") {
         let lines:Vec<LyricsLine>=serde_json::from_str(json).ok()?;
         if lines.len()>MAX_LINES || lines.iter().any(|l|!l.t.is_finite() || !(0.0..=86400.0).contains(&l.t)
-            || l.text.len()>MAX_LINE_TEXT || !valid_spans(&l.text,&l.spans)
+            || l.text.len()>MAX_LINE_TEXT || l.translation.as_ref().is_some_and(|text|text.len()>MAX_LINE_TEXT)
+            || !valid_spans(&l.text,&l.spans)
             || l.spans.first().is_some_and(|s| s.start_ms as f32 + 1.0 < l.t * 1000.0))
             || lines.windows(2).any(|ls|ls[0].t>ls[1].t) { return None; }
         Lyrics{lines,synced:true}
@@ -521,7 +578,8 @@ fn read_cache(path:&std::path::Path)->Option<Lyrics> {
 
 fn write_cache(path:&std::path::Path,lyrics:&Lyrics) {
     if let Some(parent)=path.parent(){if std::fs::create_dir_all(parent).is_err(){return;}}
-    if lyrics.lines.iter().any(|line|!line.spans.is_empty()) {
+    // 逐字时间轴和译文都只能放进 JSON 缓存：纯 LRC 每行只有一个正文。
+    if lyrics.lines.iter().any(|line|!line.spans.is_empty() || line.translation.is_some()) {
         if let Ok(json)=serde_json::to_string(&lyrics.lines) {
             let timed=format!("DAOZAI_TIMED_LYRICS_1\n{json}");
             if timed.len()<=TIMED_CACHE_LIMIT {
@@ -733,7 +791,12 @@ fn fetch_netease_song(base:&str,id:u64)->Result<Lyrics,FetchError>{
     if result.get("code").and_then(|v|v.as_i64())!=Some(200){return Err(FetchError::Unavailable("网易云取词未成功".into()));}
     if result.get("nolyric").and_then(|v|v.as_bool())==Some(true) || result.get("uncollected").and_then(|v|v.as_bool())==Some(true){return Err(FetchError::NotFound);}
     let raw=result.pointer("/lrc/lyric").and_then(|v|v.as_str()).filter(|s|!s.trim().is_empty()).ok_or(FetchError::NotFound)?;
-    Ok(lyrics_from_text(raw))
+    let mut lyrics=lyrics_from_text(raw);
+    // 同一个请求已经带了 tv=-1：译文在 tlyric 里，过去只读了 lrc。
+    if lyrics.synced {
+        if let Some(translated)=result.pointer("/tlyric/lyric").and_then(|v|v.as_str()) {apply_translation(&mut lyrics.lines,translated);}
+    }
+    Ok(lyrics)
 }
 
 fn is_credit(text:&str)->bool {
@@ -784,7 +847,11 @@ fn fetch_qqmusic(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,F
         };
         if result["code"].as_i64()!=Some(0){failure=FetchError::Unavailable("QQ 音乐取词未成功".into());continue;}
         if let Some(raw)=result["lyric"].as_str().filter(|raw|!raw.trim().is_empty()) {
-            let lyrics=lyrics_from_text(raw);
+            let mut lyrics=lyrics_from_text(raw);
+            // QQ 的接口在有译文时多返回一个 trans 字段，格式与 lyric 相同。
+            if lyrics.synced {
+                if let Some(translated)=result["trans"].as_str() {apply_translation(&mut lyrics.lines,translated);}
+            }
             if lyrics.synced{return Ok(lyrics);}
             if plain.is_none(){plain=Some(lyrics);}
         }
@@ -1516,5 +1583,40 @@ mod tests {
     #[test]
     fn urlencode_escapes_spaces_and_symbols() {
         assert_eq!(urlencode("a b&c"), "a%20b%26c");
+    }
+
+    #[test]
+    fn translation_lrc_merges_by_timestamp_and_skips_strays() {
+        let mut lyrics=parse_lrc("[00:01.00]I love you\n[00:05.00]Goodbye");
+        apply_translation(&mut lyrics.lines,"[00:01.00]我爱你\n[00:05.00]再见\n[00:09.00]没人");
+        assert_eq!(lyrics.lines[0].translation.as_deref(),Some("我爱你"));
+        assert_eq!(lyrics.lines[1].translation.as_deref(),Some("再见"));
+        assert!(lyrics.lines.iter().all(|line|line.translation.as_deref()!=Some("没人")));
+        // 译文和原文一字不差时不必多占一行。
+        let mut same=parse_lrc("[00:01.00]Hello");
+        apply_translation(&mut same.lines,"[00:01.00]Hello");
+        assert!(same.lines[0].translation.is_none());
+    }
+
+    #[test]
+    fn krc_language_segment_carries_translation_line_by_line() {
+        use base64::Engine;
+        let json=r#"{"content":[{"type":0,"lyricContent":[["Romanized"]]},{"type":1,"lyricContent":[["中文一"],["中文二"]]}]}"#;
+        let encoded=base64::engine::general_purpose::STANDARD.encode(json);
+        let raw=format!("[language:{encoded}]\n[1000,2000]<0,500,0>Hello\n[4000,2000]<0,500,0>World");
+        let lyrics=parse_krc(&raw);
+        assert_eq!(lyrics.lines[0].translation.as_deref(),Some("中文一"));
+        assert_eq!(lyrics.lines[1].translation.as_deref(),Some("中文二"));
+    }
+
+    #[test]
+    fn cache_round_trip_keeps_translation() {
+        let mut lyrics=parse_lrc("[00:01.00]Hello");
+        lyrics.lines[0].translation=Some("你好".into());
+        let path=std::env::temp_dir().join(format!("daozai-translation-cache-{}.lrc",std::process::id()));
+        write_cache(&path,&lyrics);
+        let restored=read_cache(&path).expect("cached lyrics");
+        assert_eq!(restored.lines[0].translation.as_deref(),Some("你好"));
+        std::fs::remove_file(path).ok();
     }
 }
