@@ -983,7 +983,7 @@ impl LocalPlugins {
         self.jobs.get(id).is_some_and(|job| job.settings_refresh)
     }
 
-    fn submit_action(
+    pub(super) fn submit_action(
         &mut self,
         ctx: &eframe::egui::Context,
         id: &str,

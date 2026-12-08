@@ -2416,7 +2416,7 @@ impl App {
         self.island_lyric_layout=Some(galley);
     }
 
-    pub(crate) fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active}
+    pub fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active}
     pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn lyric_focus_space(&self)->f32 {if self.pomo.running{crate::focus_bar::LYRIC_WIDTH+10.0}else{0.0}}
@@ -2739,14 +2739,28 @@ impl App {
         #[cfg(all(windows, feature="sdk-js"))]
         let (plugin_drop_hovered, dropped) = {
             self.plugin_file_drop.poll(&self.plugins);
-            let target = self.active_file_drop(env).filter(|_| {
+            // The OLE event already hit this island. The cursor sampled for this frame can
+            // have moved since delivery, and the selected launcher may still be expanding.
+            let launcher = self.launcher_drop_page(env).filter(|_| hovering_files || !dropped.is_empty()).map(str::to_owned);
+            if launcher.is_some() {
+                self.drag_hot = false;
+                self.drag_departing = false;
+                self.drag_saved = None;
+                if !self.open { self.show_page(self.page); }
+            }
+            let target = launcher.as_deref().or_else(|| self.active_file_drop(env).filter(|_| {
                 env.cursor.is_some_and(|cursor| self.file_drop_panel(win).contains(cursor))
-            });
+            }));
             if let Some(id) = target.filter(|_| !dropped.is_empty()).map(str::to_owned) {
                 ctx.input_mut(|input| input.raw.dropped_files.clear());
-                if let Err(error) = self.plugin_file_drop.start(&self.plugins, &id, dropped, &ctx) {
+                let result = match self.plugins.try_drop_launch_apps(&id, &dropped) {
+                    Some(result) => result.map_err(|error| error.to_string()),
+                    None => self.plugin_file_drop.start(&self.plugins, &id, dropped, &ctx),
+                };
+                if let Err(error) = result {
                     self.messenger_unavailable(error);
                 }
+                ctx.request_repaint();
                 (hovering_files, Vec::new())
             } else { (hovering_files && target.is_some(), dropped) }
         };
@@ -3341,9 +3355,15 @@ impl App {
         let editing = self.is_editing();
         #[cfg(feature="sdk-js")]
         let editing = editing || self.plugin_keyboard.is_some() && self.open;
-        let shelf_drop_zone = || self.settings.visible_pages[3].then(||rel(if side {self.island_rect(win,PW,self.expanded_height()).translate(offset)} else {orient(Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,96.0)))}));
+        let drop_approach = || if side {self.island_rect(win,PW,self.expanded_height()).translate(offset)}
+            else {orient(Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,96.0)))};
+        let shelf_drop_zone = || self.settings.visible_pages[3].then(|| rel(drop_approach()));
         #[cfg(all(windows, feature="sdk-js"))]
-        let file_drop_zone = self.active_file_drop(env).map(|_| rel(panel.intersect(win))).or_else(shelf_drop_zone);
+        let file_drop_zone = if self.launcher_drop_page(env).is_some() {
+            Some(rel(panel.union(drop_approach()).intersect(win)))
+        } else {
+            self.active_file_drop(env).map(|_| rel(panel.intersect(win))).or_else(shelf_drop_zone)
+        };
         #[cfg(not(all(windows, feature="sdk-js")))]
         let file_drop_zone = shelf_drop_zone();
         FrameOut {
@@ -3378,16 +3398,35 @@ impl App {
     }
 
     #[cfg(all(windows, feature="sdk-js"))]
+    fn current_status_page_id(&self) -> Option<&str> {
+        self.status_pages.get(self.page.checked_sub(PAGE_NAMES.len())?).map(|(id, _)| id.as_str())
+    }
+
+    #[cfg(all(windows, feature="sdk-js"))]
+    fn launcher_page(&self) -> Option<&str> {
+        self.current_status_page_id().filter(|id| self.plugins.accepts_launch_app_drop(id))
+    }
+
+    #[cfg(all(windows, feature="sdk-js"))]
+    fn plugin_drop_available(&self, env: &Env) -> bool {
+        !self.is_editing() && self.position_drag.is_none() && self.drag_glide.is_none()
+            && !self.plugin_notice_detail_open() && !env.screen_locked && !env.fullscreen_hidden
+    }
+
+    #[cfg(all(windows, feature="sdk-js"))]
+    fn launcher_drop_page(&self, env: &Env) -> Option<&str> {
+        self.launcher_page().filter(|_| self.plugin_drop_available(env))
+    }
+
+    #[cfg(all(windows, feature="sdk-js"))]
     fn active_file_drop(&self, env: &Env) -> Option<&str> {
-        if !self.open || self.reveal <= 0.95 || self.drag_hot || self.drag_departing || self.is_editing()
-            || self.position_drag.is_some() || self.drag_glide.is_some()
-            || self.plugin_notice_detail_open() || env.screen_locked || env.fullscreen_hidden
+        if !self.open || self.reveal <= 0.95 || self.drag_hot || self.drag_departing
+            || !self.plugin_drop_available(env)
             || self.page_from != self.page && self.page_e() < PAGE_TURN_DURATION
         {
             return None;
         }
-        let (id, _) = self.status_pages.get(self.page.checked_sub(PAGE_NAMES.len())?)?;
-        self.plugins.file_drop_spec(id).map(|_| id.as_str())
+        self.current_status_page_id().filter(|id| self.plugins.file_drop_spec(id).is_some())
     }
 
     #[cfg(all(windows, feature="sdk-js"))]
@@ -4431,6 +4470,8 @@ impl App {
     // 面板主体：页标题 + 页面（带切页过渡）+ 翻页箭头 + 页码豆
     // ---------------------------------------------------------------
     fn shows_hold_open(&self)->bool {
+        #[cfg(all(windows, feature="sdk-js"))]
+        if self.launcher_page().is_some() { return true; }
         self.hold_open || self.page==SHELF_PAGE && self.calendar.draft.is_none() && self.task_dialog.is_none()
     }
 

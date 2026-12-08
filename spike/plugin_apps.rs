@@ -4,6 +4,9 @@ use super::*;
 #[cfg(windows)]
 use eframe::egui;
 
+#[cfg(windows)]
+pub(super) const MAX_LAUNCH_APPS: usize = 24;
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Grant {
     pub(super) target: PathBuf,
@@ -72,31 +75,73 @@ fn shortcut_target(path: &Path) -> Result<PathBuf> {
 
 #[cfg(windows)]
 impl LocalPlugins {
+    pub(crate) fn accepts_launch_app_drop(&self, plugin: &str) -> bool {
+        self.records.get(plugin).is_some_and(|record| {
+            record.enabled && !record.status_page_disabled && !record.market_revoked
+                && record.package.as_ref().is_some_and(|package| {
+                    package.manifest.is_status_page()
+                        && package.manifest.has_capability("apps.launch")
+                })
+        })
+    }
+
+    /// Handle only a drop on the active plugin page. Other formats may still
+    /// be handled by the plugin's ordinary file drop handler.
+    pub(crate) fn try_drop_launch_apps(&mut self, plugin: &str, paths: &[PathBuf]) -> Option<Result<()>> {
+        if paths.is_empty() || !self.accepts_launch_app_drop(plugin) {
+            return None;
+        }
+        if !paths.iter().all(|path| extension(path, "exe") || extension(path, "lnk")) {
+            return if self.file_drop_spec(plugin).is_some() {
+                None
+            } else {
+                Some(Err(fail("请拖入本机 EXE 或指向本机 EXE 的无参数快捷方式")))
+            };
+        }
+        Some(self.update_launch_apps(plugin, paths.iter().map(PathBuf::as_path), None))
+    }
+
     pub(super) fn set_launch_app(&mut self, plugin: &str, picked: Option<&Path>, remove: Option<&str>) -> Result<()> {
+        self.update_launch_apps(plugin, picked.into_iter(), remove)
+    }
+
+    fn update_launch_apps<'a>(
+        &mut self,
+        plugin: &str,
+        picked: impl ExactSizeIterator<Item = &'a Path>,
+        remove: Option<&str>,
+    ) -> Result<()> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::fmt::Write;
+
         let mut record = self.installed(plugin)?;
         if !record.package.as_ref().unwrap().manifest.has_capability("apps.launch") {
             return Err(fail("此插件未声明本机应用启动权限"));
         }
-        if let Some(path) = picked {
-            use ring::rand::{SecureRandom, SystemRandom};
-            use std::fmt::Write;
-            if record.launch_apps.len() >= 8 {
-                return Err(fail("同一插件最多可授权 8 个本机应用"));
-            }
+        if picked.len() > MAX_LAUNCH_APPS.saturating_sub(record.launch_apps.len()) {
+            return Err(fail(&format!("同一插件最多可授权 {MAX_LAUNCH_APPS} 个本机应用")));
+        }
+        let random = SystemRandom::new();
+        for path in picked {
             let grant = Grant::from_path(path)?;
             if record.launch_apps.values().any(|app| app.target == grant.target) {
                 return Err(fail("已授权同一个本机应用"));
             }
             let mut bytes = [0; 16];
-            SystemRandom::new().fill(&mut bytes).map_err(|_| fail("无法生成应用授权 ID"))?;
+            random.fill(&mut bytes).map_err(|_| fail("无法生成应用授权 ID"))?;
             let mut key = String::with_capacity(32);
             for byte in bytes { write!(key, "{byte:02x}")?; }
             record.launch_apps.insert(key, grant);
-        } else if let Some(key) = remove {
+        }
+        if let Some(key) = remove {
             record.launch_apps.remove(key);
         }
         self.put(plugin, record)?;
-        self.forget_view(plugin);
+        // Keep the existing layout visible while the refreshed list is computed.
+        if let Some(job) = self.jobs.get(plugin) {
+            job.cancelled.store(true, Ordering::Release);
+        }
+        self.next.remove(plugin);
         Ok(())
     }
 

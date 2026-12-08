@@ -77,6 +77,126 @@ fn selection_event_requires_grant_and_only_reaches_the_active_plugin() -> Result
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn launch_app_drop_requires_an_active_plugin_and_saves_at_most_twenty_four_apps() -> Result<()> {
+    use plugin_apps::MAX_LAUNCH_APPS;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::{Interface, PCWSTR},
+        Win32::{
+            Foundation::TRUE,
+            System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            UI::Shell::{IShellLinkW, ShellLink},
+        },
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "daozai-launch-app-drop-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    ));
+    let installed = root.join("installed");
+    let id = "example.launcher";
+    let dir = root.join(id);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+    fs::write(dir.join("main.js"), r#"
+        function refresh(input) {
+            return {status:{state:"idle",label:"Launcher",actions:[{id:"delete",label:"Delete"}]},storage:{
+                count:input.localApps.length,limit:input.localAppsLimit,drops:input.supportsAppDrop
+            }};
+        }
+        function action(input) {
+            const output = refresh(input);
+            const app = input.localApps.find(app => app.name === "First app");
+            return {...output, removeLocalApps: [app.id], storage: {...output.storage, count: input.localApps.length - 1}};
+        }
+    "#)?;
+    let manifest = dir.join("plugin.json");
+    fs::write(&manifest, json!({
+        "id": id, "name": "Launcher", "author": "Example", "version": "1.0.0",
+        "api": 1, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+        "owner": "status", "capabilities": ["status.page", "action", "apps.launch", "storage"],
+        "dataVersion": 1, "permissions": {}, "settings": [],
+    }).to_string())?;
+    let paths = (0..=MAX_LAUNCH_APPS).map(|n| dir.join(format!("app-{n}.exe"))).collect::<Vec<_>>();
+    // Dropping only registers local targets. These placeholder files must never be executed.
+    for path in &paths {
+        fs::write(path, b"app-drop fixture")?;
+    }
+    let mut host = LocalPlugins::open(installed.clone());
+    host.install(&manifest)?;
+    assert!(host.try_drop_launch_apps(id, &paths[..1]).is_none());
+    host.enable(id, true)?;
+    assert!(host.accepts_launch_app_drop(id));
+    settle(&mut host, "2026-12-08");
+    let previous_revision = host.status[id].as_ref().unwrap().0;
+    let unsupported = dir.join("text.txt");
+    fs::write(&unsupported, "ordinary file")?;
+    assert!(host.try_drop_launch_apps(id, &[unsupported]).unwrap().is_err());
+    assert!(host.try_drop_launch_apps(id, &[paths[0].clone(), paths[0].clone()]).unwrap().is_err());
+    assert!(host.records[id].launch_apps.is_empty());
+
+    let shortcut = dir.join("First app.lnk");
+    let with_args = dir.join("App with arguments.lnk");
+    let shortcut_path: Vec<_> = shortcut.as_os_str().encode_wide().chain([0]).collect();
+    let with_args_path: Vec<_> = with_args.as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<_> = paths[0].as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = (|| -> Result<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(PCWSTR(target.as_ptr()))?;
+            let persist = link.cast::<IPersistFile>()?;
+            persist.Save(PCWSTR(shortcut_path.as_ptr()), TRUE)?;
+            link.SetArguments(windows::core::w!("--some-option"))?;
+            persist.Save(PCWSTR(with_args_path.as_ptr()), TRUE)?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            let invalid = host.try_drop_launch_apps(id, &[with_args]);
+            let added = host.try_drop_launch_apps(id, &[shortcut]);
+            CoUninitialize();
+            assert!(invalid.unwrap().is_err());
+            added.unwrap()?;
+        } else {
+            CoUninitialize();
+            result?;
+        }
+    }
+    assert!(host.records[id].launch_apps.values().any(|grant| grant.name == "First app"));
+    host.try_drop_launch_apps(id, &paths[1..MAX_LAUNCH_APPS]).unwrap()?;
+    assert_eq!(host.status[id].as_ref().unwrap().0, previous_revision);
+    assert!(host.try_drop_launch_apps(id, &paths[MAX_LAUNCH_APPS..]).unwrap().is_err());
+    assert_eq!(host.records[id].launch_apps.len(), MAX_LAUNCH_APPS);
+    settle(&mut host, "2026-12-08");
+    assert_eq!(host.records[id].storage, json!({"count":MAX_LAUNCH_APPS,"limit":MAX_LAUNCH_APPS,"drops":true}));
+    assert_eq!(LocalPlugins::open(installed.clone()).records[id].launch_apps.len(), MAX_LAUNCH_APPS);
+    let removed = host.records[id].launch_apps.iter().find(|(_, grant)| grant.name == "First app").unwrap().0.clone();
+    let revision = host.status[id].as_ref().unwrap().0;
+    let ctx = eframe::egui::Context::default();
+    assert!(host.submit_action(&ctx, id, revision, crate::plugin_status_ui::ClickTarget::Button(0)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.records[id].launch_apps.contains_key(&removed) {
+        assert!(Instant::now() < deadline, "delete action should release the grant");
+        host.tick_features_with_visible_status(true, true, false, "2026-12-08", |page| page == id);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let persisted = LocalPlugins::open(installed.clone());
+    assert_eq!(persisted.records[id].launch_apps.len(), MAX_LAUNCH_APPS - 1);
+    assert_eq!(persisted.records[id].storage["count"], MAX_LAUNCH_APPS - 1);
+    assert!(!persisted.records[id].launch_apps.contains_key(&removed));
+    assert!(paths[0].exists(), "only the shortcut grant should be removed");
+    drop(persisted);
+    host.try_drop_launch_apps(id, &paths[..1]).unwrap()?;
+    assert_eq!(LocalPlugins::open(installed).records[id].launch_apps.len(), MAX_LAUNCH_APPS);
+    host.set_status_page_enabled(id, false)?;
+    assert!(!host.accepts_launch_app_drop(id));
+    assert!(host.try_drop_launch_apps(id, &paths[..1]).is_none());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn settle(host: &mut LocalPlugins, today: &str) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
