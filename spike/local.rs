@@ -252,6 +252,34 @@ struct MailViewEntry {
     start_date_setting: Option<String>,
     aliases_setting: Option<String>,
 }
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MusicBarSpectrumEntry {
+    style: Option<String>,
+    color: Option<String>,
+    bars: Option<u8>,
+    custom_color: Option<String>,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MusicBarControlsEntry {
+    mode: Option<String>,
+    visibility: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MusicBarEntry {
+    version: u32,
+    #[serde(default)]
+    spectrum: MusicBarSpectrumEntry,
+    #[serde(default)]
+    controls: MusicBarControlsEntry,
+    spectrum_style_setting: Option<String>,
+    spectrum_color_setting: Option<String>,
+    bar_count_setting: Option<String>,
+    quick_controls_setting: Option<String>,
+    controls_visibility_setting: Option<String>,
+}
 
 #[cfg(windows)]
 fn loopback_secret(plugin: &str, bearer: bool) -> std::io::Result<Option<String>> {
@@ -393,6 +421,7 @@ impl Record {
                 && (package.canvas_images.is_empty()
                     || manifest.supports_canvas_images() && canvas_images::valid_snapshot(&package.canvas_images))
                 && package.validate_mail_view().is_ok()
+                && package.validate_music_bar().is_ok()
                 && package.validate_page_shortcut_colors().is_ok()
                 && package.validate_appearance().is_ok()
                 && package.valid_font_assets()
@@ -581,6 +610,10 @@ impl Manifest {
         self.runtime == "assets" && self.has_capability("mail.view")
     }
 
+    fn is_music_bar(&self) -> bool {
+        self.runtime == "assets" && self.has_capability("music.bar")
+    }
+
     fn is_page_shortcuts(&self) -> bool {
         self.runtime == "assets" && self.capabilities.as_slice() == ["navigation.shortcuts"]
     }
@@ -661,7 +694,7 @@ impl Manifest {
     fn source_limit(&self) -> u64 {
         if self.is_material() {
             MATERIAL_SOURCE_LIMIT
-        } else if self.is_mail_view() {
+        } else if self.is_mail_view() || self.is_music_bar() {
             4096
         } else if self.is_page_shortcuts() {
             PAGE_SHORTCUT_SOURCE_LIMIT
@@ -831,6 +864,12 @@ impl Manifest {
                 || !m.permissions.is_empty() || m.material.is_some()
             {
                 return Err(fail("邮箱视图只支持无权限的 mail-view.json 资源入口"));
+            }
+        } else if m.is_music_bar() {
+            if m.entry != "music-bar.json" || m.refresh_seconds != default_refresh()
+                || !m.permissions.is_empty() || m.material.is_some()
+            {
+                return Err(fail("音乐歌词条插件只支持无权限的 music-bar.json 资源入口"));
             }
         } else if m.runtime == "assets" {
             if !m.is_page_shortcuts()
@@ -1045,6 +1084,7 @@ impl Package {
             settings_info: OnceLock::new(),
         };
         package.validate_mail_view()?;
+        package.validate_music_bar()?;
         package.validate_page_shortcut_colors()?;
         if package.manifest.appearance_kind() != Some(appearance_assets::Kind::PetBody) {
             package.validate_appearance()?;
@@ -1159,6 +1199,112 @@ impl Package {
             }
         }
         Ok(view)
+    }
+
+    fn validate_music_bar(&self) -> Result<()> {
+        if self.manifest.is_music_bar() {
+            self.music_bar(&Values::new())?;
+        }
+        Ok(())
+    }
+
+    fn music_bar(&self, values: &Values) -> Result<crate::music_bar::MusicBarConfig> {
+        use crate::music_bar::{
+            ControlsVisibility, MusicBarConfig, QuickControls, SpectrumColor, SpectrumStyle,
+            parse_hex_rgb,
+        };
+        let entry: MusicBarEntry = serde_json::from_str(&self.source)
+            .map_err(|_| fail("无效的音乐歌词条入口"))?;
+        if entry.version != 1 {
+            return Err(fail("不支持的音乐歌词条版本"));
+        }
+        let custom_rgb = match entry.spectrum.custom_color.as_deref() {
+            Some(hex) => Some(parse_hex_rgb(hex).ok_or_else(|| fail("自定义频谱颜色须为 #RRGGBB"))?),
+            None => None,
+        };
+        let mut style = match entry.spectrum.style.as_deref() {
+            Some(s) => SpectrumStyle::parse(s).ok_or_else(|| fail("不支持的频谱样式"))?,
+            None => SpectrumStyle::Bars,
+        };
+        let parse_color = |raw: &str, rgb: Option<[u8; 3]>| -> Result<SpectrumColor> {
+            match raw {
+                "theme" => Ok(SpectrumColor::Theme),
+                "accent" => Ok(SpectrumColor::Accent),
+                "artwork" => Ok(SpectrumColor::Artwork),
+                "custom" => rgb
+                    .map(SpectrumColor::Custom)
+                    .ok_or_else(|| fail("使用 custom 颜色时须提供 customColor")),
+                _ => Err(fail("不支持的频谱颜色模式")),
+            }
+        };
+        let mut color = match entry.spectrum.color.as_deref() {
+            Some(c) => parse_color(c, custom_rgb)?,
+            None => SpectrumColor::Theme,
+        };
+        let mut bars = entry.spectrum.bars.unwrap_or(5);
+        if !(5..=9).contains(&bars) {
+            return Err(fail("频谱密度须在 5 至 9 之间"));
+        }
+        let mut controls = match entry.controls.mode.as_deref() {
+            Some(m) => QuickControls::parse(m).ok_or_else(|| fail("不支持的快捷控制模式"))?,
+            None => QuickControls::PrevPlayNext,
+        };
+        let mut visibility = match entry.controls.visibility.as_deref() {
+            Some(v) => ControlsVisibility::parse(v).ok_or_else(|| fail("不支持的控制栏显示时机"))?,
+            None => ControlsVisibility::Always,
+        };
+
+        let mut used_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut bind = |slot: Option<&str>, expected_kind: &str| -> Result<Option<(&Field, String)>> {
+            let Some(key) = slot else { return Ok(None); };
+            if !used_keys.insert(key.to_owned()) {
+                return Err(fail("音乐歌词条不能重复绑定同一个设置键"));
+            }
+            let Some(field) = self.manifest.settings.iter().find(|f| f.key == key && f.kind == expected_kind) else {
+                return Err(fail("音乐歌词条引用了不存在或类型不符的设置"));
+            };
+            let value = values.get(key).unwrap_or(&field.default);
+            if !valid_field(field, value) {
+                return Err(fail("音乐歌词条设置值无效"));
+            }
+            Ok(Some((field, value.clone())))
+        };
+
+        if let Some((field, value)) = bind(entry.spectrum_style_setting.as_deref(), "choice")? {
+            if !field.choices.as_ref().is_some_and(|list| list.iter().all(|c| SpectrumStyle::parse(&c.value).is_some())) {
+                return Err(fail("频谱样式设置包含无效选项"));
+            }
+            style = SpectrumStyle::parse(&value).ok_or_else(|| fail("频谱样式设置值无效"))?;
+        }
+        if let Some((field, value)) = bind(entry.spectrum_color_setting.as_deref(), "choice")? {
+            if !field.choices.as_ref().is_some_and(|list| list.iter().all(|c| parse_color(&c.value, custom_rgb).is_ok())) {
+                return Err(fail("频谱颜色设置包含无效选项或缺少 customColor"));
+            }
+            color = parse_color(&value, custom_rgb)?;
+        }
+        if let Some((field, value)) = bind(entry.bar_count_setting.as_deref(), "number")? {
+            let min = field.min.unwrap_or(0.0);
+            let max = field.max.unwrap_or(0.0);
+            if min < 5.0 || max > 9.0 {
+                return Err(fail("频谱密度设置范围须在 5 至 9 之间"));
+            }
+            let parsed = value.trim().parse::<f32>().map_err(|_| fail("频谱密度设置值无效"))?;
+            bars = parsed.round().clamp(5.0, 9.0) as u8;
+        }
+        if let Some((field, value)) = bind(entry.quick_controls_setting.as_deref(), "choice")? {
+            if !field.choices.as_ref().is_some_and(|list| list.iter().all(|c| QuickControls::parse(&c.value).is_some())) {
+                return Err(fail("快捷控制设置包含无效选项"));
+            }
+            controls = QuickControls::parse(&value).ok_or_else(|| fail("快捷控制设置值无效"))?;
+        }
+        if let Some((field, value)) = bind(entry.controls_visibility_setting.as_deref(), "choice")? {
+            if !field.choices.as_ref().is_some_and(|list| list.iter().all(|c| ControlsVisibility::parse(&c.value).is_some())) {
+                return Err(fail("控制栏显示时机设置包含无效选项"));
+            }
+            visibility = ControlsVisibility::parse(&value).ok_or_else(|| fail("控制栏显示时机设置值无效"))?;
+        }
+
+        Ok(MusicBarConfig { style, color, bars, controls, visibility })
     }
 
     fn validate_page_shortcut_colors(&self) -> Result<()> {
@@ -1745,6 +1891,12 @@ impl LocalPlugins {
         {
             return Err(fail("只能启用一个邮箱视图，请先停用当前使用的插件"));
         }
+        if r.enabled && r.package.as_ref().is_some_and(|p| p.manifest.is_music_bar())
+            && self.records.iter().any(|(other, record)| other != id && record.enabled
+                && record.package.as_ref().is_some_and(|p| p.manifest.is_music_bar()))
+        {
+            return Err(fail("只能启用一个音乐歌词条插件，请先停用当前使用的插件"));
+        }
         let shortcuts_changed = r.is_page_shortcuts()
             || self.records.get(id).is_some_and(Record::is_page_shortcuts);
         if r.enabled
@@ -1799,6 +1951,12 @@ impl LocalPlugins {
         let (id, record) = self.records.iter().find(|(_, record)| record.enabled
             && record.package.as_ref().is_some_and(|package| package.manifest.is_mail_view()))?;
         Some((id.as_str(), record.package.as_ref()?.mail_view(&record.values).ok()?))
+    }
+
+    pub(crate) fn active_music_bar(&self) -> Option<(&str, crate::music_bar::MusicBarConfig)> {
+        let (id, record) = self.records.iter().find(|(_, record)| record.enabled
+            && record.package.as_ref().is_some_and(|package| package.manifest.is_music_bar()))?;
+        Some((id.as_str(), record.package.as_ref()?.music_bar(&record.values).ok()?))
     }
 
     pub(crate) fn active_page_shortcut_colors(&self) -> Option<&BTreeMap<String, [u8; 3]>> {
