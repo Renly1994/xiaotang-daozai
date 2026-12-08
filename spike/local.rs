@@ -1278,6 +1278,9 @@ impl Package {
         if self.manifest.has_capability("quota.read") {
             input["quotaAccounts"] = json!(quota_accounts.unwrap_or_default());
         }
+        if self.manifest.has_capability("status.canvas") && self.manifest.has_capability("action") {
+            input["supportsCanvasReorder"] = Value::Bool(true);
+        }
         let launch_apps = launch_apps.filter(|_| self.manifest.has_capability("apps.launch"));
         if self.manifest.has_capability("apps.launch") {
             input["localApps"] = Value::Array(launch_apps.into_iter().flatten()

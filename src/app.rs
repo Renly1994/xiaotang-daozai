@@ -2927,7 +2927,10 @@ impl App {
             } else {
                 self.plugins.expire_island_prompts();
             }
-            want || self.open && (self.plugin_keyboard.is_some() || self.plugins.island_prompt_pending())
+            let canvas_dragging = self.plugin_canvas_frame.as_ref()
+                .is_some_and(|(page, frame)| *page == self.page && frame.canvas_dragging);
+            want || self.open && (self.plugin_keyboard.is_some() || self.plugins.island_prompt_pending()
+                || canvas_dragging && ctx.input(|input| input.pointer.primary_down()))
         };
         let was_open = self.open;
         self.morph(want, inside, env.t, dt);

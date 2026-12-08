@@ -29,12 +29,12 @@ impl Grant {
     }
 
     pub(super) fn texture(&self, ctx: &egui::Context, key: &str) -> Option<(egui::TextureId, egui::Vec2)> {
-        let cache = egui::Id::new(("approved-app-icon", key));
+        let cache = egui::Id::new(("approved-app-icon-large", key));
         if let Some(texture) = ctx.data(|data| data.get_temp::<Option<egui::TextureHandle>>(cache)) {
             return texture.map(|texture| (texture.id(), texture.size_vec2()));
         }
         let texture = source_read::open_local_file(&self.target, &AtomicBool::new(false)).ok()
-            .and_then(|_approved| crate::icons::shell_icon(&self.target))
+            .and_then(|_approved| crate::icons::launcher_icon(&self.target))
             .map(|image| ctx.load_texture(key, image, egui::TextureOptions::LINEAR));
         ctx.data_mut(|data| data.insert_temp(cache, texture.clone()));
         texture.map(|texture| (texture.id(), texture.size_vec2()))
