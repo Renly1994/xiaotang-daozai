@@ -100,6 +100,7 @@ pub mod smtc;
 pub mod music_volume;
 pub mod theme;
 pub mod settings_theme;
+pub mod taskbar_layout;
 mod updates;
 mod supporters;
 #[cfg(windows)]

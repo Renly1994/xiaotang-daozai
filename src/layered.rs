@@ -208,6 +208,10 @@ impl Layered {
     }
 
     pub(crate) fn display(&self) -> HWND { self.display }
+    pub(crate) fn contains_frame(&self,size:[usize;2],rgba:&[u8])->bool {
+        self.origin==[0,0] && self.size==(size[0] as i32,size[1] as i32)
+            && self.last==Some(image_hash(size,rgba))
+    }
 
     fn ensure_bitmap(&mut self, w: i32, h: i32) -> bool {
         if self.size == (w, h) && !self.bits.is_null() { return true; }

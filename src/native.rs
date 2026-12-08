@@ -1104,7 +1104,41 @@ impl Window {
 
     /// 系统背景模糊是否正在生效（毛玻璃皮肤据此选择着色深浅）。
     pub fn blur_active(&self)->bool {self.blur}
+    /// Move the live compositor to the transition without hiding/recreating its brush.
+    pub fn take_transition_backdrop(&mut self)->Option<crate::composition::Backdrop> {
+        let backdrop=self.backdrop.take();
+        if backdrop.is_some(){self.blur=false;}
+        backdrop
+    }
+    pub fn adopt_transition_backdrop(&mut self,backdrop:crate::composition::Backdrop) {
+        let _=backdrop.set_opacity(1.0);
+        self.apply_capture_to_new_window(backdrop.hwnd(),"岛仔毛玻璃底板");
+        if let Some(mut previous)=self.backdrop.replace(backdrop){previous.hide();}
+        self.blur=true;
+    }
     pub fn opaque_surface(&self)->bool {self.opaque_surface}
+
+    pub fn transition_owner(&self)->HWND {self.hwnd}
+
+    /// A mirrored transition renders the complete canvas while the input/visible region is empty.
+    pub fn prepare_transition_canvas(&mut self) {
+        if self.crop.applied.is_some() {
+            if let Some(canvas)=self.canvas_rect() {self.restore_full_canvas(canvas);}
+        }
+    }
+
+    /// 退出前先藏好所有自有显示层，避免清理图形上下文时露出原窗口的最后一帧。
+    pub fn hide_for_exit(&mut self) {
+        unsafe {
+            let _=ShowWindow(self.hwnd,SW_HIDE);
+            let region=CreateRectRgn(0,0,0,0);
+            if SetWindowRgn(self.hwnd,region,false)==0 {let _=DeleteObject(region);}
+        }
+        if let Some(backdrop)=&mut self.backdrop {backdrop.hide();}
+        if let Some(bridge)=&mut self.crop.bridge {bridge.detach(self.hwnd);}
+        self.crop.bridge_visible=false;
+        if let Layering::Active(layered)=&mut self.layering {layered.sync(self.hwnd,false);}
+    }
 
     #[cfg(feature = "sdk-material")]
     pub fn material_window(&self) -> Option<HWND> {
@@ -1123,14 +1157,37 @@ impl Window {
         self.crop.full.map(|rect| [rect.right as u32, rect.bottom as u32])
     }
 
+    /// 当前截图表面的物理尺寸，以及相对于逻辑画布的裁剪偏移。
+    /// 任务栏镜像保存请求时的几何信息，不用下一帧的窗口位置解释旧截图。
+    pub fn readback_geometry(&self) -> Option<([usize; 2], [i32; 2])> {
+        let mut client=RECT::default();
+        unsafe {GetClientRect(self.hwnd,&mut client).ok()?;}
+        let (width,height)=(client.right-client.left,client.bottom-client.top);
+        (width>0 && height>0).then(||([width as usize,height as usize],self.paint_offset().unwrap_or_default()))
+    }
+
+    /// 交一帧读回的画面（RGBA，已预乘）。返回画面是否变化。
+    /// 首帧看读回的画面有没有真正的透明像素：有就原样交给分层窗口；没有（部分 AMD 显卡的 OpenGL）
+    /// 就按岛体轮廓补算边缘 alpha——普通模式也不再退回逐像素「有或没有」的轮廓裁剪。
+
     pub fn present_frame(&mut self,size:[usize;2],rgba:&[u8])->bool {
         self.present_readback(size, rgba, None).unwrap_or(false)
+    }
+
+    /// Upload the exact final tagged frame while the input owner remains hidden.
+    /// A successful no-change upload is ready too; rejected sizes/errors are not.
+    pub fn prepare_taskbar_handoff(&mut self,size:[usize;2],rgba:&[u8])->bool {
+        if !self.wants_frames(){return true;}
+        if self.present_readback(size,rgba,None).is_none() {return false;}
+        let frame=if self.outline.active {self.outline.apply(size,rgba)} else {rgba};
+        matches!(&self.layering,Layering::Active(layered) if layered.contains_frame(size,frame))
     }
 
     /// 交付一帧预乘 RGBA。画面无效时返回 None，请求一张新的整帧。
     pub fn present_readback(&mut self, size: [usize; 2], rgba: &[u8], region: Option<eframe::egui_wgpu::capture::ReadbackRegion>) -> Option<bool> {
         if !self.wants_frames() { return Some(false); }
         if size.contains(&0) || rgba.len() != size[0] * size[1] * 4 { return None; }
+
         if let Some(region) = region {
             if self.layered_readback_surface() != Some(region.surface) || size != region.size.map(|axis| axis as usize) {
                 return None;
@@ -1433,6 +1490,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        self.hide_for_exit();
         self.set_page_scroll_area(None,1.0);
         if CLICK_THROUGH_HOLD.get().hwnd == self.hwnd {
             CLICK_THROUGH_HOLD.set(ClickThroughHold::default());
@@ -1617,6 +1675,8 @@ mod tests {
                 native.layering=Layering::Starting(None);
                 update(&mut native);
                 assert!(native.present_frame([32,16],&frame));
+                assert!(native.prepare_taskbar_handoff([32,16],&frame),"identical final pixels are ready without a new upload");
+                assert!(!native.prepare_taskbar_handoff([16,16],&frame[..16*16*4]),"wrong-size final frames cannot release a transition");
                 let Layering::Active(layered)=&native.layering else {panic!("有效首帧应接管显示")};
                 assert!(!IsWindowVisible(layered.display()).as_bool(),"命中区域开放前保持不显示");
                 let mut alpha=0;
@@ -1658,6 +1718,12 @@ mod tests {
                 let complete = native.outline.frame.clone();
                 assert_eq!(native.present_readback([32, 16], &complete, None), Some(false));
                 assert!(!native.outline.active, "完整的透明帧恢复后重新使用原始 alpha");
+                let display_hwnd=match &native.layering {Layering::Active(layered)=>layered.display(),_=>panic!("missing layered display")};
+                native.hide_for_exit();
+                assert!(!IsWindowVisible(hwnd).as_bool(),"退出时原窗口先隐藏");
+                assert!(!IsWindowVisible(display_hwnd).as_bool(),"退出时独立显示层同时隐藏");
+                assert_eq!(GetWindowRgnBox(hwnd,&mut RECT::default()),NULLREGION,"清理过程中也不能露出旧轮廓");
+
             }
             *hit().lock().unwrap_or_else(|e|e.into_inner())=saved;
             let _=DestroyWindow(hwnd);

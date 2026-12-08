@@ -736,6 +736,25 @@ impl App {
     pub(crate) fn paint_performance_bar(&self, c: &Card, x: f32) {
         self.paint_performance_style(c, x, self.settings.performance_bar, &self.settings.performance_metric_order);
     }
+    fn taskbar_gauge_width(&self,c:&Card,i:usize)->f32 {
+        crate::taskbar_layout::ICON_SIZE+crate::taskbar_layout::ICON_GAP+crate::taskbar_layout::value_width(c,&percent(metric(&self.performance.latest,i)),"88%")
+    }
+    pub(crate) fn taskbar_performance_width(&self,c:&Card)->f32 {
+        if self.settings.performance_bar==BarStyle::Gauges {(0..3).map(|i|self.taskbar_gauge_width(c,i)).sum::<f32>()+2.0*crate::taskbar_layout::RELATED_GAP}
+        else {self.settings.performance_bar.width(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order)*1.3}
+    }
+    pub(crate) fn paint_taskbar_performance(&self,c:&Card,x:f32) {
+        if self.settings.performance_bar!=BarStyle::Gauges {
+            self.paint_performance_bar(&c.scaled(x,15.0,1.3),x);return;
+        }
+        let mut left=x-self.taskbar_performance_width(c)/2.0;
+        for i in 0..3 {
+            gauge(c,left+10.0,15.0,10.0,1.7,metric(&self.performance.latest,i),COLORS[i],false);
+            c.centered_text(left+10.0,15.0,LETTERS[i],9.0,W::Semibold,secondary(COLORS[i]),H::Center);
+            crate::taskbar_layout::paint_value(c,left+20.0+crate::taskbar_layout::ICON_GAP,15.0,&percent(metric(&self.performance.latest,i)),"88%",crate::theme::WHITE);
+            left+=self.taskbar_gauge_width(c,i)+crate::taskbar_layout::RELATED_GAP;
+        }
+    }
     fn paint_performance_style(&self, c: &Card, x: f32, style: BarStyle, order: &[Metric]) {
         let r = &self.performance.latest;
         match style {
@@ -819,6 +838,20 @@ impl App {
 
     // ---------- 常驻：侧边停靠 ----------
 
+    pub(crate) fn taskbar_vertical_performance_height(&self)->f32 {
+        if self.settings.performance_bar==BarStyle::Gauges{162.0}else{self.settings.performance_bar.side_height(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order)}
+    }
+    pub(crate) fn paint_taskbar_vertical_performance(&mut self,c:&Card,width:f32,height:f32) {
+        if self.settings.performance_bar!=BarStyle::Gauges{self.side_performance(c,width/2.0,height/2.0,height);return;}
+        for i in 0..3 {
+            let cy=12.0+i as f32*54.0;
+            gauge(c,width/2.0,cy,10.0,1.7,metric(&self.performance.latest,i),COLORS[i],false);
+            c.centered_text(width/2.0,cy,LETTERS[i],9.0,W::Semibold,secondary(COLORS[i]),H::Center);
+            let label=percent(metric(&self.performance.latest,i));
+            let font=(16.0*((width-6.0)/c.text_w(&label,16.0,W::Semibold)).min(1.0)).max(11.0);
+            c.centered_text(width/2.0,cy+27.0,&label,font,W::Semibold,crate::theme::WHITE,H::Center);
+        }
+    }
     pub(crate) fn side_performance(&mut self, c: &Card, x: f32, y: f32, height: f32) {
         // 和横条用同一套元素：带字母的小圆环、CPU 标签加读数、负载曲线、彩色箭头加白色读数，只是竖着排。
         let r = self.performance.latest.clone();

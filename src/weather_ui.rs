@@ -929,6 +929,17 @@ impl App {
     }
 
     /// 只画不响应命中，设置页的常驻预览复用。
+    pub(crate) fn taskbar_weather_width(&self,c:&Card,snapshot:&weather::Snapshot)->f32 {
+        crate::taskbar_layout::ICON_SIZE+crate::taskbar_layout::ICON_GAP+crate::taskbar_layout::value_width(c,&pill_temp_text(snapshot),"8°")
+    }
+    pub(crate) fn paint_taskbar_weather(&self,c:&Card,snapshot:&weather::Snapshot) {
+        let left=-self.taskbar_weather_width(c,snapshot)/2.0;
+        icon(c,left+crate::taskbar_layout::ICON_SIZE/2.0,15.0,crate::taskbar_layout::ICON_SIZE,weather::kind(snapshot.code,snapshot.day));
+        let ink=if self.weather_is_stale(snapshot){theme::GRAY}else{theme::WHITE};
+        crate::taskbar_layout::paint_value(c,left+crate::taskbar_layout::ICON_SIZE+crate::taskbar_layout::ICON_GAP,15.0,&pill_temp_text(snapshot),"8°",ink);
+    }
+
+    /// 只画不响应命中，设置页的常驻预览复用。
     pub(crate) fn paint_pill_weather(&self, c: &Card, x: f32, layout: &crate::bar_layout::Layout, snapshot: &crate::weather::Snapshot) {
         // 吉祥物游到徽标附近时先淡出，避免遮挡。
         let alpha = layout.pet_clearance(crate::bar_layout::WEATHER);

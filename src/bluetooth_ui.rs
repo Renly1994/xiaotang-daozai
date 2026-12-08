@@ -310,7 +310,7 @@ impl App {
             "电量偏低"=>crate::tr!("电量偏低", "Low battery"),
             _=>event,
         };
-        self.enqueue_alert(crate::extras::Alert{
+        self.enqueue_alert(crate::extras::Alert{ simulated:false,
             source:crate::extras::AlertSource::Internal,title:"蓝牙设备".into(),
             body:format!("{} · {event} · {}",device.name,battery_percent(level,device.reading.as_ref())),page:BLUETOOTH_PAGE,at:self.t,duration:2.6,
             bluetooth:Some((device.kind,true)),meeting:None,unread:None,
@@ -340,6 +340,42 @@ impl App {
     pub(crate) fn wireless_bar_width(&self)->f32 {
         let devices=self.wireless_resident();
         devices.iter().map(|d|self.resident_slot(d)).sum::<f32>()+8.0*devices.len().saturating_sub(1) as f32
+    }
+    fn taskbar_wireless_slot(&self,c:&Card,device:&Device)->f32 {
+        crate::taskbar_layout::ICON_SIZE+if self.resident_value(device) {
+            crate::taskbar_layout::ICON_GAP+crate::taskbar_layout::value_width(c,&battery_label(device),"88%")+if charging(device,self.wireless_fx.get(&device.id)){12.0}else{0.0}
+        }else{0.0}
+    }
+    pub(crate) fn taskbar_wireless_width(&self,c:&Card)->f32 {
+        let devices=self.wireless_resident();
+        devices.iter().map(|d|self.taskbar_wireless_slot(c,d)).sum::<f32>()+crate::taskbar_layout::RELATED_GAP*devices.len().saturating_sub(1) as f32
+    }
+    pub(crate) fn paint_taskbar_wireless(&self,c:&Card,cx:f32) {
+        let mut left=cx-self.taskbar_wireless_width(c)/2.0;
+        for device in self.wireless_resident() {
+            let fx=self.wireless_fx.get(&device.id);
+            let spec=RingSpec{r:10.0,w:1.7,icon:12.0,live:false,enter:1.0,hover:false,linked:self.wireless_linked(&device)};
+            ring(c,left+10.0,15.0,&spec,&device,fx,self.t);
+            if self.resident_value(&device) {
+                let mut x=left+crate::taskbar_layout::ICON_SIZE+crate::taskbar_layout::ICON_GAP;
+                if charging(&device,fx) {bolt(c,x+5.0,15.0,13.0,color(&device,fx));x+=12.0;}
+                let ink=if stale(&device){theme::DIM}else if low(&device,fx){color(&device,fx)}else{theme::WHITE};
+                crate::taskbar_layout::paint_value(c,x,15.0,&battery_label(&device),"88%",ink);
+            }
+            left+=self.taskbar_wireless_slot(c,&device)+crate::taskbar_layout::RELATED_GAP;
+        }
+    }
+    pub(crate) fn paint_taskbar_wireless_vertical(&self,c:&Card,width:f32) {
+        for (i,device) in self.wireless_resident().iter().enumerate() {
+            let y=i as f32*56.0;let fx=self.wireless_fx.get(&device.id);
+            let spec=RingSpec{r:10.0,w:1.7,icon:12.0,live:false,enter:1.0,hover:false,linked:self.wireless_linked(device)};
+            ring(c,width/2.0,y+13.0,&spec,device,fx,self.t);
+            if self.resident_value(device) {
+                let label=battery_label(device);let font=(14.0*((width-6.0)/c.text_w(&label,14.0,W::Semibold)).min(1.0)).max(10.0);
+                c.centered_text(width/2.0,y+39.0,&label,font,W::Semibold,if low(device,fx){color(device,fx)}else{theme::WHITE},H::Center);
+                if charging(device,fx) {bolt(c,width-4.0,y+23.0,8.0,color(device,fx));}
+            }
+        }
     }
     /// 常驻条：静止的小环 + 数字，不走流光、不呼吸。
     pub(crate) fn draw_wireless_bar(&mut self,c:&Card,cx:f32,layout:&bar_layout::Layout) {

@@ -774,6 +774,13 @@ impl WgpuWinitRunning<'_> {
             // 常规窗口命令在绘制后处理；翻页截图要在本帧提交，并且只提交一次。
             output.commands.retain(|cmd| {
                 if let egui::ViewportCommand::Screenshot(data) = cmd {
+                    if let Some(capture) = data.data.as_ref()
+                        .and_then(|tag|tag.downcast_ref::<crate::TaggedFrameCapture>()) {
+                        screenshot_commands.push(capture.user_data.clone());
+                        viewport.capture_deadline=Some(capture.deadline);
+                        has_pending_screenshot=true; // tagged captures always need the full surface
+                        return false;
+                    }
                     if let Some(capture) = data
                         .data
                         .as_ref()

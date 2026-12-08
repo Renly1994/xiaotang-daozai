@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 mod diagnostics;
 mod graphics;
+#[cfg(windows)]
+mod taskbar_preview;
 
 struct Shell {
     app: App,
@@ -81,6 +83,8 @@ struct Shell {
     backdrop: Option<daozai::backdrop::Sampler>,
     #[cfg(windows)]
     native: Option<daozai::native::Window>,
+    #[cfg(windows)]
+    taskbar_preview: taskbar_preview::TaskbarPreview,
     #[cfg(all(windows, feature = "sdk-material"))]
     material: Option<daozai::material::Runtime>,
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
@@ -281,6 +285,7 @@ impl Shell {
         if !quota_demo{app.migrate_merged_switches();}
         diagnostics::startup("启动剪贴板记录");
         if std::env::args().any(|arg|arg=="--settings"){app.open_settings();}
+        if std::env::args().any(|arg|arg=="--notification-debug"){app.open_notification_debug();}
         if std::env::args().any(|arg|arg=="--calendar"){app.open_calendar(None);}
         #[cfg(feature="record")]
         if std::env::var("DAOZAI_MAIL_DEMO").is_ok(){app.mail_demo();}
@@ -411,6 +416,8 @@ impl Shell {
             #[cfg(windows)] backdrop:None,
             #[cfg(windows)]
             native,
+            #[cfg(windows)]
+            taskbar_preview: taskbar_preview::TaskbarPreview::new(cc.egui_ctx.clone()),
             #[cfg(all(windows, feature = "sdk-material"))]
             material,
             #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
@@ -528,7 +535,10 @@ impl Shell {
         let desktop_cursor=desktop_cursor();
         let cursor=desktop_cursor.map(|(x,y)|Pos2::new(x as f32/ppp-origin.x,y as f32/ppp-origin.y));
         #[cfg(windows)]
-        let cursor = cursor.filter(|_| !self.native.as_ref().is_some_and(|w| w.holding_through_strip()));
+        let cursor=cursor.filter(|_|!self.taskbar_preview.transitioning()
+            && (!self.taskbar_preview.owns_collapsed() || self.app.is_expanded())
+            && !self.native.as_ref().is_some_and(|w|w.holding_through_strip()));
+
         // 所在屏幕换算到窗口逻辑坐标，供通知详情等浮层避开屏幕边缘。
         #[cfg(windows)]
         let screen=self.placed_bounds.map(|b|{
@@ -537,7 +547,7 @@ impl Shell {
         #[cfg(not(windows))]
         let screen=None;
         #[cfg(windows)]
-        let (backdrop,glass_blur)=(self.backdrop.as_ref().and_then(|b|b.color()),self.native.as_ref().is_some_and(|w|w.blur_active()));
+        let (backdrop,glass_blur)=(self.backdrop.as_ref().and_then(|b|b.color()),self.native.as_ref().is_some_and(|w|w.blur_active()) || self.taskbar_preview.transition_blur_active());
         #[cfg(not(windows))]
         let (backdrop,glass_blur)=(None,false);
         #[cfg(windows)]
@@ -592,6 +602,24 @@ impl Shell {
             screen,
             backdrop,
             glass_blur,
+            taskbar_corner_radius: {
+                #[cfg(windows)] {self.taskbar_preview.render_spec(self.app.settings.taskbar_theme)
+                    .map(|spec|spec.corner_radius_px()/ctx.pixels_per_point())}
+                #[cfg(not(windows))] {None}
+            },
+            taskbar_size: {
+                #[cfg(windows)] {self.taskbar_preview.collapsed_size(ppp)}
+                #[cfg(not(windows))] {None}
+            },
+            taskbar_spec: {
+                #[cfg(windows)] {self.taskbar_preview.render_spec(self.app.settings.taskbar_theme).map(|mut spec|{
+                    if let Some((surface,_))=self.native.as_ref().and_then(|native|native.readback_geometry()) {
+                        spec.max_width_px=spec.max_width_px.min(surface[if spec.edge.vertical(){1}else{0}].saturating_sub(4) as u32);
+                    }
+                    spec
+                })}
+                #[cfg(not(windows))] {None}
+            },
             opaque_surface: {
                 #[cfg(windows)] {self.native.as_ref().is_some_and(|w|w.opaque_surface())}
                 #[cfg(not(windows))] {false}
@@ -605,6 +633,14 @@ impl Shell {
 }
 
 impl eframe::App for Shell {
+    fn on_exit(&mut self, _gl:Option<&eframe::glow::Context>) {
+        #[cfg(windows)]
+        {
+            self.taskbar_preview.hide_for_exit();
+            if let Some(native)=&mut self.native {native.hide_for_exit();}
+        }
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
@@ -615,7 +651,8 @@ impl eframe::App for Shell {
         self.poll_tray();
         input.predicted_dt=self.interaction_interval.as_secs_f32();
         if self.native.is_none() {return;}
-        let size=if self.app.settings.dock.is_side() {
+        let size=if self.app.dock().is_side() {
+
             egui::vec2(daozai::side_dock::SIDE_W,daozai::side_dock::SIDE_H)
         } else {
             let width = self.next_horizontal_width(ctx.pixels_per_point());
@@ -634,6 +671,29 @@ impl eframe::App for Shell {
         self.reconcile_material(ctx, _frame.wgpu_render_state());
         #[cfg(windows)]
         self.app.poll_plugin_notices();
+        #[cfg(windows)]
+        let mut resident_open=false;
+        #[cfg(windows)]
+        for action in taskbar_preview::TaskbarPreview::take_actions() {
+            if self.app.handle_taskbar_resident_action(ctx,&action) {resident_open=true;}
+            else {self.app.handle_taskbar_action(action);}
+            ctx.request_repaint();
+        }
+        #[cfg(windows)]
+        if taskbar_preview::TaskbarPreview::take_open_request() || resident_open {
+            self.taskbar_preview.show(false);
+            self.app.open_from_taskbar_preview();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+        #[cfg(windows)]
+        if taskbar_preview::TaskbarPreview::take_transition_toggle()
+            || self.taskbar_preview.transitioning() && ctx.input(|input|input.key_pressed(egui::Key::Escape)) {
+            if self.app.is_expanded() {self.app.close_from_taskbar_preview();}
+            else {self.app.open_from_taskbar_preview();}
+            ctx.request_repaint();
+        }
         daozai::resources::FRAMES.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         let frame_start=Instant::now();
         let mut marks:Vec<(&str,Duration)>=Vec::with_capacity(10);
@@ -687,6 +747,10 @@ impl eframe::App for Shell {
         #[cfg(windows)]
         let offset=self.app.placement_offset();
         #[cfg(windows)]
+        let offset=if self.taskbar_preview.owns_collapsed() {
+            self.placed_bounds.and_then(|bounds|self.taskbar_preview.floating_offset(bounds,ctx.pixels_per_point(),self.horizontal_width,self.app.taskbar_expanded_height())).unwrap_or(offset)
+        }else{offset};
+        #[cfg(windows)]
         let shift=self.oled_shift;
         // 拖动时位置不取整，按万分之一比例比较，窗口逐帧平滑跟随。
         #[cfg(windows)]
@@ -697,7 +761,7 @@ impl eframe::App for Shell {
             self.placement_at=PollClock::default();
         }
         #[cfg(windows)]
-        let placement_key=(self.app.settings.display_id.clone(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
+        let placement_key=(self.app.settings.display_id.clone(),(offset*10000.0).round() as i32,self.app.dock(),self.app.settings.avoids_top_bar(),shift);
         #[cfg(windows)]
         let refresh=self.placement_at.ready(Duration::from_secs(1));
         #[cfg(windows)]
@@ -728,9 +792,10 @@ impl eframe::App for Shell {
         }
         mark!("帧间隔等待");
         #[cfg(windows)]
-        let bounds=display.map(|d|d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()));
+        let bounds=display.map(|d|if self.taskbar_preview.owns_collapsed(){self.taskbar_preview.dock_bounds(d,self.app.settings.avoids_top_bar())}else{d.dock_bounds(self.app.dock(),self.app.settings.avoids_top_bar())});
+
         #[cfg(windows)]
-        if self.app.settings.dock==daozai::model::Dock::Bottom && display.is_some_and(|d|d.auto_bottom!=0) && !self.hidden {
+        if self.app.dock()==daozai::model::Dock::Bottom && display.is_some_and(|d|d.auto_bottom!=0) && !self.hidden {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
         #[cfg(windows)]
@@ -739,7 +804,7 @@ impl eframe::App for Shell {
             let moving_display=self.placed && (self.app.dragging_position() || self.placement_key.0!=placement_key.0);
             self.placement_key=placement_key;
             let scale=display.filter(|_|moving_display).map_or(self.placement_scale,|d|d.scale(self.app.settings.island_scale()*ctx.zoom_factor()));
-            if bounds.is_some_and(|b|self.native.as_mut().is_some_and(|w|w.place_on_display(scale,b,offset,self.app.settings.dock,shift,self.horizontal_width))) {
+            if bounds.is_some_and(|b|self.native.as_mut().is_some_and(|w|w.place_on_display(scale,b,offset,self.app.dock(),shift,self.horizontal_width))) {
                 self.placed_bounds=bounds;
                 if !self.placed {
                     diagnostics::startup("目标屏幕物理坐标定位完成，已请求显示");
@@ -787,6 +852,13 @@ impl eframe::App for Shell {
             let island = daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id).map(|d|d.bounds);
             self.hidden = daozai::system::fullscreen(foreground_changed)
                 .is_some_and(|active| active.hides_island(&self.app.settings, island, self.app.dragging_position()));
+            let selected=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
+            let primary=selected.filter(|display|display.primary);
+            let status=self.taskbar_preview.reconcile(self.app.settings.taskbar_collapsed,primary,ctx.pixels_per_point(),self.app.placement_offset());
+            self.app.taskbar_dock=self.taskbar_preview.edge().map(|edge|edge.dock());
+            if self.app.taskbar_preview_status!=status { self.app.taskbar_preview_status=status; }
+            if self.app.settings.taskbar_collapsed {ctx.request_repaint_after(Duration::from_millis(if primary.is_some_and(|display|display.auto_bottom!=0){32}else{200}));}
+
             // 毛玻璃：在岛体左右两侧和画布底边（都在窗口区域之外）取样，估计岛背后的明暗。
             if self.app.effective_skin().is_glass() && !self.hidden {
                 let sampler=self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);
@@ -958,6 +1030,12 @@ impl eframe::App for Shell {
         }
         mark!("邮件日程额度");
         let mut out = None;
+        #[cfg(windows)]
+        let mut taskbar_frame=None;
+        #[cfg(windows)]
+        if self.taskbar_preview.owns_collapsed() {
+            if let Some(native)=&mut self.native {native.prepare_transition_canvas();}
+        }
         let pre_cost=frame_start.elapsed();
         let pre_parts={let mut last=Duration::ZERO;marks.iter().filter_map(|(name,at)|{let part=at.saturating_sub(last);last=*at;(part>=Duration::from_micros(500)).then(||format!("{name} {:.1}",part.as_secs_f64()*1000.0))}).collect::<Vec<_>>().join("、")};
         #[cfg(all(windows, feature = "sdk-material"))]
@@ -972,19 +1050,37 @@ impl eframe::App for Shell {
                 let width = self.horizontal_width;
                 #[cfg(not(windows))]
                 let width = app::WIN_W;
-                let size=if self.app.settings.dock.is_side() {egui::vec2(daozai::side_dock::SIDE_W,daozai::side_dock::SIDE_H)} else {egui::vec2(width,app::WIN_H)};
+                let size=if self.app.dock().is_side() {egui::vec2(daozai::side_dock::SIDE_W,daozai::side_dock::SIDE_H)} else {egui::vec2(width,app::WIN_H)};
                 let win = egui::Rect::from_min_size(ui.max_rect().min,size);
                 let mut draw = || self.app.frame(ui, win, &env);
                 #[cfg(all(windows, feature = "sdk-material"))]
                 if let Some(material) = self.material.as_mut().filter(|_| env.material_active) {
                     out = Some(material.draw(draw));
+                    #[cfg(windows)]
+                    if out.as_ref().is_some_and(|frame|!frame.expanded && !frame.geometry_transitioning) {
+                        if let Some(mut spec)=self.taskbar_preview.render_spec(self.app.settings.taskbar_theme) {
+                            if let Some((surface,_))=self.native.as_ref().and_then(|native|native.readback_geometry()) {
+                                spec.max_width_px=spec.max_width_px.min(surface[if spec.edge.vertical(){1}else{0}].saturating_sub(4) as u32);
+                            }
+                            taskbar_frame=self.app.draw_taskbar_resident(ui,&env,spec);
+                        }
+                    }
                     return;
                 }
                 out = Some(draw());
+                #[cfg(windows)]
+                if out.as_ref().is_some_and(|frame|!frame.expanded && !frame.geometry_transitioning) {
+                    if let Some(mut spec)=self.taskbar_preview.render_spec(self.app.settings.taskbar_theme) {
+                        if let Some((surface,_))=self.native.as_ref().and_then(|native|native.readback_geometry()) {
+                            spec.max_width_px=spec.max_width_px.min(surface[if spec.edge.vertical(){1}else{0}].saturating_sub(4) as u32);
+                        }
+                        taskbar_frame=self.app.draw_taskbar_resident(ui,&env,spec);
+                    }
+                }
             });
         let Some(out) = out else { return };
         #[cfg(windows)]
-        if !self.app.settings.dock.is_side() && self.next_horizontal_width(ctx.pixels_per_point()) != self.horizontal_width {
+        if !self.app.dock().is_side() && self.next_horizontal_width(ctx.pixels_per_point()) != self.horizontal_width {
             ctx.request_repaint();
         }
         let draw_cost=frame_start.elapsed()-pre_cost;
@@ -1015,13 +1111,16 @@ impl eframe::App for Shell {
             let shift=if !self.app.settings.oled_shift {(0,0)}
                 else if !self.hidden && !hovering && self.app.oled_shift_idle(ctx) {
                     ctx.request_repaint_after(daozai::oled_shift::until_next_step(self.t0.elapsed()));
-                    let target=daozai::oled_shift::shift(true,self.app.settings.dock,self.t0.elapsed());
+                    let target=daozai::oled_shift::shift(true,self.app.dock(),self.t0.elapsed());
                     daozai::oled_shift::toward(self.oled_shift,target)
                 } else {self.oled_shift};
             if shift!=self.oled_shift {
                 self.oled_shift=shift;
                 let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
-                if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()),self.app.placement_offset(),self.app.settings.dock,shift,self.horizontal_width))) {
+                let offset=display.and_then(|d|(self.taskbar_preview.owns_collapsed())
+                    .then(||self.taskbar_preview.floating_offset(if self.taskbar_preview.owns_collapsed(){self.taskbar_preview.dock_bounds(d,self.app.settings.avoids_top_bar())}else{d.dock_bounds(self.app.dock(),self.app.settings.avoids_top_bar())},ctx.pixels_per_point(),self.horizontal_width,self.app.taskbar_expanded_height())).flatten())
+                    .unwrap_or(self.app.placement_offset());
+                if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),if self.taskbar_preview.owns_collapsed(){self.taskbar_preview.dock_bounds(d,self.app.settings.avoids_top_bar())}else{d.dock_bounds(self.app.dock(),self.app.settings.avoids_top_bar())},offset,self.app.dock(),shift,self.horizontal_width))) {
                     self.placement_key.4=shift;
                 }
                 ctx.request_repaint();
@@ -1033,12 +1132,40 @@ impl eframe::App for Shell {
             if ctx.output(|out|out.num_completed_passes==0) {
                 native.begin_crop_frame(_frame.root_gl_front_ready);
             }
+            let mirror_enabled=self.app.settings.taskbar_collapsed && self.taskbar_preview.owns_collapsed();
+            if mirror_enabled {native.prepare_transition_canvas();}
+            let transition_screenshots=ctx.input(|input|input.events.iter().filter_map(|event|match event {
+                egui::Event::Screenshot{image,user_data,..}=>user_data.data.as_ref()
+                    .and_then(|data|data.downcast_ref::<taskbar_preview::TransitionToken>())
+                    .copied().map(|token|(token,image.clone())),
+                _=>None,
+            }).collect::<Vec<_>>());
+            let mut final_transition_frame=None;
+            for (token,image) in transition_screenshots {
+                if self.taskbar_preview.present_transition(token,image.size,image.as_raw()) {final_transition_frame=Some((token,image));}
+            }
+            let taskbar_screenshot=ctx.input(|input|input.events.iter().rev().find_map(|event|match event {
+                egui::Event::Screenshot{image,user_data,..}=>user_data.data.as_ref()
+                    .and_then(|data|data.downcast_ref::<taskbar_preview::CaptureToken>())
+                    .copied().map(|token|(token,image.clone())),
+                _=>None,
+            }));
+            if let Some((token,image))=taskbar_screenshot {
+                self.taskbar_preview.present_screenshot(token,image.size,image.as_raw());
+
+            }
             // 兼容渲染：读回的画面交给分层窗口，边缘保留抗锯齿。画面变化（或有其他输入）时才请求下一次读回，
             // 读回完成本身触发的那一帧若画面没变就停下，静止时不会一直空转。
-            if native.wants_frames() {
+            // While the bridge owns presentation, generic readbacks may describe
+            // an older animation frame. Only the matching final tagged frame may
+            // prime the hidden main display; resume ordinary readbacks afterwards.
+            if native.wants_frames() && !self.taskbar_preview.transitioning() {
                 let (shot,other_input)=ctx.input(|i|(
                     i.events.iter().rev().find_map(|e| match e {
                         egui::Event::Screenshot { image, user_data, .. } => {
+                            // Tagged taskbar frames have their own geometry/lifecycle;
+                            // never feed their cropped pixels into the main display.
+                            if user_data.data.as_ref().is_some_and(|data|data.is::<taskbar_preview::CaptureToken>() || data.is::<taskbar_preview::TransitionToken>()) {return None;}
                             let region = user_data.data.as_ref()
                                 .and_then(|data| data.downcast_ref::<eframe::egui_wgpu::capture::ReadbackRegion>())
                                 .copied();
@@ -1095,52 +1222,111 @@ impl eframe::App for Shell {
                     }
                 }
             }
+            if let Some((token,image))=final_transition_frame {
+                if native.prepare_taskbar_handoff(image.size,image.as_raw()) {self.taskbar_preview.confirm_transition_main_frame(token);}
+            }
             let r = |r: egui::Rect| (r.left(), r.top(), r.width(), r.height());
             // 保留主窗口的事件循环，避免全屏隐藏后设置窗口无法关闭或重新打开。
-            let region=if self.hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
-            let interactive = !self.hidden;
-            let hit=if !interactive || out.click_through && out.notice_hit.is_none() {(0.0,0.0,0.0,0.0)} else {r(out.hit)};
+            let taskbar_primary=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id).is_some_and(|display|display.primary);
+            // 收起意图一生效就使用缓存收起画面；后台继续原有收起动画与读回。
+            // 自动隐藏或重新确认安全空位期间两边都隐藏，不能短暂亮出原浮岛。
+            if self.taskbar_preview.needs_main_backdrop() && native.blur_active() {
+                if let Some(backdrop)=native.take_transition_backdrop(){self.taskbar_preview.adopt_backdrop(backdrop);}
+            }
+            let transition_owns=self.taskbar_preview.update_transition(native.transition_owner(),out.expanded,
+                self.hidden || env.screen_locked,self.app.settings.exclude_from_capture,out.blur);
+            if let Some(backdrop)=self.taskbar_preview.take_open_backdrop(){native.adopt_transition_backdrop(backdrop);}
+            let presentation=self.taskbar_preview.presentation(out.expanded,self.hidden || env.screen_locked);
+            let taskbar_mirror=transition_owns.is_none() && presentation==taskbar_preview::Presentation::Taskbar;
+            let window_hidden=match transition_owns {Some(owns)=>owns,None=>presentation!=taskbar_preview::Presentation::Floating};
+            if self.taskbar_preview.transitioning() {ctx.request_repaint_after(Duration::from_secs_f64(1.0/60.0));}
+            let region=if window_hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
+            let hit=if window_hidden || out.click_through && out.notice_hit.is_none() {(0.0,0.0,0.0,0.0)} else {r(out.hit)};
+
             let ppp=ctx.pixels_per_point();
-            let glass=if self.hidden {None}else{out.glass.as_deref()};
+            let glass=if window_hidden {None}else{out.glass.as_deref()};
             #[cfg(all(windows, feature = "sdk-material"))]
             let glass=glass.filter(|_| self.material.is_none());
             // 系统模糊要铺满整块轮廓，开着时不收紧窗口外框。
-            let tight=(!self.hidden && native.supports_compact_bounds() && !out.blur
+            let tight=(!mirror_enabled && !window_hidden && native.supports_compact_bounds() && !out.blur
                 && !self.app.settings.minimal && !out.click_through).then(||{
                 let painted=ctx.paint_bounds();
                 if painted.is_positive() {
                     painted.expand(2.0/ppp).union(out.hit).union(out.notice_hit.unwrap_or(egui::Rect::NOTHING)).intersect(out.region)
                 } else {out.region}
             });
-            native.request_crop(tight,out.geometry_transitioning);
+            native.request_crop(tight,out.geometry_transitioning || taskbar_mirror);
             let native_start=Instant::now();
-            let (wait,timings) = native.update(
-                region, hit,
-                out.notice_hit.filter(|_| interactive).map(r),
-                out.file_drop_zone.filter(|_| interactive).map(r),
-                glass, out.blur, ppp, out.editing && interactive, interactive && out.expanded,
-                out.resident_clip.as_deref().filter(|_| !self.hidden),
-            );
+            let (wait,timings)=native.update(region, hit, if window_hidden{None}else{out.notice_hit.map(r)},if window_hidden{None}else{out.file_drop_zone.map(r)},glass,out.blur,ppp, out.editing && !window_hidden, !window_hidden && out.expanded,if window_hidden {None}else{out.resident_clip.as_deref()});
+            // 先清空原画布与兼容分层层，再亮任务栏子窗口，交接时最多短暂空一帧，不重影。
+            self.taskbar_preview.show(taskbar_mirror);
+            self.taskbar_preview.finish_transition_frame(transition_owns);
+
             let repaint_start=Instant::now();
             if let Some(wait)=wait {
                 ctx.request_repaint_after(wait);
             }
-            let pill_hover=(interactive && out.resident_clip.is_some()
+            let pill_hover=(!window_hidden && out.resident_clip.is_some()
                 && self.app.settings.island_shape==daozai::model::IslandShape::Pill).then_some(out.hit);
-            let outside_hover_cursor=env.desktop_cursor.filter(|_| interactive && out.watch_outside_hover);
+            let outside_hover_cursor=env.desktop_cursor.filter(|_| !window_hidden && out.watch_outside_hover);
+
             let hover_start=Instant::now();
-            native.watch_outside_hover(pill_hover,outside_hover_cursor,ppp,self.app.settings.dock);
+            native.watch_outside_hover(pill_hover,outside_hover_cursor,ppp,self.app.dock());
             let now=Instant::now();
             native_cost=now-native_start;
             window_timings=Some((timings,hover_start-repaint_start,now-hover_start));
             _frame.root_window_offset=native.paint_offset();
-            native.set_page_scroll_area(out.page_scroll_area.filter(|_| interactive && out.expanded),ppp);
-            if !self.hidden && self.app.settings.dock==daozai::model::Dock::Top {
+            native.set_page_scroll_area(out.page_scroll_area.filter(|_|!window_hidden && out.expanded),ppp);
+            if !window_hidden && self.app.dock()==daozai::model::Dock::Top {
+
                 let on_top=self.app.settings.avoid_top_bar && self.app.settings.top_bar_on_top;
                 if let Some(display)=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id)
                     .filter(|_|on_top || out.top_bar_notice.is_some()) {
                     let notice=out.top_bar_notice.filter(|_|!on_top).map(|rect|(rect,ppp));
                     native.keep_above_top_bar(display.bounds,notice);
+                }
+            }
+            let capture_eligible=self.app.settings.taskbar_collapsed && !self.hidden && taskbar_primary
+                && !out.expanded && !out.geometry_transitioning;
+            if let Some((surface,offset))=native.readback_geometry().filter(|_|self.taskbar_preview.can_capture() || self.taskbar_preview.transitioning()) {
+                let offset=egui::vec2(offset[0] as f32/ppp,offset[1] as f32/ppp);
+                if let Some(frame)=taskbar_frame.as_ref() {
+                    // Closing must finish with the exact taskbar renderer and its crop,
+                    // rather than taking one more screenshot of the old floating pill.
+                    let taskbar_bounds=frame.bounds.translate(-offset);
+                    let polygons:Vec<Vec<(f32,f32)>>=frame.content_clip.iter().map(|shape|shape.outline().into_iter()
+                        .map(|point|((point.x-frame.bounds.left())*ppp,(point.y-frame.bounds.top())*ppp)).collect()).collect();
+                    if let Some(data)=self.taskbar_preview.request_taskbar_transition(surface,taskbar_bounds,ppp,polygons.clone()) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(data));
+                    }
+                    let hits=frame.hits.iter().map(|hit|daozai::taskbar_layout::Hit{
+                        rect:egui::Rect::from_min_max((hit.rect.min-frame.bounds.min).to_pos2()*ppp,(hit.rect.max-frame.bounds.min).to_pos2()*ppp),
+                        action:hit.action.clone()}).collect();
+                    if let Some(data)=self.taskbar_preview.request_capture(capture_eligible && self.taskbar_preview.can_capture(),surface,taskbar_bounds,ppp,polygons,frame.size_px,(frame.visible_items,frame.total_items),hits,frame.animated) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(data));
+                    }
+                } else if let Some(origin)=native.logical_origin(ppp) {
+                    let bounds=out.region.union(ctx.paint_bounds()).translate(-offset).intersect(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(surface[0] as f32/ppp,surface[1] as f32/ppp)));
+                    // Use the same floor/ceil crop as GPU readback. The visible body,
+                    // backdrop and window then share exact physical pixel coordinates.
+                    let crop=egui::Rect::from_min_max(
+                        egui::pos2((bounds.left()*ppp).floor().clamp(0.0,surface[0] as f32),(bounds.top()*ppp).floor().clamp(0.0,surface[1] as f32)),
+                        egui::pos2((bounds.right()*ppp).ceil().clamp(0.0,surface[0] as f32),(bounds.bottom()*ppp).ceil().clamp(0.0,surface[1] as f32)));
+                    let crop_origin=crop.min+offset*ppp;
+                    let polygons:Vec<Vec<(f32,f32)>>=out.glass.as_ref().map(|shapes|shapes.iter().map(|shape|shape.outline().into_iter()
+                        .map(|point|(point.x*ppp-crop_origin.x,point.y*ppp-crop_origin.y)).collect()).collect()).unwrap_or_default();
+                    let x=(origin.x*ppp).round() as i32+crop_origin.x.round() as i32;
+                    let y=(origin.y*ppp).round() as i32+crop_origin.y.round() as i32;
+                    let screen=windows::Win32::Foundation::RECT{left:x,top:y,right:x+crop.width() as i32,bottom:y+crop.height() as i32};
+                    let (body,progress)=out.taskbar_body.unwrap_or((out.region,if out.expanded{1.0}else{0.0}));
+                    let mut pieces=out.glass.as_ref().map(|shapes|daozai::app::blur_pieces(shapes,ppp)).unwrap_or_default();
+                    for piece in &mut pieces {piece.x-=crop_origin.x;piece.y-=crop_origin.y;}
+                    let geometry=taskbar_preview::FrameGeometry{body:egui::Rect::from_min_max(
+                        egui::pos2(body.left()*ppp-crop_origin.x,body.top()*ppp-crop_origin.y),
+                        egui::pos2(body.right()*ppp-crop_origin.x,body.bottom()*ppp-crop_origin.y)),progress,pieces};
+                    if let Some(data)=self.taskbar_preview.request_transition(surface,bounds,ppp,polygons,screen,out.expanded,!out.geometry_transitioning,geometry) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(data));
+                    }
                 }
             }
         }
@@ -1326,6 +1512,8 @@ impl eframe::App for Shell {
         self.app.settings_ui(ctx, autostart);
         #[cfg(windows)]
         daozai::native::set_mouse_passthrough_key(self.app.active_mouse_passthrough_key());
+        self.app.notification_debug_ui(ctx);
+
         let settings_cost=settings_start.elapsed();
         #[cfg(windows)]
         if Self::sync_capture_exclusion(&mut self.app, self.native.as_mut()) {

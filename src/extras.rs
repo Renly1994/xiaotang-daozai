@@ -45,6 +45,8 @@ impl HealthReminder {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Alert {
+    /// Local preview events use the real queue but never perform external actions or persist.
+    pub simulated: bool,
     pub title: String,
     pub source: AlertSource,
     pub body: String,
@@ -216,7 +218,7 @@ pub(crate) fn notice_badge(c:&Card,x:f32,y:f32,a:&Alert){
     }else{notice_icon(&c.scaled(x,y,0.85),x,y,a);}
 }
 pub(crate) fn messenger_icon(c:&Card,x:f32,y:f32,source:crate::app::Messenger){(source.adapter().paint_icon)(c,x,y);}
-fn notice_icon(c:&Card,x:f32,y:f32,a:&Alert) {
+pub(crate) fn notice_icon(c:&Card,x:f32,y:f32,a:&Alert) {
     if a.source!=AlertSource::Internal{crate::paint::bell(c,x,y,theme::WHITE,0.0);return;}
     match a.title.as_str() {
         "系统音量"=>{
@@ -439,7 +441,7 @@ impl App {
             title.as_str(),
             "系统音量" | "大写锁定" | "键盘输入语言" | "网络连接" | "电源已连接" | "已切换电池供电" | "蓝牙设备"
         );
-        let a = Alert {
+        let a = Alert { simulated:false,
             source: AlertSource::Internal,
             title,
             body: body.into(),
@@ -453,7 +455,7 @@ impl App {
         self.enqueue_alert(a, system);
     }
     pub(crate) fn meeting_alert(&mut self, meeting: crate::mail::Meeting, source: String, page: usize) {
-        self.enqueue_alert(Alert {
+        self.enqueue_alert(Alert { simulated:false,
             source: AlertSource::Internal,
             title: "会议提醒".into(), body: format!("{} · {} · {}", meeting.title, meeting.at, source),
             page, at: self.t, duration: 12.0, bluetooth: None, meeting: Some((meeting, source)), unread: None,
@@ -464,7 +466,7 @@ impl App {
         self.mail.bell_at=Some(self.t);
     }
     pub(crate) fn mail_code_alert(&mut self, account: String, uid: u32, body: String) {
-        self.enqueue_alert(Alert {
+        self.enqueue_alert(Alert { simulated:false,
             source: AlertSource::MailCode(account,uid), title: "新邮件".into(), body,
             page: crate::app::MAIL_PAGE, at: self.t, duration: 8.0, bluetooth: None, meeting: None, unread: None,
         }, false);
@@ -475,7 +477,7 @@ impl App {
             self.alerts.retain(|a|a.title!="系统音量");
             if self.notice.as_ref().is_some_and(|a|a.title=="系统音量") {self.notice=None;}
         }
-        let a = Alert {
+        let a = Alert { simulated:false,
             source: AlertSource::Internal,
             title: "蓝牙设备".into(),
             body: if connected { device.summary() } else { format!("{} · 已断开", device.name) },
@@ -487,6 +489,12 @@ impl App {
         self.enqueue_alert(a, false);
     }
     pub(crate) fn enqueue_alert(&mut self, a: Alert, system: bool) {
+        if a.simulated {
+            self.alerts.retain(|old|!old.simulated);
+            if let Some(old)=self.notice.take().filter(|old|!old.simulated) {self.alerts.push_front(old);}
+            self.notice=Some(a);
+            return;
+        }
         if a.source==AlertSource::Internal &&
             (reminder_module(&a.title).is_some_and(|page|!self.module_on(page))
                 || mail_invitation(&a.title,&a.body)&&!self.module_on(crate::app::MAIL_PAGE)) {return;}
@@ -622,7 +630,7 @@ impl App {
         self.mark_messenger(client,unread.pid,unread.window);
         if pending{return;}
         self.notification_bell_at=self.t;self.notification_bell_until=self.t+4.5;
-        self.enqueue_alert(Alert{source:AlertSource::Messenger(client),title:client.name().into(),body:format!("有新消息 · 请到{}查看",client.name()),page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread:Some(unread)},false);
+        self.enqueue_alert(Alert{ simulated:false,source:AlertSource::Messenger(client),title:client.name().into(),body:format!("有新消息 · 请到{}查看",client.name()),page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread:Some(unread)},false);
     }
     pub fn set_messenger_status(&mut self,client:crate::app::Messenger,status:String){self.messenger_statuses.insert(client,status);}
     pub fn messenger_status(&self,client:crate::app::Messenger)->&str{self.messenger_statuses.get(&client).map(String::as_str).unwrap_or("")}
@@ -649,19 +657,19 @@ impl App {
             if let Some(code)=crate::otp::extract("",&text,&[]) {text=crate::mail_privacy::mask(&text,&code.text);}
             text
         }else{crate::tr!("收到新通知 · 内容已隐藏", "New notification · Preview hidden").into()};
-        self.enqueue_alert(Alert{source:AlertSource::External(id),title,body,page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread},false);
+        self.enqueue_alert(Alert{ simulated:false,source:AlertSource::External(id),title,body,page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread},false);
     }
     pub fn reveal_messenger_notice(&mut self,unread:crate::app::Unread){
         if !unread.source.adapter().dismiss_unread || !self.pending_messengers.contains(&unread){return;}
         let body=if unread.pid==0{crate::tr!("消息账号暂无法确认", "Couldn't identify the account")}else{crate::tr!("暂时无法打开对应窗口", "Couldn't open the window")};
         let source=if unread.source.adapter().capture==crate::messenger::Capture::Taskbar{AlertSource::Messenger(unread.source)}else{AlertSource::External(unread.source.adapter().notification_id.into())};
-        self.notice=Some(Alert{source,title:unread.source.name().into(),body:body.into(),page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread:Some(unread)});
+        self.notice=Some(Alert{ simulated:false,source,title:unread.source.name().into(),body:body.into(),page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread:Some(unread)});
         self.notification_bell_at=self.t;self.notification_bell_until=self.t+4.5;
     }
     pub(crate) fn tick_alerts(&mut self) {
         self.pending_messengers.retain(|u|u.source.enabled(&self.settings) && (u.source.adapter().capture!=crate::messenger::Capture::SystemToast
             || self.notification_apps.items.iter().any(|(key,_,on)|key==u.source.adapter().notification_id && *on)));
-        let allowed=|a:&Alert|match &a.source {
+        let allowed=|a:&Alert|a.simulated || match &a.source {
             AlertSource::Internal=>!self.fullscreen_hidden || a.health().is_none(),
             AlertSource::MailCode(..)=>!self.fullscreen_hidden,
             AlertSource::Messenger(client)=>client.enabled(&self.settings),
@@ -696,18 +704,24 @@ impl App {
     }
     pub(crate) fn draw_notice(&mut self, c:&Card,panel:Rect,a:&Alert,_cmds:&mut Vec<Cmd>){
         let nc=c.clipped(0.0,0.0,panel.width(),panel.height());
+        // Native taskbar actions pass through the simulation guard. The floating preview
+        // must likewise never copy credentials, open clients or log health data.
+        let nc=if a.simulated {nc.ghost()}else{nc};
         #[cfg(windows)]
         if let AlertSource::Plugin { source, id } = &a.source {
             self.draw_plugin_notice_banner(&nc, a, source, id, _cmds);
             return;
         }
         if let AlertSource::MailCode(account,uid)=&a.source {
-            if let Some(item)=self.mail.alert_code_item(account,*uid,self.t,self.settings.mail_code_hide_seconds) {
-                let code=item.code.as_deref().unwrap_or_default();
+            let content=if a.simulated {Some(("调试验证码","482916"))}else{
+                self.mail.alert_code_item(account,*uid,self.t,self.settings.mail_code_hide_seconds)
+                    .map(|item|(item.from.as_str(),item.code.as_deref().unwrap_or_default()))
+            };
+            if let Some((from,code))=content {
                 let width=nc.text_w(code,27.0,W::Bold);
                 let size=27.0*(126.0/width).min(1.0);
                 crate::paint::bell(&nc,22.0,30.0,theme::GRAY,0.0);
-                nc.centered_text(135.0,16.0,&nc.fit(&item.from,11.0,W::Regular,126.0),11.0,W::Regular,theme::GRAY,H::Center);
+                nc.centered_text(135.0,16.0,&nc.fit(from,11.0,W::Regular,126.0),11.0,W::Regular,theme::GRAY,H::Center);
                 nc.centered_text(135.0,39.0,code,size,W::Bold,theme::GREEN,H::Center);
                 let copy_id=format!("mail-code-copy:{account}:{uid}");
                 if notice_button(&nc,204.0,20.0,52.0,crate::tr!("复制", "Copy"),&copy_id) {
@@ -2771,7 +2785,31 @@ impl App {
                                 if settings_segmented(ui,&mut self.settings.dock,&docks,64.0) {self.settings.island_offset=0;}
                             });
                             if self.settings.dock.is_side() {settings_hint(ui,crate::tr!("左右停靠时竖向排列；吉祥物和岛上歌词在顶部或底部停靠时显示。", "Side docking uses a vertical layout. Dock at the top or bottom for the mascot and lyrics."));}
-                            let side=self.settings.dock.is_side();
+                            #[cfg(windows)]
+                            {
+                                ui.separator();
+                                setting_row(ui,crate::tr!("任务栏收起", "Collapse into Taskbar"),crate::tr!("收起时尝试嵌入 Windows 11 主显示器任务栏，跟随上下左右位置；展开仍使用现有岛仔界面。", "Embed the collapsed island in the primary Windows 11 taskbar on any edge. The expanded island keeps its current interface."),&mut self.settings.taskbar_collapsed);
+                                if self.settings.taskbar_collapsed {
+                                    settings_control_row_right(ui,crate::tr!("收起条外观", "Taskbar appearance"),|ui|{
+                                        use crate::taskbar_layout::Theme;
+                                        settings_segmented(ui,&mut self.settings.taskbar_theme,&[(Theme::System,crate::tr!("跟随系统", "System")),(Theme::Light,crate::tr!("浅色", "Light")),(Theme::Dark,crate::tr!("深色", "Dark"))],72.0);
+                                    });
+                                    settings_control_row_right(ui,crate::tr!("背景透明度", "Background transparency"),|ui|{
+                                        let mut transparency=100-self.settings.taskbar_background_opacity.min(100);
+                                        ui.spacing_mut().slider_width=120.0;
+                                        if ui.add(egui::Slider::new(&mut transparency,0..=100).suffix("%")).changed() {
+                                            self.settings.taskbar_background_opacity=100-transparency;
+                                        }
+                                    });
+                                }
+                                if let Some(status)=self.taskbar_preview_status.as_deref() {
+                                    settings_hint(ui,status);
+                                } else if self.settings.taskbar_collapsed {
+                                    settings_hint(ui,crate::tr!("正在检测主屏任务栏的安全空位…", "Checking for a safe space in the primary taskbar…"));
+                                }
+                                if ui.button("通知与卡片调试…").clicked(){self.open_notification_debug();}
+                            }
+                            let side=self.settings.dock.is_side() && !self.settings.taskbar_collapsed;
                             settings_control_row(ui,if side{crate::tr!("上下位置", "Vertical")}else{crate::tr!("水平位置", "Horizontal")},56.0,|ui|{
                                 ui.horizontal_wrapped(|ui|{
                                     let limit=crate::model::ISLAND_OFFSET_MAX;
@@ -2788,7 +2826,11 @@ impl App {
                             let offset=self.settings.island_offset;
                             let (less,more)=if side{(crate::tr!("偏上", "Up"),crate::tr!("偏下", "Down"))}else{(crate::tr!("偏左", "Left"),crate::tr!("偏右", "Right"))};
                             let position=match offset {0=>crate::tr!("居中", "Centered").to_string(),o if o<0=>format!("{less} {}%",-o),o=>format!("{more} {o}%")};
-                            settings_hint(ui,&crate::tr!("当前：{position}。也可以展开后按住日期时间直接拖动。", "Position: {position}. Drag the date and time in the expanded view to move the island.";));
+                            if self.settings.taskbar_collapsed {
+                                settings_hint(ui,&crate::tr!("当前：{position}。任务栏内按此位置摆放，并自动避让开始按钮、应用按钮和通知区。", "Position: {position}. The taskbar island follows this position while avoiding Start, apps, and the notification area.";));
+                            } else {
+                                settings_hint(ui,&crate::tr!("当前：{position}。也可以展开后按住日期时间直接拖动。", "Position: {position}. Drag the date and time in the expanded view to move the island.";));
+                            }
                             ui.separator();
                             setting_row(ui,crate::tr!("顶栏适配", "Top Bar"),crate::tr!("顶部有菜单栏或任务栏时使用", "Use when a menu bar or taskbar is docked at the top"),&mut self.settings.avoid_top_bar);
                             if self.settings.avoid_top_bar {

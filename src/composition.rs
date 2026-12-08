@@ -117,7 +117,7 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
-    pub(crate) fn hwnd(&self) -> HWND { self.hwnd }
+    pub fn hwnd(&self) -> HWND { self.hwnd }
 
     pub fn new() -> windows::core::Result<Self> {
         let hwnd = create_backdrop_window()?;
@@ -217,6 +217,12 @@ impl Backdrop {
             unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
             self.placed.1 = false;
         }
+    }
+}
+
+impl Backdrop {
+    pub fn set_opacity(&self, opacity: f32) -> windows::core::Result<()> {
+        self.root.SetOpacity(opacity.clamp(0.0, 1.0))
     }
 }
 

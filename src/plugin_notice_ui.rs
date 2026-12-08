@@ -91,6 +91,26 @@ impl NoticeUi {
 }
 
 impl App {
+    pub(super) fn taskbar_debug_plugin(&mut self,source:&str,card:Option<(bool,String,String)>) {
+        self.remove_plugin_notice_source(source);
+        if let Some((status,title,markdown))=card {
+            let card=Completion{source:source.into(),name:"模拟插件".into(),id:"preview".into(),session:None,
+                markdown,title:Some(title),icon:None,action_label:None,interaction:None};
+            if status {self.plugin_notice_ui.change_status(source,Some(card));}
+            else {self.plugin_notice_ui.unread.push_front(card);}
+        }
+    }
+    pub(super) fn taskbar_plugin_caption(&self, source:&str, id:&str)->Option<(String,String)> {
+        self.plugin_notice_ui.find(source,id).map(|notice| (notice_title(notice,false).into(),
+            action_label(notice,false).into()))
+    }
+    pub(super) fn taskbar_plugin_badges(&self)->Vec<(String,String,String,bool)> {
+        self.plugin_notice_ui.sources().iter().map(|(notice,status)|
+            (notice.name.clone(),notice.source.clone(),notice.id.clone(),*status)).collect()
+    }
+    pub(super) fn taskbar_open_plugin(&mut self,source:&str,id:&str,details:bool,cmds:&mut Vec<Cmd>) {
+        if details {self.show_plugin_notice_detail(source,id);}else{self.open_plugin_notice(source,id,cmds);}
+    }
     pub(crate) fn receive_plugin_notice(&mut self, event: Event) {
         if !self.settings.notifications {
             return;
@@ -103,7 +123,7 @@ impl App {
                 if !self.settings.notification_preview {
                     hide_content(&mut completion);
                 }
-                let alert = Alert {
+                let alert = Alert { simulated:false,
                     title: completion.name.clone(),
                     source: AlertSource::Plugin { source: completion.source.clone(), id: completion.id.clone() },
                     body: String::new(),
@@ -199,6 +219,12 @@ impl App {
 
     pub(crate) fn plugin_notice_detail_open(&self) -> bool {
         self.plugin_notice_ui.detail.is_some()
+    }
+
+    pub(crate) fn dismiss_plugin_notice_detail(&mut self){
+        self.plugin_notice_ui.detail=None;
+        self.plugin_notice_ui.answers.clear();
+        self.plugin_notice_ui.submitted=false;
     }
 
     pub(crate) fn tick_plugin_notices(&mut self, ctx: &egui::Context, env: &Env) {
@@ -363,6 +389,7 @@ impl App {
             self.plugin_notice_ui.detail = None;
             self.plugin_notice_ui.answers.clear();
             self.plugin_notice_ui.submitted = false;
+            self.close_plugin_notice_from_taskbar();
         } else if open {
             let (source, id) = (notice.source.clone(), notice.id.clone());
             self.open_plugin_notice(&source, &id, cmds);

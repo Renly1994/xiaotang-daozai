@@ -640,7 +640,7 @@ impl GlowWinitRunning<'_> {
             textures_delta,
             shapes,
             pixels_per_point,
-            viewport_output,
+            mut viewport_output,
         } = full_output;
 
         glutin.remove_viewports_not_in(&viewport_output);
@@ -703,6 +703,19 @@ impl GlowWinitRunning<'_> {
             painter.clear(screen_size_in_pixels, clear_color);
         }
 
+        if let Some(output)=viewport_output.get_mut(&viewport_id) {
+            output.commands.retain(|cmd| {
+                if let egui::ViewportCommand::Screenshot(data)=cmd {
+                    if let Some(capture)=data.data.as_ref()
+                        .and_then(|tag|tag.downcast_ref::<crate::TaggedFrameCapture>()) {
+                        viewport.actions_requested.insert(ActionRequested::Screenshot(capture.user_data.clone()));
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+
         painter.paint_and_update_textures(
             screen_size_in_pixels,
             pixels_per_point,
@@ -711,17 +724,19 @@ impl GlowWinitRunning<'_> {
         );
 
         {
+            let mut shared_screenshot: Option<std::sync::Arc<egui::ColorImage>> = None;
             for action in viewport.actions_requested.drain() {
                 match action {
                     ActionRequested::Screenshot(user_data) => {
-                        let screenshot = painter.read_screen_rgba(screen_size_in_pixels);
+                        let screenshot = shared_screenshot.get_or_insert_with(||
+                            painter.read_screen_rgba(screen_size_in_pixels).into()).clone();
                         egui_winit
                             .egui_input_mut()
                             .events
                             .push(egui::Event::Screenshot {
                                 viewport_id,
                                 user_data,
-                                image: screenshot.into(),
+                                image: screenshot,
                             });
                     }
                     ActionRequested::Cut => {

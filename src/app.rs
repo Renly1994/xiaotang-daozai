@@ -19,6 +19,19 @@ use crate::theme::{self, size, W};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[path="taskbar_resident.rs"]
+mod taskbar_resident;
+#[path="taskbar_vertical.rs"]
+mod taskbar_vertical;
+#[path="taskbar_notices.rs"]
+mod taskbar_notices;
+#[path="taskbar_cards.rs"]
+mod taskbar_cards;
+#[path="taskbar_lyrics.rs"]
+mod taskbar_lyrics;
+#[path="taskbar_motion.rs"]
+mod taskbar_motion;
+
 use std::time::Duration;
 
 // ---------- 几何（逻辑点；原版 125% 截图 ÷ 1.25） ----------
@@ -174,6 +187,12 @@ pub struct Env {
     pub glass_blur: bool,
     /// 不支持逐像素透明的兼容后端需要按内容轮廓裁剪窗口。
     pub opaque_surface: bool,
+    /// Taskbar transition's collapsed corner radius in host logical points.
+    /// None preserves the ordinary floating island's contour.
+    pub taskbar_corner_radius: Option<f32>,
+    /// Actual taskbar bitmap size converted from physical pixels to host points.
+    pub taskbar_size: Option<Vec2>,
+    pub taskbar_spec: Option<crate::taskbar_layout::Spec>,
     #[cfg(all(windows, feature = "sdk-material"))]
     pub material_active: bool,
     #[cfg(all(windows, feature = "sdk-material"))]
@@ -191,6 +210,7 @@ impl Default for Env {
             recording: false, fullscreen_hidden: false, browser_at_top: None, media: NowPlaying::default(),
             volume: None, bt: Vec::new(), bt_ready: false, receivers: Vec::new(),
             screen: None, backdrop: None, glass_blur: false, opaque_surface: false,
+            taskbar_corner_radius: None, taskbar_size: None, taskbar_spec: None,
             #[cfg(all(windows, feature = "sdk-material"))]
             material_active: false,
             #[cfg(all(windows, feature = "sdk-material"))]
@@ -477,6 +497,8 @@ mod blur_piece_tests {
 }
 
 pub struct FrameOut {
+    /// Visible body and the App geometry progress, independent of transparent canvas margins.
+    pub taskbar_body: Option<(Rect,f32)>,
     /// 原生窗口应保留的可见区域（相对 `win` 左上角）。
     pub region: Rect,
     /// 毛玻璃 + 系统模糊时，替代 `region` 的贴合轮廓；其余情况为 None。
@@ -839,6 +861,7 @@ impl PinnedFrame {
 }
 
 pub struct App {
+    pub(crate) notification_debug: taskbar_notices::DebugState,
     #[cfg(windows)]
     pub(crate) wireless_enhancement: crate::bt::halo_component::Component,
     #[cfg(feature="sdk-js")]
@@ -863,6 +886,10 @@ pub struct App {
     pinned_horizontal_width: f32,
     pub opts: Options,
     pub settings: model::Settings,
+    /// 任务栏预览连接状态，仅由 Windows 外壳更新并在位置设置页显示。
+    pub taskbar_preview_status: Option<String>,
+    /// Explorer edge override; never saved into the ordinary island placement preferences.
+    pub taskbar_dock: Option<model::Dock>,
     /// 由主程序应用原生截图保护后再保存。
     pub capture_exclusion_request: Option<bool>,
     /// 截图和录屏隐藏未能生效时，在设置中显示原因。
@@ -886,6 +913,9 @@ pub struct App {
     pub(crate) page_height: Spring,
     pub(crate) open: bool,
     hold_open: bool,
+    /// 从任务栏点击打开后，先保持展开直到鼠标进入岛仔；随后交还正常悬停收起逻辑。
+    taskbar_open_hold: bool,
+    taskbar_base_size: Option<Vec2>,
     /// 顶栏为图钉让位的动画进度。
     pub(crate) hold_slot: f32,
     hover_since: Option<f64>,
@@ -1133,6 +1163,7 @@ impl App {
         let mut weather=crate::weather::State::load(&settings.weather_city,settings.weather_position.as_ref());
         if weather_source.displayed==crate::weather_source_ui::Provider::Qweather {weather.snapshot=weather_source.runtime.snapshot();}
         Self {
+            notification_debug:Default::default(),
             #[cfg(windows)]
             wireless_enhancement: crate::bt::halo_component::Component::load(model::config_dir().join("wireless-battery")),
             #[cfg(feature="sdk-js")]
@@ -1158,6 +1189,7 @@ impl App {
             opts,
             render_compat_running: settings.render_compat,
             settings,
+            taskbar_preview_status: None, taskbar_dock:None,
             capture_exclusion_request: None,
             capture_exclusion_error: None,
             #[cfg(all(windows, feature = "sdk-material"))]
@@ -1178,6 +1210,8 @@ impl App {
             hover_open_area: None,
             hover_lock: false,
             hold_open: false,
+            taskbar_open_hold: false,
+            taskbar_base_size: None,
             hold_slot: 0.0,
             reveal: 0.0,
             position_drag: None,
@@ -1360,6 +1394,9 @@ impl App {
         let now = self.t;
         let hide_seconds = self.settings.mail_code_hide_seconds;
         let allowed = |a: &Alert| match &a.source {
+            // The local simulator owns its lifetime and has no real mailbox item.
+            // Keep lock/fullscreen suppression, without requiring an enabled account.
+            MailCode(..) if a.simulated => !quiet && now - a.at < a.duration,
             MailCode(account, uid) => enabled && !quiet && avoiding && now - a.at < a.duration
                 && mail.alert_code_item(account, *uid, now, hide_seconds).is_some(),
             _ => true,
@@ -1851,7 +1888,7 @@ impl App {
         if self.wireless_focus.as_ref().is_some_and(|id|!self.wireless_devices.iter().any(|d|&d.id==id)) {
             self.wireless_focus=None;
         }
-        if self.t >= self.volume_quiet_until {
+        if self.t >= self.volume_quiet_until && !self.notice.as_ref().is_some_and(|a|a.simulated&&a.title=="系统音量") {
             if let Some(v) = env.volume {
                 self.volume_ui = Some(v);
             }
@@ -1905,6 +1942,29 @@ impl App {
         self.open=true;
         self.w.tune(OPEN_W.0,OPEN_W.1);self.h.tune(OPEN_H.0,OPEN_H.1);
         self.w.target=PW;self.h.target=self.expanded_height();
+    }
+
+    /// 从任务栏收起宿主进入现有岛仔界面，之后由原有鼠标悬停状态机负责关闭。
+    pub fn open_from_taskbar_preview(&mut self) {
+        self.taskbar_open_hold=true;
+        self.hover_lock=false;
+        self.hover_since=Some(self.t-1.0);
+        self.leave_since=None;
+        self.forced_open_until=0.0;
+    }
+
+    pub fn is_expanded(&self)->bool { self.open }
+    pub(crate) fn close_plugin_notice_from_taskbar(&mut self){
+        if self.taskbar_base_size.is_some(){self.close_from_taskbar_preview();}
+    }
+    pub fn close_from_taskbar_preview(&mut self) {
+        #[cfg(windows)]
+        if self.taskbar_base_size.is_some(){self.dismiss_plugin_notice_detail();}
+        self.taskbar_open_hold=false;
+        self.hold_open=false;
+        self.hover_lock=true;
+        self.forced_open_until=0.0;
+        self.leave_since=Some(self.t-1.0);
     }
     pub(crate) fn window_layout(&self)->std::sync::MutexGuard<'_,crate::settings_window::State>{
         self.settings_window.lock().unwrap_or_else(|e|e.into_inner())
@@ -2218,6 +2278,7 @@ impl App {
 
     pub fn foreground_changed(&mut self,ctx:&egui::Context) {
         if ctx.viewport(|viewport|viewport.ime_owns_keys) {return;}
+        self.taskbar_open_hold=false;
         self.hover_lock=!self.hold_open;
         if self.adding && self.buf.trim().is_empty(){self.cancel_edit();}
     }
@@ -2417,7 +2478,7 @@ impl App {
     }
 
     pub(crate) fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active}
-    pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
+    pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && (!self.side() || self.taskbar_dock.is_some())}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn lyric_focus_space(&self)->f32 {if self.pomo.running{crate::focus_bar::LYRIC_WIDTH+10.0}else{0.0}}
     fn lyric_bar_width(&self)->f32 {LYRIC_BAR_W+if self.pet_enabled(){48.0}else{0.0}+self.lyric_focus_space()}
@@ -2439,8 +2500,9 @@ impl App {
         }else{mail}
     }
     fn base_size(&self) -> (f32, f32) {
+        if let Some(size)=self.taskbar_base_size {return (size.x,size.y);}
         if !self.compact_notices()&&!self.open {
-            if let Some(a)=&self.notice {let (width,height)=self.notice_size(a);return (width+self.pet_space(),height);}
+            if let Some(a)=self.notice.as_ref().filter(|_|!self.lyric_preview_active()) {let (width,height)=self.notice_size(a);return (width+self.pet_space(),height);}
         }
         if self.side() {
             // 左右停靠：竖向胶囊（通知仍是贴边滑出的横向卡片，见上）。
@@ -2480,6 +2542,8 @@ impl App {
     /// 0 = 药丸，1 = 完整面板（展开时可略超过 1）。
     #[cfg(test)]
     pub(crate) fn current_width(&self) -> f32 { self.w.pos+self.notice_width.pos }
+
+    pub fn taskbar_expanded_height(&self)->f32 {self.expanded_height().max(self.page_height.pos)}
 
     pub fn progress(&self) -> f32 {
         let (bw, bh) = self.base_size();
@@ -2546,6 +2610,19 @@ impl App {
     // ---------------------------------------------------------------
     pub fn frame(&mut self, ui: &mut egui::Ui, win: Rect, env: &Env) -> FrameOut {
         let ctx = ui.ctx().clone();
+        let taskbar_size=env.taskbar_size.filter(|size|(self.taskbar_dock.is_some() || self.dock()==model::Dock::Bottom)
+            && size.is_finite() && size.x>0.0 && size.y>0.0);
+        if self.taskbar_base_size!=taskbar_size {
+            let progress=self.progress().clamp(0.0,1.0);
+            self.taskbar_base_size=taskbar_size;
+            let (width,height)=self.base_size();
+            if taskbar_size.is_some() {
+                self.h.pos=lerp(height,self.page_height.pos,progress);
+                self.w.pos=lerp(width,PW,progress);
+                self.w.vel=0.0;
+                if !self.open && progress==0.0 {self.h.snap(height);self.w.snap(width);}
+            }else if !self.open {self.h.snap(height);self.w.snap(width);}
+        }
         #[cfg(feature="sdk-js")]
         {
             self.pet.expressions.set_sheets(self.plugins.appearance_pet());
@@ -2619,13 +2696,14 @@ impl App {
         self.sync_device(env);
         self.update_mail_code_alerts(env);
         self.tick_alerts();
+        self.tick_notification_debug();
         #[cfg(windows)]
         self.tick_plugin_notices(&ctx, env);
         #[cfg(windows)]
         let plugin_notice_detail = self.plugin_notice_detail_open();
         #[cfg(not(windows))]
         let plugin_notice_detail = false;
-        let hud_active=self.notice.clone();
+        let hud_active=self.notice.clone().filter(|_|!self.lyric_preview_active());
         if hud_active.as_ref().map(|a|&a.title)!=self.hud_notice.as_ref().map(|a|&a.title)||hud_active.is_none(){self.notice_details=false;}
         if let Some(a)=&hud_active {self.hud_notice=Some(a.clone());}
         self.hud_alpha=anim::approach(self.hud_alpha,if hud_active.is_some(){1.0}else{0.0},if hud_active.is_some(){16.0}else{8.0},dt);
@@ -2668,22 +2746,26 @@ impl App {
         #[cfg(feature="sdk-js")]
         {
             let suppress = self.plugin_pins_suppressed(env);
-            let (mut displays, repaint) = self.plugins.pinned_displays(self.open || suppress);
+            // The same compact items must remain available throughout the transition.
+            let (mut displays, repaint) = self.plugins.pinned_displays((self.open && env.taskbar_spec.is_none()) || suppress);
             self.pinned_frame = PinnedFrame { repaint_after: repaint, animating: false };
             for display in &mut displays { display.measure_width(ui); }
             let previous_pinned_width = self.pinned_horizontal_width;
             self.pinned_horizontal_width = WIN_W;
-            if !self.side() {
+            // Taskbar layouts share one ordered set of semantic slots on every edge.
+            // Ordinary side islands keep their existing separate SideItem layout.
+            if !self.side() || self.taskbar_dock.is_some() {
                 let widths: Vec<_> = displays.iter().map(|display| display.width(156.0)).collect();
-                let pinned_width = if self.open && !suppress && self.render_compat_running
+                let reserve_open=self.open && !suppress && self.render_compat_running
                     && self.placement_offset() == 0.0 && self.position_drag.is_none()
-                    && self.drag_glide.is_none() && self.w.settled(PW) && self.h.settled(self.expanded_height()) {
-                    // 先扩背景交换链，收起时再按原节奏加入常驻项。
+                    && self.drag_glide.is_none() && self.w.settled(PW) && self.h.settled(self.expanded_height());
+                let pinned_width = if reserve_open {
+                    // Keep layout data through expansion; grow the swapchain only at the original safe point.
                     self.plugins.pinned_reserved_width(ui)
                 } else {
                     widths.iter().map(|width| width + 12.0).sum()
                 };
-                if pinned_width > 0.0 {
+                if pinned_width > 0.0 && (!self.open || env.taskbar_spec.is_some() || reserve_open) {
                     self.pinned_horizontal_width =
                         (layout.width + pinned_width + 32.0 + self.unread_stack_len(true)).max(WIN_W);
                     if self.open && self.pinned_horizontal_width > previous_pinned_width
@@ -2707,7 +2789,7 @@ impl App {
             }).collect();
             layout.reorder(&order);
         }
-        if self.pet_enabled() {
+        if self.pet_enabled() && env.taskbar_spec.is_none() {
             if let Some(a)=self.notice.as_ref().filter(|_|!self.compact_notices()&&!self.open){layout.x[bar::PET]=Some(22.0-(self.notice_size(a).0+self.pet_space())/2.0);}
             else if self.island_lyrics_active() {layout.x[bar::PET]=Some(60.0-self.lyric_bar_width()/2.0);}
         }
@@ -2787,6 +2869,10 @@ impl App {
             && !env.fullscreen_hidden && !env.screen_locked && env.cursor.is_some_and(|c|area.contains(c))
             && !ctx.input(|i|i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)));
         let page_hover=inside || self.page_scroll_area.is_some();
+        if self.taskbar_open_hold && (page_hover || ctx.input(|i|i.key_pressed(egui::Key::Escape))
+            || env.fullscreen_hidden || env.screen_locked) {
+            self.taskbar_open_hold=false;
+        }
         // 展开时，穿过面板到通知图标之间的空隙也算悬停；按钮仍只在图标本身响应点击。
         let on_notice=env.cursor.is_some_and(|c|badge.into_iter().chain(notice).any(|mut r|{
             if self.open {
@@ -2905,7 +2991,7 @@ impl App {
         self.pinned_entry_rects.clear();
         let hover_wants_open = (page_hover || self.open && opening_area_hovered) && !self.hover_lock
             && (self.compact_notices() || self.notice.is_none() || self.open);
-        let want = plugin_notice_detail || self.hold_open || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || (self.is_editing() && self.open);
+        let want = plugin_notice_detail || self.hold_open || self.taskbar_open_hold || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || (self.is_editing() && self.open);
         #[cfg(feature="sdk-js")]
         let want = {
             if crate::plugin_status_ui::plugin_actions_blocked(env) || plugin_notice_detail {
@@ -2975,6 +3061,10 @@ impl App {
         let k = (w / PW).clamp(0.3, 1.1);
         let thickness = if side { crate::side_dock::SIDE_BAR_W } else { BAR_H };
         let radius = if minimal_pill { BAR_H_MIN / 2.0 } else if pill { (w.min(h) * 0.5).min(lerp(thickness * 0.5, 26.0, pc)) } else { lerp(12.5, RAD * k.min(1.0), pc) };
+        // Taskbar screenshots must not resurrect the floating pill's semicircular ends.
+        // Share the collapsed renderer's physical radius, keeping the original expanded end.
+        let radius=env.taskbar_corner_radius.filter(|r|r.is_finite()&&*r>0.0)
+            .map_or(radius,|collapsed|lerp(collapsed,radius,pc));
         let flare_h = lerp(8.0, FLARE_H, pc);
         let thick = glass::thickness(PH);
         let glass_skin = self.effective_skin().is_glass() && !self.glassy();
@@ -3011,7 +3101,22 @@ impl App {
             if !self.open || self.page!=0 || self.media.title.is_empty(){self.fluid.set_seek(None,0.0);}
             self.fluid.advance(env.t,dt);
         }
-        if !self.glassy() { self.paint_body(&painter, body, flare, flare_h, radius, feather); }
+        if let Some(spec)=env.taskbar_spec.filter(|_|self.taskbar_base_size.is_some()) {
+            let blend=smoothstep(0.0,0.65,pc);
+            let hover=ctx.animate_bool_with_time(egui::Id::new("taskbar-strip-hover"),spec.hovered,0.12);
+            let fill=spec.fill_with_opacity(hover,self.settings.taskbar_background_opacity);
+            let border=spec.border_with_opacity(self.settings.taskbar_background_opacity);
+            if pill {
+                painter.rect_filled(body,radius,paint::mix(fill,self.island_overlay_fill(),blend));
+                painter.rect_stroke(body,radius,egui::Stroke::new(lerp(1.0/ctx.pixels_per_point(),1.0,blend),
+                    paint::mix(border,if glass_skin {self.glass_rim()}else{Color32::TRANSPARENT},blend)),egui::StrokeKind::Inside);
+            }else{
+                let mut expanded=painter.clone();expanded.multiply_opacity(blend);
+                self.paint_body(&expanded,body,flare,flare_h,radius,feather);
+                painter.rect_filled(body,radius,paint::alpha(fill,1.0-blend));
+                painter.rect_stroke(body,radius,egui::Stroke::new(1.0/ctx.pixels_per_point(),paint::alpha(border,1.0-blend)),egui::StrokeKind::Inside);
+            }
+        }else if !self.glassy() { self.paint_body(&painter, body, flare, flare_h, radius, feather); }
         #[cfg(all(windows, feature = "sdk-material"))]
         let material_layer = env.material_active.then(|| {
             let radius=if pill {radius.min(body.width().min(body.height())*0.5)} else {radius};
@@ -3050,10 +3155,11 @@ impl App {
         self.cursor_local = env.cursor.map(|p| base.to_local(p));
 
         let mut top_bar_notice=None;
-        let banner=!self.compact_notices()&&self.notice.is_some()&&!self.open;
+        let banner=!self.compact_notices()&&self.notice.is_some()&&!self.open&&!self.lyric_preview_active();
         let restoring_lyrics=!self.open&&self.notice.is_none()&&self.island_lyrics_active()&&self.hud_notice.as_ref().is_some_and(|a|a.meeting.is_some()||a.source!=crate::extras::AlertSource::Internal);
         let fading_hud=!self.compact_notices()&&!self.open&&self.hud_notice.as_ref().is_some_and(|a|a.is_hud())&&(banner||self.hud_alpha>0.003);
-        if fading_hud {
+        let taskbar_compact=env.taskbar_spec.is_some()&&self.taskbar_base_size.is_some();
+        if fading_hud && !taskbar_compact {
             let from=self.resident.target.width;let to=HUD_W+self.pet_space();
             let width_progress=if (to-from).abs()<1.0 {if banner{1.0}else{0.0}}else{((self.w.pos-from)/(to-from)).clamp(0.0,1.0)};
             let (opacity,header_opacity)=if banner {(self.hud_alpha*smoothstep(0.45,0.85,width_progress),1.0-smoothstep(0.05,0.40,width_progress))}
@@ -3067,7 +3173,7 @@ impl App {
                 if interactive && a.title=="系统音量" {top_bar_notice=Some(clip);}
                 self.draw_notice(&overlay,panel,&a,&mut cmds);
             }
-        }else if banner {
+        }else if banner && !taskbar_compact {
             if let Some(a)=self.notice.clone(){
                 let clip=panel.intersect(ui.max_rect());
                 top_bar_notice=Some(clip);
@@ -3126,7 +3232,7 @@ impl App {
             if ctx.input(|i|i.pointer.any_pressed()&&i.pointer.interact_pos().is_some_and(|p|!rect.contains(p)&&!notice_rect.is_some_and(|r|r.contains(p)))){self.notice_details=false;}
         }
         let pet_alpha=self.pet_a*(1.0-smoothstep(0.0,0.3,pc));
-        if pet_alpha>0.004 && !minimal_pill {
+        if pet_alpha>0.004 && !minimal_pill && !taskbar_compact {
             let y=(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0;
             // 吉祥物跟随皮肤换色：浅色底上变成深色版本，保持清晰。
             let fit=if self.notice.is_some(){1.0}else{self.resident_fit()};
@@ -3208,6 +3314,11 @@ impl App {
             for (from,to) in keep_colors {if from>at {ranges.push((at,from));} at=at.max(to);}
             if end>at {ranges.push((at,end));}
             crate::skin_paint::recolor_layer(&ctx,layer,&ranges,&palette);
+        }
+        // Compact content uses exactly the taskbar renderer before the final HWND handoff.
+        // It owns its palette and native DPI; the main layer has already been recolored.
+        if let Some(spec)=env.taskbar_spec.filter(|_|self.taskbar_base_size.is_some()) {
+            self.draw_taskbar_content(ui,env,spec,panel,pc);
         }
         // 原生裁剪还需包含悬停提示；只扩大绘制区域，保持桌面点击穿透。
         let mut tooltips=Vec::new();
@@ -3347,6 +3458,7 @@ impl App {
         #[cfg(not(all(windows, feature="sdk-js")))]
         let file_drop_zone = shelf_drop_zone();
         FrameOut {
+            taskbar_body:self.taskbar_base_size.map(|_|(rel(panel),pc)),
             geometry_transitioning,
             region: rel(floating_toast.into_iter().chain(self.shelf_menu_rect.map(|r|r.union(r + ctx.style().visuals.popup_shadow.margin()).expand(1.0 / ctx.pixels_per_point()))).fold(region,Rect::union).intersect(ui.max_rect())),
             glass: glass_region,
@@ -3526,6 +3638,8 @@ impl App {
             let center=Pos2::new(cx,full.top()+inset+height/2.0);
             return Some(Rect::from_center_size(center,Vec2::new(UNREAD_W,height)*appear));
         }
+        // Taskbar badges have one owner; the legacy horizontal stack must not affect its body or anchor.
+        if self.taskbar_base_size.is_some(){return None;}
         // 极简刘海：横幅照常弹出，收起后只留细线，未读不常挂在线条上；展开岛体时在面板旁出现。
         if self.effective_minimal(){return None;}
         let scale=self.messenger_stack_appear();
@@ -4140,7 +4254,7 @@ impl App {
             }
         }
         let _ = inside;
-        self.page_height.target=self.expanded_height();
+        if self.taskbar_base_size.is_none() || self.open {self.page_height.target=self.expanded_height();}
         if self.open {self.h.target=self.page_height.target;}
         self.page_height.step(dt);
         let (prev_w,prev_h)=(self.w.pos,self.h.pos);
@@ -4148,7 +4262,18 @@ impl App {
         self.h.step(dt);
         // 常驻条比展开面板还宽时（比如开了综合监测），展开是「由宽变窄」。宽高各走各的弹簧会出现又宽又高的空黑框。
         // 这时宽度不再单独弹，直接跟着高度的进度走：同一个动作里一边往下长一边收窄，收起时反过来，和短岛一样一气呵成。
-        if !self.side() && self.position_drag.is_none() && bw > PW + 1.0 {
+        if self.taskbar_base_size.is_some() && self.side() {
+            let p=((self.w.pos-bw)/(PW-bw).max(1.0)).clamp(0.0,1.0);
+            self.h.pos=lerp(bh,self.page_height.pos,p);self.h.vel=0.0;
+            self.h.target=if self.open{self.page_height.target}else{bh};
+        }else if self.taskbar_base_size.is_some() {
+            // Height is the only geometry clock in taskbar mode. Never animate toward the
+            // floating island's old resident width or scale the completed screenshot again.
+            let p=((self.h.pos-bh)/(self.page_height.pos-bh).max(1.0)).clamp(0.0,1.0);
+            self.w.pos=lerp(bw,PW,p);
+            self.w.vel=0.0;
+            self.w.target=if self.open {PW}else{bw};
+        }else if !self.side() && self.position_drag.is_none() && bw > PW + 1.0 {
             let full = self.expanded_height();
             // 从悬停微胀的形态起步；收起时回到微胀高度就交还给弹簧，悬停微胀照旧。
             let start = bh * SWELL.1;
@@ -4376,8 +4501,8 @@ impl App {
     #[cfg(feature="sdk-js")]
     fn plugin_pins_suppressed(&self, env: &Env) -> bool {
         #[cfg(windows)]
-        if self.plugin_notice_detail_open() { return true; }
-        self.effective_minimal() || self.notice.is_some() || self.hud_alpha > 0.003
+        if self.plugin_notice_detail_open() && env.taskbar_spec.is_none() { return true; }
+        self.effective_minimal() || (env.taskbar_spec.is_none() && (self.notice.is_some() || self.hud_alpha > 0.003))
             || self.island_lyrics_active() || env.fullscreen_hidden || env.screen_locked
     }
 
@@ -4393,6 +4518,11 @@ impl App {
     /// 常驻内容：顶部停靠走共享元素过渡（药丸里的电池、时钟飞到顶栏）；
     /// 左右停靠时竖排内容随展开淡出，顶栏随面板内容淡入。
     fn resident_header(&mut self, base: &Card, panel: Rect, cx: f32, p: f32, reveal: f32, env: &Env, resident_day: Option<&ResidentDay>) {
+        if env.taskbar_spec.is_some() && self.taskbar_base_size.is_some() {
+            let alpha=smoothstep(0.12,0.45,p);
+            if alpha>0.001 {self.shared_header(&base.faded(alpha),cx,1.0,reveal,env,resident_day);}
+            return;
+        }
         if !self.side() {self.shared_header(base,cx,p,reveal,env,resident_day);return;}
         let bar_alpha=1.0-smoothstep(0.0,0.3,p);
         let minimal=self.effective_minimal()&&self.notification_bell().is_none();

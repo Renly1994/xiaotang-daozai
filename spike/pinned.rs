@@ -299,6 +299,27 @@ struct PinnedPress {
 }
 
 impl PinnedDisplay {
+    /// Keep live values on the same taskbar node when the caption changes.
+    pub(crate) fn taskbar_identity(&self, ordinal: usize, vertical: bool) -> String {
+        let base = format!("resident:pin:{}:item-{ordinal}", self.plugin);
+        match self.target(vertical) {
+            PinnedPrimary::Page => base,
+            primary => format!("{base}:{primary:?}"),
+        }
+    }
+
+    pub(crate) fn taskbar_scale(&self, height: f32) -> f32 {
+        ((height - 4.0).max(12.0) / 22.0).clamp(0.65, 1.65)
+    }
+
+    pub(crate) fn taskbar_width(&self, _card: &crate::paint::Card, _height: f32) -> f32 {
+        self.width(4096.0)
+    }
+
+    pub(crate) fn taskbar_primary(&self, vertical: bool) -> PinnedPrimary {
+        self.target(vertical).clone()
+    }
+
     pub(crate) fn measure_width(&mut self, ui: &eframe::egui::Ui) {
         let now = chrono::Utc::now();
         if let Some(counter) = self.payroll_counter(now) {
@@ -745,6 +766,12 @@ impl PinnedState {
 }
 
 impl LocalPlugins {
+    #[cfg(test)]
+    pub(crate) fn taskbar_pin_fixture(&mut self, id: &str, output: serde_json::Value) {
+        let output = serde_json::from_value(output).unwrap();
+        self.pinned.order = vec![id.into()];
+        self.pinned.set_output(id, Some(&output));
+    }
     pub(crate) fn pinned_reserved_width(&mut self, ui: &eframe::egui::Ui) -> f32 {
         self.pinned.reserved_width(ui)
     }
@@ -827,6 +854,22 @@ mod tests {
     use crate::app::{App, Env, Options, TODO_PAGE, WIN_H, WIN_W};
     use eframe::egui;
     use serde_json::json;
+
+    #[test]
+    fn taskbar_identity_keeps_live_readings_stable_and_rejects_changed_actions() {
+        let now = chrono::Utc::now();
+        let mut output = json!({"text":"Metric", "value":"24.7", "primary":{"view":"temperature"}});
+        let identity = |output: &serde_json::Value| {
+            let mut display = serde_json::from_value::<Pinned>(output.clone()).unwrap().display(now).0;
+            display.plugin = "example.metric".into();
+            display.taskbar_identity(0, false)
+        };
+        let first = identity(&output);
+        output["value"] = json!("25.1");
+        assert_eq!(first, identity(&output));
+        output["primary"] = json!({"view":"humidity"});
+        assert_ne!(first, identity(&output));
+    }
 
     #[test]
     fn pinned_primary_validates_the_two_click_forms() {
@@ -1851,7 +1894,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(shown, "收起的岛显示常驻内容");
-        app.notice = Some(crate::extras::Alert {
+        app.notice = Some(crate::extras::Alert { simulated: false,
             source: crate::extras::AlertSource::Internal,
             title: "测试弹窗".into(),
             body: String::new(),

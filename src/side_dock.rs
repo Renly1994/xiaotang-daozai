@@ -42,8 +42,8 @@ impl SideItem {
 }
 
 impl App {
-    pub(crate) fn dock(&self) -> Dock { self.settings.dock }
-    pub(crate) fn side(&self) -> bool { self.settings.dock.is_side() }
+    pub fn dock(&self) -> Dock { self.taskbar_dock.unwrap_or(self.settings.dock) }
+    pub(crate) fn side(&self) -> bool { self.dock().is_side() }
 
     /// 竖向胶囊里依次显示的内容。
     pub(crate) fn side_items(&self) -> Vec<SideItem> {

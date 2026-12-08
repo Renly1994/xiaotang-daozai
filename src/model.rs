@@ -363,6 +363,10 @@ pub struct Settings {
     pub oled_shift: bool,
     /// 停靠边缘；左右停靠时 `island_offset` 表示上下位置。
     pub dock: Dock,
+    /// 收起时把当前岛仔画面嵌入 Windows 11 主屏底部任务栏（预览功能）。
+    pub taskbar_collapsed: bool,
+    pub taskbar_theme: crate::taskbar_layout::Theme,
+    pub taskbar_background_opacity: u8,
     pub settings_theme: crate::settings_theme::SettingsTheme,
     pub pet: bool,
     pub minimal: bool,
@@ -474,7 +478,8 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_key: Default::default(), browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true], hidden_settings_pages: [false; 11], page_order: [0,1,2,3,4,5,6,7,8,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, taskbar_collapsed: false, taskbar_theme: Default::default(), taskbar_background_opacity: crate::taskbar_layout::DEFAULT_BACKGROUND_OPACITY, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_key: Default::default(), browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true], hidden_settings_pages: [false; 11], page_order: [0,1,2,3,4,5,6,7,8,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+
     }
 }
 
@@ -538,6 +543,9 @@ impl Settings {
                 }
                 "island_shape" => s.island_shape = IslandShape::parse(&v),
                 "dock" => s.dock = Dock::parse(&v),
+                "taskbar_collapsed" => s.taskbar_collapsed = v == "1",
+                "taskbar_theme" => s.taskbar_theme = crate::taskbar_layout::Theme::parse(&v),
+                "taskbar_background_opacity" => s.taskbar_background_opacity = v.parse::<u8>().unwrap_or(crate::taskbar_layout::DEFAULT_BACKGROUND_OPACITY).min(100),
                 "glass_blur" => s.glass_blur = v != "0",
                 "island_size" => s.island_size = island_size_value(v.parse::<u32>().unwrap_or(100)),
                 "island_offset" => s.island_offset = v.parse::<i32>().unwrap_or(0).clamp(-ISLAND_OFFSET_MAX, ISLAND_OFFSET_MAX),
@@ -687,6 +695,9 @@ impl Settings {
                 ("skin".into(),self.skin.key().into()),
                 ("island_shape".into(),self.island_shape.key().into()),
                 ("dock".into(),self.dock.key().into()),
+                ("taskbar_collapsed".into(),u8::from(self.taskbar_collapsed).to_string()),
+                ("taskbar_theme".into(),self.taskbar_theme.key().into()),
+                ("taskbar_background_opacity".into(),self.taskbar_background_opacity.min(100).to_string()),
                 ("glass_blur".into(),(self.glass_blur as u8).to_string()),
                 ("island_size".into(),island_size_value(self.island_size).to_string()),
                 ("island_offset".into(),self.island_offset.clamp(-ISLAND_OFFSET_MAX,ISLAND_OFFSET_MAX).to_string()),
@@ -1290,6 +1301,35 @@ mod tests {
         assert!(legacy_on && reloaded.wechat_tray_open);
         assert_eq!(reloaded.wechat_wake_method, WechatWakeMethod::Shortcut);
         assert_eq!(reloaded.wechat_wake_shortcut, "Ctrl+Alt+W");
+    }
+
+    #[test]
+    fn taskbar_theme_round_trips_without_changing_island_appearance() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir=std::env::temp_dir().join(format!("daozai-taskbar-theme-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let previous=std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR",&dir);
+        fs::write(dir.join("settings.txt"),"skin=glass\nisland_size=140\ntaskbar_collapsed=1\n").unwrap();
+        let mut settings=Settings::load();
+        assert_eq!(settings.taskbar_theme,crate::taskbar_layout::Theme::System);
+        assert_eq!(settings.taskbar_background_opacity,crate::taskbar_layout::DEFAULT_BACKGROUND_OPACITY);
+        for theme in [crate::taskbar_layout::Theme::Light,crate::taskbar_layout::Theme::Dark,crate::taskbar_layout::Theme::System] {
+            let opacity=match theme {crate::taskbar_layout::Theme::Light=>0,crate::taskbar_layout::Theme::Dark=>100,_=>41};
+            settings.taskbar_theme=theme;settings.taskbar_background_opacity=opacity;settings.save();
+            let reloaded=Settings::load();
+            assert_eq!(reloaded.taskbar_theme,theme);
+            assert_eq!(reloaded.taskbar_background_opacity,opacity);
+            assert_eq!(reloaded.skin,Skin::GlassDark);
+            assert_eq!(reloaded.island_size,140);
+            assert!(reloaded.taskbar_collapsed);
+        }
+        for (value,expected) in [("250",100),("bad",61),("-1",61)] {
+            fs::write(dir.join("settings.txt"),format!("taskbar_background_opacity={value}\n")).unwrap();
+            assert_eq!(Settings::load().taskbar_background_opacity,expected);
+        }
+        match previous {Some(value)=>std::env::set_var("DAOZAI_DATA_DIR",value),None=>std::env::remove_var("DAOZAI_DATA_DIR")};
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -477,6 +477,16 @@ pub struct InteractiveCapture {
     pub region: Option<egui_wgpu::capture::ReadbackRegion>,
 }
 
+/// Capture the output being painted now and return the caller's tag unchanged.
+/// Used by native window transitions whose crop and screen position belong to this frame.
+#[derive(Debug)]
+pub struct TaggedFrameCapture {
+    /// Deadline for returning this painted frame.
+    pub deadline: std::time::Instant,
+    /// Opaque caller tag returned in the screenshot event.
+    pub user_data: egui::UserData,
+}
+
 /// 设置主窗口的额外缩放倍率（下一帧生效）。非有限值或越界值会被收回到 0.5..=3.0。
 #[cfg(not(target_arch = "wasm32"))]
 pub fn set_root_viewport_scale(scale: f32) {

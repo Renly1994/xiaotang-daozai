@@ -389,6 +389,12 @@ fn claude_disclaimer(ui:&mut egui::Ui){
     ui.add(egui::Label::new(egui::RichText::new(crate::tr!("岛仔为非官方辅助工具，数据仅供参考，以 Claude 官方显示为准；本地读取不构成账号安全保证。", "Daozai is an independent tool. The official Claude usage display is authoritative. Reading local records does not guarantee account security.")).size(12.0).color(crate::settings_theme::color(ui.ctx(),Color32::from_gray(180),Color32::from_gray(75)))).wrap());
 }
 impl App {
+    pub(crate) fn open_quota_account(&mut self,id:String) {
+        #[cfg(feature="sdk-js")] {self.quota.selected_plugin=None;}
+        self.quota.config.selected=id;
+        self.quota.config.save();
+        self.show_page(6);
+    }
     fn quota_badge_skin(&self)->crate::model::Skin {
         use crate::model::Skin;
         if !self.glassy() { return self.effective_skin(); }
@@ -524,7 +530,7 @@ impl App {
         for (position,i)in indices.iter().enumerate(){
             let alpha=layout.pet_clearance(crate::bar_layout::quota_slot(position));
             let faded=c.faded(alpha);let faded=if alpha<0.8{faded.ghost()}else{faded};let c=&faded;
-            let a=&self.quota.config.accounts[*i];let x=cx+layout.x[crate::bar_layout::quota_slot(position)].unwrap();
+            let a=&self.quota.config.accounts[*i];let Some(slot_x)=layout.x[crate::bar_layout::quota_slot(position)] else {continue;};let x=cx+slot_x;
             let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok());
             if a.provider.balance(){
                 let wide=true;let extra=if wide{layout.widths[crate::bar_layout::quota_slot(position)]-27.0}else{0.0};let icon_x=x-extra/2.0;
