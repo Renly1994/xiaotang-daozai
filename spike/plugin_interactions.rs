@@ -257,6 +257,7 @@ pub(super) enum InteractionOutcome {
     Confirm { button: String },
     Cancel,
     Timeout,
+    Reorder { from: String, to: String },
 }
 
 struct PluginPrompt {
@@ -781,7 +782,7 @@ impl LocalPlugins {
                 now: chrono::Utc::now(),
                 interaction_interval,
                 revision,
-                allow_action: exclusive,
+                allow_action: exclusive && !block_actions,
                 interactive: card.live,
                 pinned_elapsed: None,
             };
@@ -826,6 +827,7 @@ impl LocalPlugins {
             (InteractionResponse::default(), None)
         };
         response.canvas_animating = live.animating;
+        response.canvas_dragging = live.dragging;
         response.canvas_scroll = live.scroll_area;
         response.canvas_repaint = live.repaint_after;
         if c.live && !block_actions {
@@ -833,6 +835,16 @@ impl LocalPlugins {
             if let Some(action) = action.or_else(|| live.hit.map(ClickTarget::Canvas)) {
                 self.submit_action(ctx, id, revision, action);
                 response.gained_focus |= self.island_prompt_pending();
+            } else if let Some(order) = live.reorder.filter(|_| self.action_available(id)) {
+                let entry = self.interactions.entry_for(id).cloned();
+                self.interactions.action_repaint = Some(ctx.clone());
+                self.interactions.calls.entry(id.to_owned()).or_default().push_back(Call::Interaction {
+                    id: "reorder".into(),
+                    form: Values::new(),
+                    outcome: InteractionOutcome::Reorder { from: order.from, to: order.to },
+                    entry,
+                });
+                ctx.request_repaint();
             }
         }
         response
@@ -983,7 +995,7 @@ impl LocalPlugins {
         self.jobs.get(id).is_some_and(|job| job.settings_refresh)
     }
 
-    fn submit_action(
+    pub(super) fn submit_action(
         &mut self,
         ctx: &eframe::egui::Context,
         id: &str,
@@ -1033,6 +1045,7 @@ impl LocalPlugins {
                     Hit::Action(action) => (Some(action.as_str()), None, None),
                     Hit::Open(url) => (None, Some(url.as_str()), None),
                     Hit::Copy(text) => (None, None, Some(text.as_str())),
+                    Hit::Reorder { .. } => return false,
                 }
             }
         };

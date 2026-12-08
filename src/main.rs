@@ -1104,9 +1104,9 @@ impl eframe::App for Shell {
             let glass=if self.hidden {None}else{out.glass.as_deref()};
             #[cfg(all(windows, feature = "sdk-material"))]
             let glass=glass.filter(|_| self.material.is_none());
-            // 系统模糊要铺满整块轮廓，开着时不收紧窗口外框。
+            // 模糊需要完整轮廓。自动避让和手动极简也使用固定画布，避免细线展开时反复切换 OpenGL 表面。
             let tight=(!self.hidden && native.supports_compact_bounds() && !out.blur
-                && !self.app.settings.minimal && !out.click_through).then(||{
+                && !self.app.effective_minimal() && !out.click_through).then(||{
                 let painted=ctx.paint_bounds();
                 if painted.is_positive() {
                     painted.expand(2.0/ppp).union(out.hit).union(out.notice_hit.unwrap_or(egui::Rect::NOTHING)).intersect(out.region)

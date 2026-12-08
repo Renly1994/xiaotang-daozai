@@ -2185,6 +2185,60 @@ fn plugin_file_drop_runs_only_on_the_open_target_and_saves_on_confirmation() {
     assert_eq!(std::fs::read_to_string(&result).unwrap(), "<fixed />");
 }
 
+#[cfg(all(windows, feature="sdk-js"))]
+#[test]
+fn launch_app_drop_keeps_the_open_plugin_page_and_updates_its_app_list() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut h = H::new();
+    let id = "test.app-drop";
+    let directory = crate::model::config_dir().join("app-drop");
+    std::fs::create_dir_all(&directory).unwrap();
+    let manifest = directory.join("plugin.json");
+    std::fs::write(&manifest, r#"{
+        "id":"test.app-drop", "name":"App drop", "author":"Example", "version":"1.0.0", "api":1,
+        "runtime":"js", "entry":"main.js", "cover":"cover.png", "owner":"status",
+        "capabilities":["status.page","action","apps.launch"], "dataVersion":1, "permissions":{}, "settings":[]
+    }"#).unwrap();
+    std::fs::write(directory.join("main.js"), r#"
+        function refresh(input) { return {status: {state: 'idle', label: 'Apps: ' + input.localApps.length}}; }
+        function action(input) { return refresh(input); }
+    "#).unwrap();
+    std::fs::write(directory.join("cover.png"), include_bytes!("../spike/examples/payday/cover.png")).unwrap();
+    let app = directory.join("example.exe");
+    std::fs::write(&app, b"registration fixture").unwrap();
+
+    h.app.plugins.install(&manifest).unwrap();
+    h.app.plugins.enable(id, true).unwrap();
+    h.app.settings.pet = false;
+    h.app.show_status_page(id);
+    h.hover(Pos2::new(WIN_W / 2.0, 48.0), 1.0);
+    assert!(h.app.open && h.app.is_plugin_status_page());
+    assert!(h.ctx.read_response(egui::Id::new(("card", true, "hold-open"))).is_some());
+
+    h.cursor = None;
+    for _ in 0..330 { h.frame(vec![]); }
+    assert!(!h.app.open);
+    assert!(h.file_drop_zone.is_some(), "the selected launcher owns a drop zone while collapsed");
+    h.hovered_files.push(egui::HoveredFile { path: Some(app.clone()), ..Default::default() });
+    h.frame(vec![]);
+    assert!(h.app.open && h.app.is_plugin_status_page() && !h.app.drag_hot);
+    h.hovered_files.clear();
+    h.dropped_files.push(egui::DroppedFile { path: Some(app), ..Default::default() });
+
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        h.frame(vec![]);
+        assert!(h.app.open && h.app.is_plugin_status_page() && h.app.shelf.items.is_empty());
+        if h.app.plugins.status_page(id).and_then(|(_, status, _)| status)
+            .is_some_and(|status| status.label == "Apps: 1")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "launcher did not refresh after the drop");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn settings_opening_restores_focus_once_without_becoming_topmost() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
@@ -3098,11 +3152,16 @@ fn browser_minimal_closes_the_open_island_but_still_allows_deliberate_hover(){
     assert!(h.app.open);
     h.browser_at_top=Some(true);h.frame(vec![]);
     assert!(!h.app.open,"切到浏览器时不能继续保留展开状态遮挡标签栏");
+    assert!(h.app.effective_minimal(),"避让开始时原生渲染应采用极简模式的固定画布");
     assert!(!h.hit.contains(Pos2::new(WIN_W/2.0,12.0)),"收起动画期间也应让标签栏接收点击");
     h.hover(Pos2::new(WIN_W/2.0,2.0),0.25);
     assert!(!h.app.open,"短暂碰到刘海不能误触");
     h.hover(Pos2::new(WIN_W/2.0,2.0),0.6);
     assert!(h.app.open,"仍应能主动悬停打开岛");
+    assert!(h.app.effective_minimal(),"避让期间展开和换页仍应保持相同的渲染方式");
+    h.browser_at_top=Some(false);
+    h.frame(vec![]);
+    assert!(!h.app.effective_minimal(),"退出浏览器后应恢复允许紧凑画布的普通模式");
 }
 
 #[test]

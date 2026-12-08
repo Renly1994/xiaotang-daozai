@@ -634,7 +634,9 @@ Windows 独立状态页声明 `action`、`"permissions":{"source.write":"https"}
 
 #### 本机应用
 
-Windows 独立状态页同时声明 `action` 和 `apps.launch`。用户在插件所属设置页添加本机 EXE，或指向本机 EXE 且没有启动参数的快捷方式。每个插件最多授权 8 个应用。脚本从 `input.localApps` 得到 `[{id,name,image}]`，其中 `image` 可直接作为状态页画布的图标引用。点击动作可返回 `{launchApp:id}`。路径、命令行和选择器由宿主管理，撤销授权或更新插件后需重新选择。用户填写的 HTTPS 链接可使用 `browser.open`，由岛仔确认目标后交给默认浏览器。
+当 `supportsCanvasReorder` 为真，独立状态画布可在带稳定 ID 和 `clip` 的顶层分组声明 `hit: {reorder: {click: "open-item"}}`。`click` 是可选的点按动作。长按拖动时由宿主绘制抓起和让位，松手后脚本收到 `input.action.id === "reorder"` 和 `input.action.interaction` 中的 `outcome: "reorder"`、`from`、`to`。两者是移出分组和放置槽位的 ID。脚本可以返回重新排序的画布和存储。
+
+Windows 独立状态页同时声明 `action` 和 `apps.launch`。用户可将本机 EXE 或指向本机 EXE 且没有启动参数的快捷方式拖入当前选中的插件页（收起时拖入也会展开），也可在插件所属设置页添加。需要先到桌面拿快捷方式时，可以点击岛上的图钉保持展开。拖入时由宿主登记，用户点击图标后才启动。每个插件最多授权 24 个应用。脚本可用 `supportsAppDrop` 判断宿主是否支持直接拖入，用 `localAppsLimit` 获取上限，并从 `input.localApps` 得到 `[{id,name,image}]`，其中 `image` 可直接作为状态页画布的图标引用。点击动作可返回 `{launchApp:id}`。若 `supportsAppRemoval` 为真，点击动作或刷新可返回 `{removeLocalApps:[id]}` 撤销本插件的授权并释放名额。撤销与本次脚本存储一并保存，不影响磁盘上的应用或快捷方式。路径、命令行和选择器由宿主管理，撤销授权或更新插件后需重新选择。用户填写的 HTTPS 链接可使用 `browser.open`，由岛仔确认目标后交给默认浏览器。
 
 #### 读取内置 AI 额度
 

@@ -476,6 +476,9 @@ struct Output {
     #[cfg(windows)]
     #[serde(rename = "launchApp")]
     launch_app: Option<String>,
+    #[cfg(windows)]
+    #[serde(default, rename = "removeLocalApps")]
+    remove_local_apps: Vec<String>,
 }
 
 #[cfg(windows)]
@@ -1275,13 +1278,24 @@ impl Package {
         if self.manifest.has_capability("quota.read") {
             input["quotaAccounts"] = json!(quota_accounts.unwrap_or_default());
         }
+        if self.manifest.has_capability("status.canvas") && self.manifest.has_capability("action") {
+            input["supportsCanvasReorder"] = Value::Bool(true);
+        }
         let launch_apps = launch_apps.filter(|_| self.manifest.has_capability("apps.launch"));
         if self.manifest.has_capability("apps.launch") {
             input["localApps"] = Value::Array(launch_apps.into_iter().flatten()
                 .map(|(id, grant)| json!({"id":id, "name":grant.name, "image":format!("app:{id}")})).collect());
+            #[cfg(windows)]
+            {
+                input["localAppsLimit"] = json!(plugin_apps::MAX_LAUNCH_APPS);
+                input["supportsAppDrop"] = Value::Bool(true);
+                input["supportsAppRemoval"] = Value::Bool(true);
+            }
         }
         #[cfg(windows)]
         let can_request_host_launch = call.can_request_host_launch();
+        #[cfg(windows)]
+        let can_remove_local_apps = can_request_host_launch || matches!(&call, Call::Refresh);
         let now = match mock.and_then(|mock| mock.now) {
             Some(millis) => chrono::DateTime::from_timestamp_millis(millis)
                 .ok_or_else(|| fail("模拟输入 now 超出 Unix 毫秒时间戳的范围"))?,
@@ -1366,6 +1380,15 @@ impl Package {
                 || !launch_apps.is_some_and(|apps| apps.contains_key(id))
         }) {
             return Err(fail("启动本机应用需要用户点击及已授权的应用 ID"));
+        }
+        #[cfg(windows)]
+        if !output.remove_local_apps.is_empty() && (!can_remove_local_apps
+            || output.remove_local_apps.len() > plugin_apps::MAX_LAUNCH_APPS
+            || !launch_apps.is_some_and(|apps| output.remove_local_apps.iter().all(|id| apps.contains_key(id)))
+            || output.launch_app.is_some() || output.open_codex_task.is_some()
+            || output.request.is_some() || output.https_post.is_some())
+        {
+            return Err(fail("只能移除当前插件已授权的本机应用，且不能同时执行启动或提交"));
         }
         let surfaces = self.manifest.surfaces();
         let has = |surface| surfaces.contains(&surface);
@@ -2461,7 +2484,12 @@ impl LocalPlugins {
                     if let Some(staged) = staged {
                         crate::model::replace_file(&staged.0, &self.path(&id))
                             .map_err(|e| e.to_string())?;
-                        self.records.get_mut(&id).unwrap().storage = std::mem::take(&mut output.storage);
+                        let record = self.records.get_mut(&id).unwrap();
+                        record.storage = std::mem::take(&mut output.storage);
+                        #[cfg(windows)]
+                        for app in &output.remove_local_apps {
+                            record.launch_apps.remove(app);
+                        }
                     }
                     Ok(Some(output))
                 });
@@ -2791,7 +2819,11 @@ impl LocalPlugins {
                 if status_offline {
                     return Ok(Rendered::StatusOffline);
                 }
-                let staged = if r.storage != output.storage {
+                let record_changed = r.storage != output.storage;
+                #[cfg(windows)]
+                let record_changed = record_changed | output.remove_local_apps.iter()
+                    .fold(false, |removed, id| r.launch_apps.remove(id).is_some() || removed);
+                let staged = if record_changed {
                     r.storage = output.storage.clone();
                     let data = serde_json::to_vec(&r).map_err(|e| e.to_string())?;
                     crate::model::atomic_write(&stage, &data).map_err(|e| e.to_string())?;

@@ -2734,7 +2734,7 @@ impl LocalPlugins {
                         });
                     });
                 }
-                if ui.add_enabled(apps.len() < 8, egui::Button::new(crate::tr!("添加应用", "Add app"))).clicked() {
+                if ui.add_enabled(apps.len() < super::plugin_apps::MAX_LAUNCH_APPS, egui::Button::new(crate::tr!("添加应用", "Add app"))).clicked() {
                     match crate::system::pick_plugin_app() {
                         Ok(Some(path)) => if let Err(error) = self.set_launch_app(id, Some(&path), None) {
                             self.notice = error.to_string();
