@@ -15,6 +15,7 @@ struct Browser {view:WebView,panel:Panel,_context:WebContext}
 #[derive(Default)]
 pub struct Surface {browser:Option<Browser>,size:Rc<Cell<(i32,i32)>>,bounds:Option<(i32,i32,i32,i32)>,failed:bool}
 impl Surface {
+    pub fn content_height(&self)->f32 { let h=self.size.get().1; if h==0 {480.0} else {h as f32} }
     fn create(&self,owner:HWND,ctx:&eframe::egui::Context)->Result<Browser,Box<dyn std::error::Error>>{
         let panel=Panel(unsafe{CreateWindowExW(WINDOW_EX_STYLE::default(),w!("STATIC"),w!("日历记事"),WS_CHILD|WS_CLIPCHILDREN,0,0,387,420,owner,None,None,None)?});
         let mut context=WebContext::new(Some(daozai::model::config_dir().join("calendar-journal-web")));
@@ -52,8 +53,8 @@ impl Surface {
         let Some(b)=&self.browser else{return};
         // Reserve the module header, navigation rails and footer. Child windows
         // are clipped by the island itself during resize and collapse.
-        let width=(hit.width()-46.).clamp(1.,387.);
-        let height=(hit.height()-92.).clamp(1.,292.);
+        let width=(hit.width()-24.).max(1.);
+        let height=(hit.height()-60.).clamp(1.,self.content_height());
         let x=((hit.center().x-width/2.)*scale).round() as i32-offset[0];
         let y=((hit.top()+36.)*scale).round() as i32-offset[1];
         let w=(width*scale).round().max(1.) as i32;

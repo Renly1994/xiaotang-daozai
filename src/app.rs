@@ -58,7 +58,7 @@ pub const FLARE_H: f32 = 16.0; // 外翻收敛高度
 pub const RAD: f32 = 33.0; // 底部圆角
 pub const WIN_W: f32 = 640.0; // 窗口（透明画布）
 pub const CANVAS_W: f32 = WIN_W + 320.0; // 保留右侧通知及阴影的完整空间，原岛仍按 WIN_W 定位。
-pub const WIN_H: f32 = 378.0 + PAGE_SHORTCUT_ROW_H; // 性能页展开 360 高，再留出投影
+pub const WIN_H: f32 = if cfg!(all(windows, feature="wry")) { 840.0 + PAGE_SHORTCUT_ROW_H } else { 378.0 + PAGE_SHORTCUT_ROW_H }; // 性能页展开 360 高，再留出投影
 /// 胶囊皮肤与屏幕顶边的间隙。
 pub const PILL_GAP: f32 = 6.0;
 
@@ -1000,6 +1000,7 @@ pub struct App {
     pub(crate) media: NowPlaying,
     pub(crate) music_artwork: Option<(std::sync::Arc<egui::ColorImage>,egui::TextureHandle)>,
 
+    pub calendar_content_height:f32,
     forced_open_until:f64,
     pub(crate) mouse_passthrough_enabled: bool,
     pub settings_open:bool,
@@ -1265,7 +1266,7 @@ impl App {
             #[cfg(feature="sdk-js")]
             settings_plugin:None,
             mouse_passthrough_enabled: false,
-            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            calendar_content_height:480.0, forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -2531,7 +2532,7 @@ impl App {
             if let Some(index)=self.page.checked_sub(PAGE_NAMES.len()) {
                 let page=self.status_pages.get(index);
                 #[cfg(all(windows,feature="wry"))]
-                if page.is_some_and(|(id,_)|id=="xugcc.calendar-notes"){return 360.0;}
+                if page.is_some_and(|(id,_)|id=="xugcc.calendar-notes"){return self.calendar_content_height+60.0;}
                 #[cfg(windows)]
                 if self.codex_panel.opened && page.is_some_and(|(id, _)| id == crate::codex_live_ui::SAMPLE_ID) {
                     return crate::codex_live_ui::PAGE_HEIGHT;

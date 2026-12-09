@@ -925,7 +925,11 @@ impl eframe::App for Shell {
         mark!("消息客户端");
         let env = self.env(ctx);
         #[cfg(all(windows,feature="sdk-js",feature="wry"))]
-        if self.calendar_surface.hovered(env.desktop_cursor) { self.app.keep_surface_open(); }
+        {
+            let max_height=self.placed_bounds.map_or(720.,|b|(b.bottom-b.top) as f32 / ctx.pixels_per_point()-116.);
+            self.app.calendar_content_height=self.calendar_surface.content_height().min(max_height.clamp(180.,750.));
+            if self.calendar_surface.hovered(env.desktop_cursor) { self.app.keep_surface_open(); }
+        }
         mark!("环境");
         #[cfg(windows)]
         if self.native.as_ref().is_some_and(|w|w.page_scroll_cancelled()) {self.app.cancel_page_scroll();}
