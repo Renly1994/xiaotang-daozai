@@ -1,6 +1,6 @@
 use std::{borrow::Cow, cell::Cell, num::NonZeroIsize, rc::Rc};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
-use windows::{core::w, Win32::{Foundation::{HWND,POINT},Graphics::Gdi::{ClientToScreen,MonitorFromPoint,GetMonitorInfoW,MONITOR_DEFAULTTONEAREST,MONITORINFO},UI::WindowsAndMessaging::*}};
+use windows::{core::w, Win32::{Foundation::{HWND,POINT},Graphics::Gdi::ClientToScreen,UI::WindowsAndMessaging::*}};
 use wry::{WebView,WebViewBuilder,WebViewBuilderExtWindows,WebContext};
 const URL:&str="https://journal.localhost/?date=system";
 struct Panel(HWND);
@@ -16,7 +16,7 @@ struct Browser {view:WebView,panel:Panel,_context:WebContext}
 pub struct Surface {browser:Option<Browser>,size:Rc<Cell<(i32,i32)>>,bounds:Option<(i32,i32,i32,i32)>,failed:bool}
 impl Surface {
     fn create(&self,owner:HWND,ctx:&eframe::egui::Context)->Result<Browser,Box<dyn std::error::Error>>{
-        let panel=Panel(unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,w!("STATIC"),w!("日历记事"),WS_POPUP|WS_CLIPCHILDREN,0,0,387,420,owner,None,None,None)?});
+        let panel=Panel(unsafe{CreateWindowExW(WINDOW_EX_STYLE::default(),w!("STATIC"),w!("日历记事"),WS_CHILD|WS_CLIPCHILDREN,0,0,387,420,owner,None,None,None)?});
         let mut context=WebContext::new(Some(daozai::model::config_dir().join("calendar-journal-web")));
         let size=self.size.clone();
         let ctx=ctx.clone();
@@ -50,24 +50,21 @@ impl Surface {
             match self.create(owner,ctx){Ok(b)=>self.browser=Some(b),Err(err)=>{eprintln!("Calendar surface: {err}");self.failed=true;}}
         }
         let Some(b)=&self.browser else{return};
-        let mut origin=POINT{x:(hit.center().x*scale).round() as i32-offset[0],y:((hit.top()+32.)*scale).round() as i32-offset[1]};
+        // Reserve the module header, navigation rails and footer. Child windows
+        // are clipped by the island itself during resize and collapse.
+        let width=(hit.width()-46.).clamp(1.,387.);
+        let height=(hit.height()-92.).clamp(1.,292.);
+        let x=((hit.center().x-width/2.)*scale).round() as i32-offset[0];
+        let y=((hit.top()+36.)*scale).round() as i32-offset[1];
+        let w=(width*scale).round().max(1.) as i32;
+        let h=(height*scale).round().max(1.) as i32;
+        let mut origin=POINT{x,y};
         if !unsafe{ClientToScreen(owner,&mut origin)}.as_bool(){return}
-        let (width,height)=self.size.get();
-        let w=(width as f32*scale).round() as i32;
-        let h=(height as f32*scale).round() as i32;
-        let mut x=origin.x-(193.5*scale).round() as i32;
-        let mut y=origin.y;
-        let mut w=w;
-        let mut h=h;
-        let mut monitor=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
-        if unsafe{GetMonitorInfoW(MonitorFromPoint(origin,MONITOR_DEFAULTTONEAREST),&mut monitor)}.as_bool() {
-            let work=monitor.rcWork;
-            w=w.min(work.right-work.left); h=h.min(work.bottom-work.top);
-            x=x.clamp(work.left,work.right-w); y=y.clamp(work.top,work.bottom-h);
-        }
-        if self.bounds==Some((x,y,w,h)){return}
+        let bounds=(origin.x,origin.y,w,h);
         unsafe{let _=SetWindowPos(b.panel.0,HWND_TOP,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);}
-        let _=b.view.set_bounds(wry::Rect{position:wry::dpi::PhysicalPosition::new(0,0).into(),size:wry::dpi::PhysicalSize::new(w as u32,h as u32).into()});
-        self.bounds=Some((x,y,w,h));
+        if self.bounds!=Some(bounds){
+            let _=b.view.set_bounds(wry::Rect{position:wry::dpi::PhysicalPosition::new(0,0).into(),size:wry::dpi::PhysicalSize::new(w as u32,h as u32).into()});
+        }
+        self.bounds=Some(bounds);
     }
 }

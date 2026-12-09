@@ -2530,6 +2530,8 @@ impl App {
         {
             if let Some(index)=self.page.checked_sub(PAGE_NAMES.len()) {
                 let page=self.status_pages.get(index);
+                #[cfg(all(windows,feature="wry"))]
+                if page.is_some_and(|(id,_)|id=="xugcc.calendar-notes"){return 360.0;}
                 #[cfg(windows)]
                 if self.codex_panel.opened && page.is_some_and(|(id, _)| id == crate::codex_live_ui::SAMPLE_ID) {
                     return crate::codex_live_ui::PAGE_HEIGHT;

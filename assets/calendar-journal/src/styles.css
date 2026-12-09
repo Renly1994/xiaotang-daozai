@@ -411,8 +411,9 @@ button:focus-visible { outline: 2px solid #7856aa; outline-offset: 2px; }
 @media (prefers-reduced-motion:no-preference) {
   @keyframes agenda-enter {from {opacity:0;transform:translateY(5px)}}
 }
-html,body {margin:0;background:#08090a}
+html,body {margin:0;background:#08090a;scrollbar-width:none}
 .preview {display:block;padding:0;min-height:0}
-.calendar-desk,.calendar-desk .calendar {width:387px}
-.calendar-desk.editing {width:725px;min-width:725px}
-.note-panel {left:397px}
+.calendar-desk,.calendar-desk .calendar {width:100%}
+.calendar-desk.editing {width:100%;min-width:0}
+.calendar-desk .calendar {border:0;border-radius:0;box-shadow:none;padding:0}
+.calendar-desk.editing .note-panel {position:fixed;inset:0;height:100dvh;border:0;border-radius:0;z-index:2}
