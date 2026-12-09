@@ -31,9 +31,9 @@ document.addEventListener("wheel", event => {
   if (event.defaultPrevented || event.ctrlKey || !event.deltaY) return;
   for (let node = event.target; node instanceof HTMLElement; node = node.parentElement) {
     if (node.closest(".option-wheel")) return;
-    if (/auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1) return;
+    if (node.id !== "root" && /auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1) return;
   }
-  const root = document.scrollingElement;
+  const root = document.getElementById("root");
   if (root.scrollHeight > root.clientHeight + 1 &&
       (event.deltaY > 0 ? root.scrollTop < root.scrollHeight - root.clientHeight - 1 : root.scrollTop > 0)) return;
   const now = performance.now();

@@ -479,6 +479,7 @@ mod blur_piece_tests {
 pub struct FrameOut {
     /// 原生窗口应保留的可见区域（相对 `win` 左上角）。
     pub region: Rect,
+    pub island_body: Rect,
     /// 毛玻璃 + 系统模糊时，替代 `region` 的贴合轮廓；其余情况为 None。
     pub glass: Option<Vec<GlassShape>>,
     /// 是否在 glass 轮廓下方显示系统模糊；兼容渲染只借轮廓裁剪时为 false。
@@ -3364,6 +3365,7 @@ impl App {
         #[cfg(not(all(windows, feature="sdk-js")))]
         let file_drop_zone = shelf_drop_zone();
         FrameOut {
+            island_body: rel(panel),
             geometry_transitioning,
             region: rel(floating_toast.into_iter().chain(self.shelf_menu_rect.map(|r|r.union(r + ctx.style().visuals.popup_shadow.margin()).expand(1.0 / ctx.pixels_per_point()))).fold(region,Rect::union).intersect(ui.max_rect())),
             glass: glass_region,

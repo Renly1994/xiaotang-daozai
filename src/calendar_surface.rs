@@ -1,6 +1,6 @@
 use std::{borrow::Cow, cell::Cell, num::NonZeroIsize, rc::Rc};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
-use windows::{core::w, Win32::{Foundation::{HWND,POINT},Graphics::Gdi::ClientToScreen,UI::WindowsAndMessaging::*}};
+use windows::{core::w, Win32::{Foundation::{HWND,POINT},Graphics::Gdi::{ClientToScreen,CreateRectRgn,DeleteObject,SetWindowRgn},UI::WindowsAndMessaging::*}};
 use wry::{WebView,WebViewBuilder,WebViewBuilderExtWindows,WebContext};
 const URL:&str="https://journal.localhost/?date=system";
 struct Panel(HWND);
@@ -13,7 +13,7 @@ impl HasWindowHandle for Panel {
 impl Drop for Panel {fn drop(&mut self){unsafe{let _=DestroyWindow(self.0);}}}
 struct Browser {view:WebView,panel:Panel,_context:WebContext}
 #[derive(Default)]
-pub struct Surface {browser:Option<Browser>,size:Rc<Cell<(i32,i32)>>,bounds:Option<(i32,i32,i32,i32)>,placement:Option<(i32,i32,i32,i32)>,viewport:Option<(i32,i32)>,failed:bool,editing:Rc<Cell<bool>>,focus_requested:Rc<Cell<bool>>,page_turn:Rc<Cell<Option<bool>>>}
+pub struct Surface {browser:Option<Browser>,size:Rc<Cell<(i32,i32)>>,bounds:Option<(i32,i32,i32,i32)>,placement:Option<(i32,i32,i32,i32)>,viewport:Option<(i32,i32)>,clip:Option<(i32,i32)>,failed:bool,editing:Rc<Cell<bool>>,focus_requested:Rc<Cell<bool>>,page_turn:Rc<Cell<Option<bool>>>}
 impl Surface {
     pub fn content_height(&self)->f32 { let h=self.size.get().1; if h==0 {480.0} else {h as f32} }
     pub fn editing(&self)->bool { self.bounds.is_some() && self.editing.get() }
@@ -51,7 +51,7 @@ impl Surface {
     pub fn hovered(&self,cursor:Option<(i32,i32)>)->bool{
         self.bounds.zip(cursor).is_some_and(|((x,y,w,h),(a,b))|a>=x && a<x+w && b>=y && b<y+h)
     }
-    pub fn update(&mut self,owner:HWND,offset:[i32;2],hit:eframe::egui::Rect,scale:f32,visible:bool,preload:bool,max_height:f32,ctx:&eframe::egui::Context){
+    pub fn update(&mut self,owner:HWND,offset:[i32;2],hit:eframe::egui::Rect,scale:f32,visible:bool,preload:bool,max_height:f32,allow_focus:bool,ctx:&eframe::egui::Context){
         if preload && self.browser.is_none() && !self.failed {
             self.size.set((395,480));
             match self.create(owner,ctx){Ok(b)=>self.browser=Some(b),Err(err)=>{eprintln!("Calendar surface: {err}");self.failed=true;}}
@@ -81,12 +81,24 @@ impl Surface {
                 size:wry::dpi::PhysicalSize::new(w as u32,viewport_h as u32).into()});
             self.viewport=Some((w,viewport_h));
         }
-        if self.placement!=Some((x,y,w,h)) {
-            unsafe{let _=SetWindowPos(b.panel.0,None,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);}
-            self.placement=Some((x,y,w,h));
+        // Clip the native child itself so WebView2 cannot paint ahead of the
+        // island's animated body, even if its controller keeps a larger surface.
+        if self.clip!=Some((w,h)) {
+            unsafe {
+                let region=CreateRectRgn(0,0,w,h);
+                if SetWindowRgn(b.panel.0,region,true)!=0 {
+                    self.clip=Some((w,h));
+                } else {
+                    let _=DeleteObject(region);
+                }
+            }
+        }
+        if self.placement!=Some((x,y,w,viewport_h)) {
+            unsafe{let _=SetWindowPos(b.panel.0,None,x,y,w,viewport_h,SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);}
+            self.placement=Some((x,y,w,viewport_h));
         }
         self.bounds=Some(bounds);
-        if self.editing.get() && self.focus_requested.replace(false) {
+        if self.focus_requested.replace(false) && allow_focus && self.editing.get() {
             unsafe { let _=SetForegroundWindow(owner); }
             let _=b.view.focus();
         }

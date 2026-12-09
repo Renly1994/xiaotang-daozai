@@ -929,7 +929,9 @@ impl eframe::App for Shell {
             let max_height=self.placed_bounds.map_or(720.,|b|(b.bottom-b.top) as f32 / ctx.pixels_per_point()-116.);
             self.app.calendar_content_height=self.calendar_surface.content_height().min(max_height.clamp(180.,750.));
             if let Some(next)=self.calendar_surface.take_page_turn() { self.app.navigate_page(next); }
-            if self.calendar_surface.editing() || self.calendar_surface.hovered(env.desktop_cursor) { self.app.keep_surface_open(); }
+            if !self.app.settings_open && (self.calendar_surface.editing() || self.calendar_surface.hovered(env.desktop_cursor)) {
+                self.app.keep_surface_open();
+            }
         }
         mark!("环境");
         #[cfg(windows)]
@@ -1143,7 +1145,7 @@ impl eframe::App for Shell {
             #[allow(unused_mut)]
             let mut editing=out.editing;
             #[cfg(all(feature="sdk-js",feature="wry"))]
-            { editing |= out.expanded && self.app.active_status_plugin()==Some("xugcc.calendar-notes") && self.calendar_surface.editing(); }
+            { editing |= !self.app.settings_open && out.expanded && self.app.active_status_plugin()==Some("xugcc.calendar-notes") && self.calendar_surface.editing(); }
             let (wait,timings) = native.update(
                 region, hit,
                 out.notice_hit.filter(|_| interactive).map(r),
@@ -1166,10 +1168,10 @@ impl eframe::App for Shell {
             _frame.root_window_offset=native.paint_offset();
             #[cfg(all(feature="sdk-js",feature="wry"))]
             {
-                let visible=interactive && out.expanded && !out.click_through && !self.app.settings_open
+                let visible=interactive && out.expanded && !out.click_through
                     && self.app.active_status_plugin()==Some("xugcc.calendar-notes");
                 self.calendar_surface.update(native.hwnd(), native.paint_offset().unwrap_or_default(),
-                    out.hit, ppp, visible, self.app.has_calendar_journal_page(), self.app.calendar_content_height, ctx);
+                    out.island_body, ppp, visible, self.app.has_calendar_journal_page(), self.app.calendar_content_height, !self.app.settings_open, ctx);
             }
             native.set_page_scroll_area(out.page_scroll_area.filter(|_| interactive && out.expanded),ppp);
             if !self.hidden && self.app.settings.dock==daozai::model::Dock::Top {

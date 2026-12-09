@@ -117,7 +117,7 @@ button:focus-visible { outline: 2px solid #7856aa; outline-offset: 2px; }
   text-align: center;
 }
 .weekdays span:first-child, .weekdays span:last-child { color: #92939a; }
-.dates { position: relative; isolation: isolate; margin: 5px 10px 13px; gap: 5px 0; animation: month-in 210ms var(--motion) both; }
+.dates { position: relative; isolation: isolate; margin: 5px 10px 13px; gap: 5px 0; }
 .day {
   display: grid;
   justify-items: center;
@@ -285,7 +285,7 @@ button:focus-visible { outline: 2px solid #7856aa; outline-offset: 2px; }
 .save-button:not(:disabled):hover { background: #565862; }
 .save-button:disabled { color: #a4a5ad; background: #303136; }
 
-@keyframes month-in { from { opacity: .62; transform: translateY(3px); } }
+@keyframes month-in { from { opacity: 0; transform: translateX(-100%); } }
 @keyframes agenda-in { from { opacity: .2; transform: translateY(4px); } }
 @keyframes day-in { 0% { transform: scale(.87); } 58% { transform: scale(1.045); } 100% { transform: scale(1); } }
 
@@ -416,4 +416,23 @@ html,body {margin:0;background:#08090a;scrollbar-width:none}
 .calendar-desk,.calendar-desk .calendar {width:100%}
 .calendar-desk.editing {width:100%;min-width:0}
 .calendar-desk .calendar {border:0;border-radius:0;box-shadow:none;padding:0}
-.calendar-desk.editing .note-panel {position:absolute;inset:var(--note-top) 0 auto;height:var(--note-height);border-radius:16px;z-index:2}
+.calendar-panels {position:relative;overflow:clip;display:flow-root}
+.month-layer {display:grid}
+.month-frame {grid-area:1/1;display:flow-root;min-width:0}
+.calendar-panels .note-panel {position:absolute;inset:0;height:auto;border-radius:16px 16px 0 0;z-index:2}
+
+html,body {overflow-x:clip}
+.calendar-desk {overflow:clip}
+.calendar-desk, .calendar-desk * {scrollbar-width:none}
+.calendar-desk *::-webkit-scrollbar, html::-webkit-scrollbar, body::-webkit-scrollbar {display:none}
+
+/* Four 32px rows and three 2px gaps. */
+.events {max-height:134px;overflow-y:auto;overflow-x:hidden;overscroll-behavior-y:contain}
+.events .event {height:32px}
+
+/* Keep viewport scrolling inside the document body so the native viewport
+   never creates a scrollbar while the island is changing height. */
+html {height:100%;overflow:hidden}
+body {height:100%;overflow:hidden}
+#root {height:100%;overflow-x:hidden;overflow-y:auto;scrollbar-width:none}
+#root::-webkit-scrollbar {display:none}
