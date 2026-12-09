@@ -15,6 +15,8 @@ mod graphics;
 mod calendar_surface;
 
 struct Shell {
+    #[cfg(feature="sdk-js")]
+    requested_plugin_page: Option<String>,
     #[cfg(all(windows,feature="sdk-js",feature="wry"))]
     calendar_surface: calendar_surface::Surface,
     app: App,
@@ -287,9 +289,7 @@ impl Shell {
         if std::env::args().any(|arg|arg=="--settings"){app.open_settings();}
         if std::env::args().any(|arg|arg=="--calendar"){app.open_calendar(None);}
         #[cfg(feature="sdk-js")]
-        if let Some(id) = std::env::args().skip_while(|arg|arg!="--plugin-page").nth(1) {
-            app.show_status_page(&id);
-        }
+        let requested_plugin_page = std::env::args().skip_while(|arg|arg!="--plugin-page").nth(1);
         #[cfg(feature="record")]
         if std::env::var("DAOZAI_MAIL_DEMO").is_ok(){app.mail_demo();}
         #[cfg(feature="record")]
@@ -370,6 +370,8 @@ impl Shell {
         #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
         let material_requested_id = app.material_spec().map(|spec| spec.id.to_owned());
         Self {
+            #[cfg(feature="sdk-js")]
+            requested_plugin_page,
             #[cfg(all(windows,feature="sdk-js",feature="wry"))]
             calendar_surface: Default::default(),
             app,
@@ -995,6 +997,11 @@ impl eframe::App for Shell {
                 out = Some(draw());
             });
         let Some(out) = out else { return };
+        #[cfg(feature="sdk-js")]
+        if let Some(id)=self.requested_plugin_page.take() {
+            self.app.show_status_page(&id);
+            ctx.request_repaint();
+        }
         #[cfg(windows)]
         if !self.app.settings.dock.is_side() && self.next_horizontal_width(ctx.pixels_per_point()) != self.horizontal_width {
             ctx.request_repaint();
