@@ -2198,7 +2198,7 @@ impl App {
         self.expand_page();
     }
 
-    fn navigate_page(&mut self,next:bool) {
+    pub fn navigate_page(&mut self,next:bool) {
         let pages:Vec<_>=self.navigation_pages().collect();
         let Some(position)=pages.iter().position(|&page|page==self.page) else {return;};
         let offset=if next {1} else {pages.len()-1};

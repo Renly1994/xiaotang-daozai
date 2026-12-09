@@ -928,7 +928,8 @@ impl eframe::App for Shell {
         {
             let max_height=self.placed_bounds.map_or(720.,|b|(b.bottom-b.top) as f32 / ctx.pixels_per_point()-116.);
             self.app.calendar_content_height=self.calendar_surface.content_height().min(max_height.clamp(180.,750.));
-            if self.calendar_surface.hovered(env.desktop_cursor) { self.app.keep_surface_open(); }
+            if let Some(next)=self.calendar_surface.take_page_turn() { self.app.navigate_page(next); }
+            if self.calendar_surface.editing() || self.calendar_surface.hovered(env.desktop_cursor) { self.app.keep_surface_open(); }
         }
         mark!("环境");
         #[cfg(windows)]
@@ -1137,11 +1138,15 @@ impl eframe::App for Shell {
             });
             native.request_crop(tight,out.geometry_transitioning);
             let native_start=Instant::now();
+            #[allow(unused_mut)]
+            let mut editing=out.editing;
+            #[cfg(all(feature="sdk-js",feature="wry"))]
+            { editing |= out.expanded && self.app.active_status_plugin()==Some("xugcc.calendar-notes") && self.calendar_surface.editing(); }
             let (wait,timings) = native.update(
                 region, hit,
                 out.notice_hit.filter(|_| interactive).map(r),
                 out.file_drop_zone.filter(|_| interactive).map(r),
-                glass, out.blur, ppp, out.editing && interactive, interactive && out.expanded,
+                glass, out.blur, ppp, editing && interactive, interactive && out.expanded,
                 out.resident_clip.as_deref().filter(|_| !self.hidden),
             );
             let repaint_start=Instant::now();

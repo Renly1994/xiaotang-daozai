@@ -16,3 +16,28 @@ new MutationObserver((_, observer) => {
   const desk=document.querySelector(".calendar-desk");
   if(desk){deskObserver.observe(desk);observer.disconnect();}
 }).observe(document.getElementById("root"),{childList:true,subtree:true});
+
+const notifyHost = message => window.ipc?.postMessage(message);
+document.addEventListener("focusin", event => {
+  if (event.target.matches("input,textarea")) notifyHost("edit");
+});
+document.addEventListener("focusout", () => {
+  requestAnimationFrame(() => {
+    if (!document.activeElement?.matches("input,textarea")) notifyHost("done");
+  });
+});
+let wheelAt = 0;
+document.addEventListener("wheel", event => {
+  if (event.defaultPrevented || event.ctrlKey || !event.deltaY) return;
+  for (let node = event.target; node instanceof HTMLElement; node = node.parentElement) {
+    if (node.closest(".option-wheel")) return;
+    if (/auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1) return;
+  }
+  const root = document.scrollingElement;
+  if (root.scrollHeight > root.clientHeight + 1 &&
+      (event.deltaY > 0 ? root.scrollTop < root.scrollHeight - root.clientHeight - 1 : root.scrollTop > 0)) return;
+  const now = performance.now();
+  if (now - wheelAt < 350) return;
+  wheelAt = now;
+  notifyHost(event.deltaY > 0 ? "next" : "prev");
+}, {passive:true});

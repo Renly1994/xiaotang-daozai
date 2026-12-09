@@ -13,13 +13,18 @@ impl HasWindowHandle for Panel {
 impl Drop for Panel {fn drop(&mut self){unsafe{let _=DestroyWindow(self.0);}}}
 struct Browser {view:WebView,panel:Panel,_context:WebContext}
 #[derive(Default)]
-pub struct Surface {browser:Option<Browser>,size:Rc<Cell<(i32,i32)>>,bounds:Option<(i32,i32,i32,i32)>,failed:bool}
+pub struct Surface {browser:Option<Browser>,size:Rc<Cell<(i32,i32)>>,bounds:Option<(i32,i32,i32,i32)>,failed:bool,editing:Rc<Cell<bool>>,focus_requested:Rc<Cell<bool>>,page_turn:Rc<Cell<Option<bool>>>}
 impl Surface {
     pub fn content_height(&self)->f32 { let h=self.size.get().1; if h==0 {480.0} else {h as f32} }
+    pub fn editing(&self)->bool { self.bounds.is_some() && self.editing.get() }
+    pub fn take_page_turn(&self)->Option<bool> { self.page_turn.take() }
     fn create(&self,owner:HWND,ctx:&eframe::egui::Context)->Result<Browser,Box<dyn std::error::Error>>{
         let panel=Panel(unsafe{CreateWindowExW(WINDOW_EX_STYLE::default(),w!("STATIC"),w!("日历记事"),WS_CHILD|WS_CLIPCHILDREN,0,0,387,420,owner,None,None,None)?});
         let mut context=WebContext::new(Some(daozai::model::config_dir().join("calendar-journal-web")));
         let size=self.size.clone();
+        let editing=self.editing.clone();
+        let focus_requested=self.focus_requested.clone();
+        let page_turn=self.page_turn.clone();
         let ctx=ctx.clone();
         let view=WebViewBuilder::new_with_web_context(&mut context)
             .with_https_scheme(true)
@@ -31,6 +36,12 @@ impl Surface {
             .with_new_window_req_handler(|_,_|wry::NewWindowResponse::Deny)
             .with_download_started_handler(|_,_|false)
             .with_ipc_handler(move|request|{
+                match request.body().as_str() {
+                    "edit" => { if !editing.replace(true) { focus_requested.set(true); } },
+                    "done" => { editing.set(false); focus_requested.set(false); },
+                    "next" => page_turn.set(Some(true)), "prev" => page_turn.set(Some(false)), _ => {}
+                }
+                ctx.request_repaint();
                 if let Ok([width,height])=serde_json::from_str::<[i32;2]>(request.body()){
                     size.set((width.clamp(387,725),height.clamp(240,1000)));ctx.request_repaint();
                 }
@@ -67,5 +78,9 @@ impl Surface {
             let _=b.view.set_bounds(wry::Rect{position:wry::dpi::PhysicalPosition::new(0,0).into(),size:wry::dpi::PhysicalSize::new(w as u32,h as u32).into()});
         }
         self.bounds=Some(bounds);
+        if self.editing.get() && self.focus_requested.replace(false) {
+            unsafe { let _=SetForegroundWindow(owner); }
+            let _=b.view.focus();
+        }
     }
 }

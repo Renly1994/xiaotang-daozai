@@ -416,4 +416,4 @@ html,body {margin:0;background:#08090a;scrollbar-width:none}
 .calendar-desk,.calendar-desk .calendar {width:100%}
 .calendar-desk.editing {width:100%;min-width:0}
 .calendar-desk .calendar {border:0;border-radius:0;box-shadow:none;padding:0}
-.calendar-desk.editing .note-panel {position:fixed;inset:0;height:100dvh;border:0;border-radius:0;z-index:2}
+.calendar-desk.editing .note-panel {position:absolute;inset:var(--note-top) 0 auto;height:var(--note-height);border-radius:16px;z-index:2}
