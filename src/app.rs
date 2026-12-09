@@ -1946,6 +1946,11 @@ impl App {
         self.page
     }
     #[cfg(feature="sdk-js")]
+    pub fn has_calendar_journal_page(&self) -> bool {
+        self.status_pages.iter().any(|(id, _)| id == "xugcc.calendar-notes")
+    }
+
+    #[cfg(feature="sdk-js")]
     pub fn active_status_plugin(&self) -> Option<&str> {
         self.page.checked_sub(PAGE_NAMES.len()).and_then(|index| self.status_pages.get(index)).map(|(id,_)| id.as_str())
     }
@@ -4851,6 +4856,8 @@ impl App {
         }
         #[cfg(feature="sdk-js")]
         if let Some((id,_))=page.checked_sub(PAGE_NAMES.len()).and_then(|index|self.status_pages.get(index)) {
+            #[cfg(all(windows,feature="wry"))]
+            if id=="xugcc.calendar-notes" { return; }
             let backdrop=crate::plugin_status_ui::StatusBackdrop{
                 palette:self.island_palette(),island:self.island_overlay_fill(),
             };

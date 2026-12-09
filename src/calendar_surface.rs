@@ -51,15 +51,14 @@ impl Surface {
     pub fn hovered(&self,cursor:Option<(i32,i32)>)->bool{
         self.bounds.zip(cursor).is_some_and(|((x,y,w,h),(a,b))|a>=x && a<x+w && b>=y && b<y+h)
     }
-    pub fn update(&mut self,owner:HWND,offset:[i32;2],hit:eframe::egui::Rect,scale:f32,visible:bool,ctx:&eframe::egui::Context){
-        if !visible {
-            if self.bounds.take().is_some(){if let Some(b)=&self.browser{unsafe{let _=ShowWindow(b.panel.0,SW_HIDE);}}}
-            self.failed=false;
-            return;
-        }
-        if self.browser.is_none() && !self.failed {
+    pub fn update(&mut self,owner:HWND,offset:[i32;2],hit:eframe::egui::Rect,scale:f32,visible:bool,preload:bool,ctx:&eframe::egui::Context){
+        if preload && self.browser.is_none() && !self.failed {
             self.size.set((387,430));
             match self.create(owner,ctx){Ok(b)=>self.browser=Some(b),Err(err)=>{eprintln!("Calendar surface: {err}");self.failed=true;}}
+        }
+        if !visible {
+            if self.bounds.take().is_some(){if let Some(b)=&self.browser{unsafe{let _=ShowWindow(b.panel.0,SW_HIDE);}}}
+            return;
         }
         let Some(b)=&self.browser else{return};
         // Reserve the module header, navigation rails and footer. Child windows

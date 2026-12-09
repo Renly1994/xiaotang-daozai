@@ -1164,10 +1164,10 @@ impl eframe::App for Shell {
             _frame.root_window_offset=native.paint_offset();
             #[cfg(all(feature="sdk-js",feature="wry"))]
             {
-                let visible=interactive && out.expanded && !out.page_transition && !out.geometry_transitioning && !out.click_through && !self.app.settings_open
+                let visible=interactive && out.expanded && !out.click_through && !self.app.settings_open
                     && self.app.active_status_plugin()==Some("xugcc.calendar-notes");
                 self.calendar_surface.update(native.hwnd(), native.paint_offset().unwrap_or_default(),
-                    out.hit, ppp, visible, ctx);
+                    out.hit, ppp, visible, self.app.has_calendar_journal_page(), ctx);
             }
             native.set_page_scroll_area(out.page_scroll_area.filter(|_| interactive && out.expanded),ppp);
             if !self.hidden && self.app.settings.dock==daozai::model::Dock::Top {
