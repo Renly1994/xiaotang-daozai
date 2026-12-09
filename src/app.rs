@@ -1944,6 +1944,15 @@ impl App {
     pub fn page(&self) -> usize {
         self.page
     }
+    #[cfg(feature="sdk-js")]
+    pub fn active_status_plugin(&self) -> Option<&str> {
+        self.page.checked_sub(PAGE_NAMES.len()).and_then(|index| self.status_pages.get(index)).map(|(id,_)| id.as_str())
+    }
+
+    pub fn keep_surface_open(&mut self) {
+        if self.open { self.forced_open_until = self.t + 0.4; }
+    }
+
     pub fn is_plugin_status_page(&self) -> bool {
         self.page >= PAGE_NAMES.len()
     }
@@ -2139,7 +2148,7 @@ impl App {
     }
 
     #[cfg(feature="sdk-js")]
-    pub(crate) fn show_status_page(&mut self, id: &str) {
+    pub fn show_status_page(&mut self, id: &str) {
         if self.plugins.is_pinned_component(id) {
             self.open_plugin_settings(id);
             return;

@@ -11,8 +11,12 @@ use std::time::{Duration, Instant};
 
 mod diagnostics;
 mod graphics;
+#[cfg(all(windows,feature="sdk-js",feature="wry"))]
+mod calendar_surface;
 
 struct Shell {
+    #[cfg(all(windows,feature="sdk-js",feature="wry"))]
+    calendar_surface: calendar_surface::Surface,
     app: App,
     t0: Instant,
     interaction_interval: Duration,
@@ -282,6 +286,10 @@ impl Shell {
         diagnostics::startup("启动剪贴板记录");
         if std::env::args().any(|arg|arg=="--settings"){app.open_settings();}
         if std::env::args().any(|arg|arg=="--calendar"){app.open_calendar(None);}
+        #[cfg(feature="sdk-js")]
+        if let Some(id) = std::env::args().skip_while(|arg|arg!="--plugin-page").nth(1) {
+            app.show_status_page(&id);
+        }
         #[cfg(feature="record")]
         if std::env::var("DAOZAI_MAIL_DEMO").is_ok(){app.mail_demo();}
         #[cfg(feature="record")]
@@ -362,6 +370,8 @@ impl Shell {
         #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
         let material_requested_id = app.material_spec().map(|spec| spec.id.to_owned());
         Self {
+            #[cfg(all(windows,feature="sdk-js",feature="wry"))]
+            calendar_surface: Default::default(),
             app,
             t0: Instant::now(),
             interaction_interval: daozai::display_layout::DEFAULT_INTERACTION_INTERVAL,
@@ -912,6 +922,8 @@ impl eframe::App for Shell {
         }
         mark!("消息客户端");
         let env = self.env(ctx);
+        #[cfg(all(windows,feature="sdk-js",feature="wry"))]
+        if self.calendar_surface.hovered(env.desktop_cursor) { self.app.keep_surface_open(); }
         mark!("环境");
         #[cfg(windows)]
         if self.native.as_ref().is_some_and(|w|w.page_scroll_cancelled()) {self.app.cancel_page_scroll();}
@@ -1134,6 +1146,13 @@ impl eframe::App for Shell {
             native_cost=now-native_start;
             window_timings=Some((timings,hover_start-repaint_start,now-hover_start));
             _frame.root_window_offset=native.paint_offset();
+            #[cfg(all(feature="sdk-js",feature="wry"))]
+            {
+                let visible=interactive && out.expanded && !out.click_through && !self.app.settings_open
+                    && self.app.active_status_plugin()==Some("xugcc.calendar-notes");
+                self.calendar_surface.update(native.hwnd(), native.paint_offset().unwrap_or_default(),
+                    out.hit, ppp, visible, ctx);
+            }
             native.set_page_scroll_area(out.page_scroll_area.filter(|_| interactive && out.expanded),ppp);
             if !self.hidden && self.app.settings.dock==daozai::model::Dock::Top {
                 let on_top=self.app.settings.avoid_top_bar && self.app.settings.top_bar_on_top;
