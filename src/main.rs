@@ -1136,6 +1136,8 @@ impl eframe::App for Shell {
                     painted.expand(2.0/ppp).union(out.hit).union(out.notice_hit.unwrap_or(egui::Rect::NOTHING)).intersect(out.region)
                 } else {out.region}
             });
+            #[cfg(all(feature="sdk-js",feature="wry"))]
+            let tight=tight.filter(|_| self.app.active_status_plugin()!=Some("xugcc.calendar-notes"));
             native.request_crop(tight,out.geometry_transitioning);
             let native_start=Instant::now();
             #[allow(unused_mut)]
@@ -1167,7 +1169,7 @@ impl eframe::App for Shell {
                 let visible=interactive && out.expanded && !out.click_through && !self.app.settings_open
                     && self.app.active_status_plugin()==Some("xugcc.calendar-notes");
                 self.calendar_surface.update(native.hwnd(), native.paint_offset().unwrap_or_default(),
-                    out.hit, ppp, visible, self.app.has_calendar_journal_page(), ctx);
+                    out.hit, ppp, visible, self.app.has_calendar_journal_page(), self.app.calendar_content_height, ctx);
             }
             native.set_page_scroll_area(out.page_scroll_area.filter(|_| interactive && out.expanded),ppp);
             if !self.hidden && self.app.settings.dock==daozai::model::Dock::Top {
