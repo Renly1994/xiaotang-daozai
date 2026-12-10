@@ -1,4 +1,4 @@
-//! 英菲克 IN10（2.4G 8K 接收器）的只读被动电量监听。
+//! 英菲克 IN10（2.4G 8K 接收器）与英菲克 IN6（1D57:FA60）的只读被动电量监听。
 //!
 //! 帧格式和设备类型码参考 InphicBatteryTray（MIT），并由 Windows 11 实机抓包验证。
 //! https://github.com/Tan-TanZi/InphicBatteryTray
@@ -39,7 +39,7 @@ fn parse_in10(report: &[u8]) -> Option<(u8, Option<bool>)> {
         return None;
     }
     match report {
-        [REPORT_ID, 0x73 | 0x90 | 0x93 | 0x95 | 0x98 | 0x99, 0x40 | 0x41, charge, level @ 0..=100] =>
+        [REPORT_ID, 0x41 | 0x73 | 0x90 | 0x93 | 0x95 | 0x98 | 0x99, 0x40 | 0x41, charge, level @ 0..=100] =>
         {
             let charging = match *charge {
                 1 => Some(false),
@@ -73,11 +73,17 @@ mod tests {
             Some((80, Some(true)))
         );
         assert_eq!(parse_in10(&[0x03, 0x95, 0x40, 0x00, 0x00]), Some((0, None)));
+        // 英菲克 IN6（1D57:FA60）实测广播：100%，未充电。
+        assert_eq!(
+            parse_in10(&[0x03, 0x41, 0x40, 0x01, 0x64]),
+            Some((100, Some(false)))
+        );
 
         assert_eq!(parse_in10(&[0x04, 0x93, 0x40, 0x01, 0x32]), None);
         assert_eq!(parse_in10(&[0x03, 0x80, 0x40, 0x01, 0x32]), None);
         assert_eq!(parse_in10(&[0x03, 0x93, 0x20, 0x01, 0x32]), None);
         assert_eq!(parse_in10(&[0x03, 0x93, 0x40, 0x01, 0x65]), None);
+        assert_eq!(parse_in10(&[0x03, 0x42, 0x40, 0x01, 0x32]), None);
         assert_eq!(parse_in10(&[0x03, 0x93, 0x40, 0x01]), None);
         assert_eq!(parse_in10(&[0x03, 0x93, 0x40, 0x01, 0x32, 0x00]), None);
     }
