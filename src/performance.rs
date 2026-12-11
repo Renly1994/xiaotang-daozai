@@ -199,10 +199,24 @@ pub(crate) struct Process {
     pub memory: u64,
     /// 最近一秒的读写字节数（文件、管道等全部读写，不只磁盘）。
     pub io: f32,
-    /// 同名进程里内存最多的那个进程号，用来找程序文件取图标。
+    /// 同名进程里内存最多的那个进程，用来查找程序文件。
     pub pid: usize,
+    pub created: i64,
+    pub presentation: ProcessPresentation,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ProcessPresentation {
+    pub description: Option<std::sync::Arc<str>>,
+    pub path: Option<std::sync::Arc<str>>,
     /// 程序图标（32 px），取不到时为空，界面画首字母。
     pub icon: Option<std::sync::Arc<eframe::egui::ColorImage>>,
+}
+
+impl Process {
+    pub(crate) fn display_name(&self) -> &str {
+        self.presentation.description.as_deref().unwrap_or(&self.name)
+    }
 }
 /// 一个本地固定磁盘分区的容量。
 #[derive(Clone, Debug, Default, PartialEq)]

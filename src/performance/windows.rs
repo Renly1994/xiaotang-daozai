@@ -1,4 +1,4 @@
-use super::{Metric, Process, Reading, Volume, LIST_LEN};
+use super::{Metric, Process, ProcessPresentation, Reading, Volume, LIST_LEN};
 use ::windows::core::{w, PCWSTR};
 use ::windows::Wdk::Graphics::Direct3D::*;
 use ::windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
@@ -41,8 +41,8 @@ pub(super) struct Sampler {
     /// 上一次的程序处理器时间（按进程号和创建时间区分），只在展开页打开时保留。
     processes: Option<(Instant, HashMap<(usize, i64), (i64, u64)>)>,
     process_buffer: Vec<u64>,
-    /// 程序图标，按小写名称缓存；取不到也记下，免得每秒重试。
-    icons: HashMap<String, Option<std::sync::Arc<eframe::egui::ColorImage>>>,
+    /// 只查榜单上的程序，按进程身份缓存文件名、描述和图标。
+    presentations: HashMap<(usize, i64), ProcessPresentation>,
     volumes: Option<(Instant, Vec<Volume>)>,
 }
 
@@ -159,11 +159,13 @@ impl Sampler {
                 program.io += io;
                 if program.pid == 0 || entry.memory > top_memory(&biggest, &entry.name) {
                     program.pid = entry.pid;
+                    program.created = entry.created;
                     biggest.insert(entry.name.to_lowercase(), entry.memory);
                 }
                 program.memory += entry.memory;
             }
             let warm = elapsed.is_some();
+            self.presentations.retain(|identity, _| times.contains_key(identity));
             self.processes = Some((now, times));
             let mut programs: Vec<_> = programs.into_values().filter(|p| !p.name.is_empty()).collect();
             programs.sort_by(|a, b| b.memory.cmp(&a.memory));
@@ -174,11 +176,12 @@ impl Sampler {
                 programs.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
                 r.by_cpu = programs.into_iter().take(LIST_LEN).filter(|p| p.cpu > 0.).collect();
             }
-            if self.icons.len() > 256 {
-                self.icons.clear();
+            if self.presentations.len() > 256 {
+                self.presentations.clear();
             }
             for program in r.by_memory.iter_mut().chain(r.by_cpu.iter_mut()).chain(r.by_io.iter_mut()) {
-                program.icon = self.icons.entry(program.name.to_lowercase()).or_insert_with(|| program_icon(program.pid)).clone();
+                program.presentation = self.presentations.entry((program.pid, program.created))
+                    .or_insert_with(|| program_presentation(program.pid, program.created)).clone();
             }
         }
         if self.volumes.as_ref().is_none_or(|(at, _)| now.duration_since(*at) >= Duration::from_secs(15)) {
@@ -258,23 +261,35 @@ fn top_memory(biggest: &HashMap<String, u64>, name: &str) -> u64 {
     biggest.get(&name.to_lowercase()).copied().unwrap_or(0)
 }
 
-/// 由进程号找到程序文件，取它的图标。系统进程打不开或没有文件时返回空。
-fn program_icon(pid: usize) -> Option<std::sync::Arc<eframe::egui::ColorImage>> {
-    use ::windows::Win32::Foundation::CloseHandle;
-    use ::windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+fn program_presentation(pid: usize, created: i64) -> ProcessPresentation {
+    let Some(path) = program_path(pid, created) else { return ProcessPresentation::default(); };
+    ProcessPresentation {
+        description: crate::system::executable_description(&path).map(std::sync::Arc::from),
+        icon: crate::icons::shell_icon(std::path::Path::new(&path)).map(std::sync::Arc::new),
+        path: Some(path.into()),
+    }
+}
+
+fn program_path(pid: usize, created: i64) -> Option<String> {
+    use ::windows::core::{Owned, PWSTR};
+    use ::windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     if pid <= 4 {
         return None;
     }
-    let path = unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
-        let mut name = [0u16; 1024];
+    unsafe {
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?);
+        let (mut creation_time, mut exit, mut kernel, mut user) = Default::default();
+        GetProcessTimes(*process, &mut creation_time, &mut exit, &mut kernel, &mut user).ok()?;
+        // 核对采样后进程号是否已经被复用。
+        let ticks = (u64::from(creation_time.dwHighDateTime) << 32) | u64::from(creation_time.dwLowDateTime);
+        if ticks as i64 != created {
+            return None;
+        }
+        let mut name = vec![0u16; 32768];
         let mut length = name.len() as u32;
-        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, ::windows::core::PWSTR(name.as_mut_ptr()), &mut length);
-        let _ = CloseHandle(process);
-        result.ok()?;
-        std::path::PathBuf::from(String::from_utf16_lossy(&name[..length as usize]))
-    };
-    crate::icons::shell_icon(&path).map(std::sync::Arc::new)
+        QueryFullProcessImageNameW(*process, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut length).ok()?;
+        Some(String::from_utf16_lossy(&name[..length as usize]))
+    }
 }
 
 struct ProcessEntry {
@@ -958,6 +973,35 @@ mod tests {
         }
         assert!(logical_processors().is_some_and(|n| n > 0));
     }
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn performance_program_name_uses_windows_file_description() {
+        use std::{os::windows::process::CommandExt, process::{Command, Stdio}};
+        use ::windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let executable = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("System32/cmd.exe");
+        let description = crate::system::executable_description(executable.to_str().unwrap()).unwrap();
+        let mut child = Command::new(&executable)
+            .args(["/d", "/q", "/c", "set /p DAOZAI_PERFORMANCE_TEST_INPUT="])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn().unwrap();
+
+        let entry = process_table(&mut Vec::new()).unwrap().into_iter()
+            .find(|entry| entry.pid == child.id() as usize).unwrap();
+        let presentation = program_presentation(entry.pid, entry.created);
+        let reused = program_presentation(entry.pid, entry.created + 1);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        let mut row = Process { name: entry.name, presentation, ..Default::default() };
+        assert!(row.name.eq_ignore_ascii_case("cmd"));
+        assert_eq!(row.display_name(), description);
+        row.presentation = reused;
+        assert!(row.display_name().eq_ignore_ascii_case("cmd"));
+        assert!(row.presentation.path.is_none());
+    }
+
     #[test]
     fn detail_sampling_lists_programs_and_volumes() {
         let mut sampler = Sampler::default();

@@ -531,15 +531,35 @@ fn program_icon_texture(ctx: &egui::Context, name: &str, image: &egui::ColorImag
 
 /// 程序图标：有系统图标就画图标，没有就画一个带首字母的小方块。
 fn program_icon(c: &Card, x: f32, y: f32, size: f32, program: &Process, color: Color32) {
-    if let Some(image) = &program.icon {
-        let texture = program_icon_texture(c.ui.ctx(), &program.name, image);
+    if let Some(image) = &program.presentation.icon {
+        let key = program.presentation.path.as_deref().unwrap_or(&program.name);
+        let texture = program_icon_texture(c.ui.ctx(), key, image);
         let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
         c.painter.image(texture, c.rect(x, y, size, size), uv, Color32::WHITE);
         return;
     }
     c.fill(x, y, size, size, 3., alpha(color, 0.22));
-    let letter: String = program.name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
+    let letter: String = program.display_name().chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
     c.centered_text(x + size / 2., y + size / 2., &letter, size * 0.62, W::Bold, color, H::Center);
+}
+
+fn program_name(c: &Card, (x, base): (f32, f32), width: f32, size: f32, program: &Process, id: impl std::hash::Hash) {
+    let title = program.display_name();
+    let label = c.fit(title, size, W::Regular, width);
+    c.text(x, base, &label, size, W::Regular, INK, H::Left);
+    if c.live && (label != title || program.presentation.description.is_some()) {
+        let rect = c.rect(x - 18., base - 13., width + 18., 17.).intersect(c.painter.clip_rect());
+        c.ui.interact(rect, c.ui.id().with(("performance-program-name", id)), egui::Sense::hover())
+            .on_hover_ui(|ui| {
+                ui.label(title);
+                let executable = program.presentation.path.as_deref()
+                    .and_then(|path| std::path::Path::new(path).file_name()?.to_str())
+                    .unwrap_or(&program.name);
+                if !title.eq_ignore_ascii_case(executable) {
+                    ui.label(executable);
+                }
+            });
+    }
 }
 
 /// 霓虹折线：宽而淡的光、中等的光、亮芯三层叠出来。
@@ -1069,7 +1089,7 @@ impl App {
                 let base = row_y + 13.;
                 program_icon(c, left, base - 10.5, 13., program, color);
                 let tw = c.text_w(&text, 9.5, W::Bold);
-                c.text(left + 18., base, &c.fit(&program.name, 9.5, W::Regular, right - left - 24. - tw), 9.5, W::Regular, INK, H::Left);
+                program_name(c, (left + 18., base), right - left - 24. - tw, 9.5, program, (k, i));
                 c.text(right, base, &text, 9.5, W::Bold, INK, H::Right);
             }
         }
@@ -1222,7 +1242,7 @@ impl App {
             let (amount, text) = value(program);
             let tint = mix(color, SURFACE, (i as f32 * 0.14).min(0.56));
             program_icon(c, COL_X, base - 10.5, 13., program, color);
-            c.text(COL_X + 19., base, &c.fit(&program.name, 10., W::Regular, 94.), 10., W::Regular, INK, H::Left);
+            program_name(c, (COL_X + 19., base), 94., 10., program, ("detail", i));
             let bar_x = COL_X + 118.;
             let len = (50. * amount / top).clamp(2., 50.);
             c.fill(bar_x, base - 5., 50., 3., 1.5, alpha(color, 0.12));
@@ -1764,7 +1784,7 @@ mod tests {
                 for name in names {
                     let process = Process {
                         name: format!("App-{name}"),
-                        icon: Some(image.clone()),
+                        presentation: crate::performance::ProcessPresentation { icon: Some(image.clone()), ..Default::default() },
                         ..Default::default()
                     };
                     program_icon(&card, 0., 0., 13., &process, INK);
