@@ -2613,8 +2613,9 @@ impl App {
             self.follow=Default::default();
             return None;
         }
+        // 原屏被全屏程序隐藏时也可以离开，目标屏是否被全屏占用由外壳过滤。
         let can_leave=!self.open && !self.hold_open && self.notice.is_none() && self.position_drag.is_none()
-            && !self.drag_hot && !self.is_editing() && !env.fullscreen_hidden && !env.screen_locked;
+            && !self.drag_hot && !self.is_editing() && !env.screen_locked;
         let (bw,bh)=self.base_size();
         // 接近细线就开始淡出，不等弹簧完全停稳。
         let shrunk=(self.w.pos-bw).abs()<8.0 && (self.h.pos-bh).abs()<2.0;
@@ -3277,7 +3278,8 @@ impl App {
                 skin, if surface_motion { self.t } else { 0.0 }, brightness, feather);
         }
         #[cfg(all(windows, feature = "sdk-material"))]
-        let material_layer = env.material_active.then(|| {
+        // 材质由 GPU 回调绘制，不受 multiply_opacity 影响，换屏淡出淡入时和毛玻璃底板一起撤下。
+        let material_layer = (env.material_active && alpha >= 0.5).then(|| {
             let radius=if pill {radius.min(body.width().min(body.height())*0.5)} else {radius};
             let notch=(!pill).then_some((flare,flare_h));
             let fallback = if self.glassy() {
@@ -3534,7 +3536,7 @@ impl App {
         let interactive_transition=closing_tail || (self.hold_slot>0.0 && self.hold_slot<1.0) || resizing || page_transition || scrolling || shelf_scrolling || water_view_transition
             || self.position_drag.is_some() || self.drag_glide.is_some() || !self.drag_lift.settled(1.0) || !self.drag_stretch.settled(1.0)
             || self.center_guide>0.002 || self.center_lock_a>0.002 || self.t-self.center_lock_at<CENTER_SWEEP
-            || (self.drag_a > 0.001 && self.drag_a < 0.999) || control_transition;
+            || (self.drag_a > 0.001 && self.drag_a < 0.999) || control_transition || self.follow.minimal();
         let transitioning = interactive_transition
             || self.page_e() < 0.7
             || self.dots.iter().any(|d| !d.settled(16.0))

@@ -3147,6 +3147,39 @@ fn follow_cursor_hands_the_island_to_the_new_display_through_a_thin_line(){
 }
 
 #[test]
+fn follow_cursor_keeps_delivering_frames_while_a_minimal_island_fades(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.set_minimal(true);
+    h.app.settings.display_id=crate::follow_display::FOLLOW_CURSOR.into();
+    h.app.set_cursor_display(Some("A".into()));
+    for _ in 0..90 {h.frame(vec![]);}
+    h.app.set_cursor_display(Some("B".into()));
+    let mut idle_frames_during_handoff=0;
+    for _ in 0..120 {
+        let before=h.app.island_display_id().to_owned();
+        h.frame(vec![]);
+        if before!=h.app.island_display_id() && !h.interactive_transition {idle_frames_during_handoff+=1;}
+    }
+    assert_eq!(h.app.island_display_id(),"B");
+    assert_eq!(idle_frames_during_handoff,0,"极简细线换屏只改不透明度，也要按过渡逐帧交付画面");
+}
+
+#[test]
+fn follow_cursor_leaves_a_display_hidden_by_fullscreen(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.display_id=crate::follow_display::FOLLOW_CURSOR.into();
+    h.app.set_cursor_display(Some("A".into()));
+    for _ in 0..60 {h.frame(vec![]);}
+    h.fullscreen=true;
+    for _ in 0..30 {h.frame(vec![]);}
+    h.app.set_cursor_display(Some("B".into()));
+    for _ in 0..120 {h.frame(vec![]);}
+    assert_eq!(h.app.island_display_id(),"B","原屏被全屏程序隐藏时，光标停到其他屏幕后岛体应跟过去");
+}
+
+#[test]
 fn browser_minimal_preserves_preferences_and_restores_the_previous_mode(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.settings.pet=true;h.app.settings.minimal=false;h.browser_at_top=Some(true);
