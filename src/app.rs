@@ -108,6 +108,9 @@ const OPEN_W: (f32, f32) = (330.0, 0.70);
 const OPEN_H: (f32, f32) = (290.0, 0.74);
 // 收起：临界阻尼，约 0.18 s 干净收回，无回弹。
 const CLOSE: (f32, f32) = (620.0, 1.0);
+/// 跟随鼠标换屏后从细线弹回：胶囊悬空，回弹多一点；刘海贴边，轻微过冲即止。
+const ARRIVE_PILL: (f32, f32) = (300.0, 0.62);
+const ARRIVE_NOTCH: (f32, f32) = (420.0, 0.78);
 const SWELL_K: (f32, f32) = (420.0, 0.8);
 const PAGE_SLIDE: f32 = 32.0;
 const PAGE_TURN_DURATION: f32 = 0.34;
@@ -517,6 +520,8 @@ pub struct FrameOut {
     pub water_view_transition: bool,
     /// 展开、收起、翻页或内容滚动仍有画面需要逐帧交付。
     pub interactive_transition: bool,
+    /// 换屏淡出淡入的后半段。画面没有可靠透明通道时，不透明度淡不掉岛体，由外壳按隐藏处理。
+    pub handoff_hidden: bool,
     pub plugin_action_changed: bool,
     pub repaint_after: std::time::Duration,
     pub cmds: Vec<Cmd>,
@@ -1067,6 +1072,9 @@ pub struct App {
     pub displays:Vec<crate::display_layout::Display>,
     browser_at_top:bool,
     browser_minimal_active:bool,
+    /// 「跟随鼠标」的换屏状态与光标所在的屏幕。
+    follow:crate::follow_display::Follow,
+    cursor_display:Option<String>,
     /// 毛玻璃着色量（平滑过渡，避免背景变化时闪烁）；0 表示尚未初始化。
     glass_tint:f32,
     pub(crate) fluid:crate::fluid::Fluid,
@@ -1331,7 +1339,7 @@ impl App {
             mouse_passthrough_enabled: false,
             #[cfg(windows)]
             island_hotkey_error: false,
-            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, follow:Default::default(), cursor_display:None, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -2482,7 +2490,7 @@ impl App {
     fn island_lyrics_active(&self)->bool {
         if self.side() {return false;}
         self.settings.island_lyrics && self.settings.visible_pages[0] && self.media.is_music() && self.media.playing
-            && !self.browser_minimal_active
+            && !self.browser_minimal_active && !self.follow.minimal()
     }
     pub(crate) fn compact_notices(&self)->bool {
         #[cfg(windows)]
@@ -2585,7 +2593,42 @@ impl App {
         self.island_lyric_layout=Some(galley);
     }
 
-    pub(crate) fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active}
+    pub(crate) fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active || self.follow.minimal()}
+
+    pub fn follows_cursor(&self)->bool {self.settings.display_id==crate::follow_display::FOLLOW_CURSOR}
+
+    /// 岛体当前所在屏幕的 ID：跟随鼠标时是换屏后的屏幕，否则是设置里选的屏幕。
+    pub fn island_display_id(&self)->&str {
+        if self.follows_cursor() {self.follow.active().unwrap_or("")} else {&self.settings.display_id}
+    }
+
+    fn set_island_display(&mut self,id:String) {
+        if self.follows_cursor() {self.follow.set_active(id);} else {self.settings.display_id=id;}
+    }
+
+    /// 外壳每帧告知光标所在、且没有被全屏程序占用的屏幕。
+    pub fn set_cursor_display(&mut self,id:Option<String>) {self.cursor_display=id;}
+
+    /// 跟随鼠标：岛体空闲时按光标所在的屏幕换屏。返回下一次需要检查的等待时间。
+    fn tick_follow(&mut self,env:&Env)->Option<f64> {
+        if !self.follows_cursor() {
+            self.follow=Default::default();
+            return None;
+        }
+        // 原屏被全屏程序隐藏时也可以离开，目标屏是否被全屏占用由外壳过滤。
+        let can_leave=!self.open && !self.hold_open && self.notice.is_none() && self.position_drag.is_none()
+            && !self.drag_hot && !self.is_editing() && !env.screen_locked;
+        let (bw,bh)=self.base_size();
+        // 接近细线就开始淡出，不等弹簧完全停稳。
+        let shrunk=(self.w.pos-bw).abs()<8.0 && (self.h.pos-bh).abs()<2.0;
+        self.follow.step(self.cursor_display.as_deref(),env.t,can_leave,shrunk)
+    }
+
+    /// 收起时的弹簧：换屏后弹回原大小时，胶囊回弹更明显，刘海贴着屏幕边缘收敛得更稳。
+    fn close_tune(&self)->(f32,f32) {
+        if !self.follow.growing(self.t) {return CLOSE;}
+        if self.settings.island_shape==model::IslandShape::Pill {ARRIVE_PILL} else {ARRIVE_NOTCH}
+    }
     pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn lyric_focus_space(&self)->f32 {if self.pomo.running{crate::focus_bar::LYRIC_WIDTH+10.0}else{0.0}}
@@ -2613,11 +2656,11 @@ impl App {
         }
         if self.side() {
             // 左右停靠：竖向胶囊（通知仍是贴边滑出的横向卡片，见上）。
-            return self.side_base_size(self.effective_minimal()&&self.notification_bell().is_none());
+            return self.side_base_size(self.effective_minimal()&&(self.notification_bell().is_none()||self.follow.minimal()));
         }
         if self.island_lyrics_active() {
             (self.lyric_bar_width(),BAR_H)
-        } else if self.effective_minimal()&&self.notification_bell().is_none() {
+        } else if self.effective_minimal()&&(self.notification_bell().is_none()||self.follow.minimal()) {
             (BAR_W_MIN, BAR_H_MIN)
         } else {
             (self.resident.target.width.min(self.resident_limit()), BAR_H)
@@ -3120,7 +3163,10 @@ impl App {
             }
             want || self.open && (self.plugin_keyboard.is_some() || self.plugins.island_prompt_pending())
         };
-        let want = want && !hotkey_closed;
+        if let Some(wait)=self.tick_follow(env) {ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));}
+        let alpha=self.follow.alpha(env.t);
+        if alpha<1.0 {ui.multiply_opacity(alpha);}
+        let want = want && !hotkey_closed && !self.follow.minimal();
         self.morph(want, hotkey_closed, env.t, dt);
         #[cfg(feature="sdk-js")]
         if !self.open || env.screen_locked || env.fullscreen_hidden {
@@ -3174,7 +3220,7 @@ impl App {
         let notice_shape=notice_rect.map(|r|Rect::from_min_max(Pos2::new(r.left()-36.0,r.top()),r.max));
         let body=messenger_rect.filter(|_|outside_badge.is_none()).map_or(panel,|badge|panel.union(badge));
         let body=notice_shape.map_or(body,|notice|body.union(notice));
-        let minimal_strip = self.effective_minimal() && !self.island_lyrics_active() && self.notice.is_none() && self.notification_bell().is_none();
+        let minimal_strip = self.effective_minimal() && !self.island_lyrics_active() && self.notice.is_none() && (self.notification_bell().is_none() || self.follow.minimal());
         let minimal_pill = minimal_strip && pc < 0.02;
         let skin = self.effective_skin();
         let flare = if minimal_pill || pill {
@@ -3234,7 +3280,8 @@ impl App {
                 skin, if surface_motion { self.t } else { 0.0 }, brightness, feather);
         }
         #[cfg(all(windows, feature = "sdk-material"))]
-        let material_layer = env.material_active.then(|| {
+        // 材质由 GPU 回调绘制，不受 multiply_opacity 影响，换屏淡出淡入时和毛玻璃底板一起撤下。
+        let material_layer = (env.material_active && alpha >= 0.5).then(|| {
             let radius=if pill {radius.min(body.width().min(body.height())*0.5)} else {radius};
             let notch=(!pill).then_some((flare,flare_h));
             let fallback = if self.glassy() {
@@ -3491,7 +3538,7 @@ impl App {
         let interactive_transition=closing_tail || (self.hold_slot>0.0 && self.hold_slot<1.0) || resizing || page_transition || scrolling || shelf_scrolling || water_view_transition
             || self.position_drag.is_some() || self.drag_glide.is_some() || !self.drag_lift.settled(1.0) || !self.drag_stretch.settled(1.0)
             || self.center_guide>0.002 || self.center_lock_a>0.002 || self.t-self.center_lock_at<CENTER_SWEEP
-            || (self.drag_a > 0.001 && self.drag_a < 0.999) || control_transition;
+            || (self.drag_a > 0.001 && self.drag_a < 0.999) || control_transition || self.follow.minimal();
         let transitioning = interactive_transition
             || self.page_e() < 0.7
             || self.dots.iter().any(|d| !d.settled(16.0))
@@ -3583,7 +3630,9 @@ impl App {
         FrameOut {
             geometry_transitioning,
             region: rel(floating_toast.into_iter().chain(self.shelf_menu_rect.map(|r|r.union(r + ctx.style().visuals.popup_shadow.margin()).expand(1.0 / ctx.pixels_per_point()))).fold(region,Rect::union).intersect(ui.max_rect())),
-            glass: glass_region,
+            // 换屏淡出、淡入时细线随不透明度消失，系统模糊底板不能单独留在原处。
+            glass: glass_region.filter(|_| alpha >= 0.5),
+            handoff_hidden: env.opaque_surface && alpha < 0.5,
             blur: glass_skin && self.settings.glass_blur,
             #[cfg(all(windows, feature = "sdk-material"))]
             material_layer,
@@ -4083,11 +4132,11 @@ impl App {
         let limit=model::ISLAND_OFFSET_MAX as f32;
         let mut seam_strength=0.0;
         if let Some(mut drag)=self.position_drag.take() {
-            let current_id=&self.settings.display_id;
-            let monitor=if *current_id==drag.original_display {drag.original_monitor.as_ref()}else{Some(current_id)};
+            let current_id=self.island_display_id().to_owned();
+            let monitor=if current_id==drag.original_display {drag.original_monitor.as_ref()}else{Some(&current_id)};
             let disconnected=monitor.is_some_and(|id|!self.displays.iter().any(|d|d.id==*id));
             if disconnected || env.fullscreen_hidden || env.cancel_position_drag || ctx.input(|i|i.key_pressed(egui::Key::Escape)) {
-                self.settings.display_id=drag.original_display;
+                self.set_island_display(drag.original_display);
                 (self.settings.dock,self.settings.island_offset)=drag.original;
                 self.drag_glide=None;
                 self.drag_stretch.target=0.0;
@@ -4103,7 +4152,8 @@ impl App {
             let mut crossed=false;
             let mut seam=None;
             let mut bottom_inset=0.0;
-            if let (Some(point),Some(active))=(env.desktop_cursor,crate::display_layout::selected(&self.displays,current_id)) {
+            let mut crossed_to=None;
+            if let (Some(point),Some(active))=(env.desktop_cursor,crate::display_layout::selected(&self.displays,&current_id)) {
                 let zoom=self.settings.island_scale()*ctx.zoom_factor();
                 let target=crate::display_layout::drag_target(&self.displays,active,point,zoom);
                 crossed=target.id!=active.id;
@@ -4117,11 +4167,12 @@ impl App {
                     .map(|(depth,dock)|(depth as f32/scale,dock))
                     .min_by(|a,b|a.0.abs().total_cmp(&b.0.abs()));
                 if crossed {
-                    self.settings.display_id=if Some(&target.id)==drag.original_monitor.as_ref() {drag.original_display.clone()}else{target.id.clone()};
+                    crossed_to=Some(if Some(&target.id)==drag.original_monitor.as_ref() {drag.original_display.clone()}else{target.id.clone()});
                     self.crossed_at=self.t;
                     self.center_locked=false;
                 }
             }
+            if let Some(id)=crossed_to {self.set_island_display(id);}
             if let Some((cursor,size))=geometry {
                 let edges=[(model::Dock::Top,cursor.y.max(0.0)),(model::Dock::Left,cursor.x.max(0.0)),(model::Dock::Right,(size.x-cursor.x).max(0.0)),(model::Dock::Bottom,(size.y-bottom_inset-cursor.y).max(0.0))];
                 let &(nearest,distance)=edges.iter().min_by(|a,b|a.1.total_cmp(&b.1)).unwrap();
@@ -4153,7 +4204,7 @@ impl App {
                     self.drag_lift.vel-=2.8;
                 }
                 self.center_locked=centered;
-                let original=Some(drag.original.1 as f32).filter(|_|self.dock()==drag.original.0 && self.settings.display_id==drag.original_display);
+                let original=Some(drag.original.1 as f32).filter(|_|self.dock()==drag.original.0 && self.island_display_id()==drag.original_display);
                 let target=if centered {0.0}else{original.filter(|p|(raw-p).abs()<=DRAG_MAGNET).unwrap_or(raw)};
                 self.settings.island_offset=target.round() as i32;
                 let glide=self.drag_glide.get_or_insert_with(||anim::Spring::new(drag.offset,GLIDE_FOLLOW.0,GLIDE_FOLLOW.1));
@@ -4177,7 +4228,7 @@ impl App {
                     glide.tune(GLIDE_SETTLE.0,GLIDE_SETTLE.1);
                     glide.target=self.settings.island_offset as f32;
                 }
-                if self.settings.display_id!=drag.original_display || (self.dock(),self.settings.island_offset)!=drag.original {self.settings.save();}
+                if self.island_display_id()!=drag.original_display || (self.dock(),self.settings.island_offset)!=drag.original {self.settings.save();}
             }else{
                 self.position_drag=Some(drag);
             }
@@ -4300,8 +4351,8 @@ impl App {
 
     fn start_position_drag(&mut self,start:Pos2,screen:Rect) {
         let offset=self.settings.island_offset;
-        let original_monitor=crate::display_layout::selected(&self.displays,&self.settings.display_id).map(|d|d.id.clone());
-        self.position_drag=Some(PositionDrag{original_display:self.settings.display_id.clone(),original_monitor,start:start-screen.min,offset:offset as f32,original:(self.dock(),offset)});
+        let original_monitor=crate::display_layout::selected(&self.displays,self.island_display_id()).map(|d|d.id.clone());
+        self.position_drag=Some(PositionDrag{original_display:self.island_display_id().to_owned(),original_monitor,start:start-screen.min,offset:offset as f32,original:(self.dock(),offset)});
         let mut glide=anim::Spring::new(offset as f32,GLIDE_FOLLOW.0,GLIDE_FOLLOW.1);
         if let Some(g)=self.drag_glide {glide.pos=g.pos;glide.vel=g.vel;}
         self.drag_glide=Some(glide);
@@ -4375,8 +4426,9 @@ impl App {
                     self.confirm_clear = None;
                 }
             } else {
-                self.w.tune(CLOSE.0, CLOSE.1);
-                self.h.tune(CLOSE.0, CLOSE.1);
+                let (k, zeta) = self.close_tune();
+                self.w.tune(k, zeta);
+                self.h.tune(k, zeta);
                 self.w.target = bw;
                 self.h.target = bh;
             }

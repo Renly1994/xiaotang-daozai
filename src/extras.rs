@@ -3117,15 +3117,21 @@ impl App {
                     SETTINGS_TAB_POSITION=>{
                         settings_card(ui,|ui|{
                             let selected=self.displays.iter().find(|d|d.id==self.settings.display_id);
-                            let label=if self.settings.display_id.is_empty(){crate::tr!("跟随主屏", "Primary Display")}else{selected.map_or(crate::tr!("所选屏幕未连接", "Display disconnected"),|d|d.label.as_str())};
+                            let follow_cursor=self.follows_cursor();
+                            let label=if self.settings.display_id.is_empty(){crate::tr!("跟随主屏", "Primary Display")}
+                                else if follow_cursor {crate::tr!("跟随鼠标", "Follow Mouse")}
+                                else{selected.map_or(crate::tr!("所选屏幕未连接", "Display disconnected"),|d|d.label.as_str())};
                             settings_control_row(ui,crate::tr!("显示屏", "Display"),56.0,|ui|{
                                 egui::ComboBox::from_id_salt("island-display").selected_text(label).width(ui.available_width().min(300.0)).truncate().show_ui(ui,|ui|{
                                     ui.selectable_value(&mut self.settings.display_id,String::new(),crate::tr!("跟随主屏", "Primary Display"));
+                                    if self.displays.len()>1 || follow_cursor {
+                                        ui.selectable_value(&mut self.settings.display_id,crate::follow_display::FOLLOW_CURSOR.to_owned(),crate::tr!("跟随鼠标", "Follow Mouse"));
+                                    }
                                     for display in &self.displays {ui.selectable_value(&mut self.settings.display_id,display.id.clone(),&display.label);}
                                 }).response
                             });
                             // 只在所选屏幕断开时说明，平时不占位置。
-                            if !self.settings.display_id.is_empty()&&selected.is_none(){settings_hint(ui,crate::tr!("暂时显示在主屏，重新连接所选屏幕后自动恢复。", "Using the primary display until the selected display reconnects."));}
+                            if !self.settings.display_id.is_empty()&&!follow_cursor&&selected.is_none(){settings_hint(ui,crate::tr!("暂时显示在主屏，重新连接所选屏幕后自动恢复。", "Using the primary display until the selected display reconnects."));}
                             ui.separator();
                             // 停靠边缘：上下为横向；左右为竖向排列，展开面板从边缘滑出。
                             let docks:Vec<(crate::model::Dock,&str)>=crate::model::Dock::ALL.iter().map(|d|(*d,d.label())).collect();
@@ -3161,7 +3167,7 @@ impl App {
                                 if self.settings.top_bar_on_top {
                                     settings_hint(ui,crate::tr!("岛体显示在顶栏上方。", "The island appears above the top bar."));
                                 } else {
-                                    let reserved=crate::display_layout::selected(&self.displays,&self.settings.display_id).map_or(0,|d|{
+                                    let reserved=crate::display_layout::selected(&self.displays,self.island_display_id()).map_or(0,|d|{
                                         let b=crate::display_layout::placement_bounds(d,true);(b.top-d.bounds.top).max(0)
                                     });
                                     settings_hint(ui,&if reserved>0 {crate::tr!("已检测到顶栏，岛体下移 {reserved} 像素。", "Top bar detected. The island moved down {reserved} pixels.";)}else{crate::tr!("未检测到顶栏；没有向系统登记的顶栏可尝试“岛仔置顶”。", "No top bar detected. Choose Above Top Bar for bars Windows does not detect.").to_string()});

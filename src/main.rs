@@ -18,6 +18,9 @@ struct Shell {
     desktop_snow: daozai::christmas_desktop::DesktopSnow,
     #[cfg(windows)]
     mcp: daozai::mcp::Host,
+    /// 「跟随鼠标」开启时，光标换屏就唤醒界面。
+    #[cfg(windows)]
+    cursor_wake: Option<daozai::follow_display::CursorWake>,
     t0: Instant,
     interaction_interval: Duration,
     #[cfg(windows)]
@@ -388,6 +391,8 @@ impl Shell {
             desktop_snow: Default::default(),
             #[cfg(windows)]
             mcp: Default::default(),
+            #[cfg(windows)]
+            cursor_wake: None,
             t0: Instant::now(),
             interaction_interval: daozai::display_layout::DEFAULT_INTERACTION_INTERVAL,
             #[cfg(windows)]
@@ -736,7 +741,7 @@ impl eframe::App for Shell {
             self.placement_at=PollClock::default();
         }
         #[cfg(windows)]
-        let placement_key=(self.app.settings.display_id.clone(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
+        let placement_key=(self.app.island_display_id().to_owned(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
         #[cfg(windows)]
         let refresh=self.placement_at.ready(Duration::from_secs(1));
         #[cfg(windows)]
@@ -745,7 +750,7 @@ impl eframe::App for Shell {
             self.app.displays=daozai::display_layout::connected();
         }
         #[cfg(windows)]
-        let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
+        let display=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id());
         #[cfg(windows)]
         {
             let period=display.map_or(daozai::display_layout::DEFAULT_INTERACTION_INTERVAL,|d|d.interaction_interval());
@@ -823,7 +828,7 @@ impl eframe::App for Shell {
                 self.system_state=new;
                 self.system_ready=true;
             }
-            let island = daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id).map(|d|d.bounds);
+            let island = daozai::display_layout::selected(&self.app.displays,self.app.island_display_id()).map(|d|d.bounds);
             self.hidden = daozai::system::fullscreen(foreground_changed)
                 .is_some_and(|active| active.hides_island(&self.app.settings, island, self.app.dragging_position()));
             // 毛玻璃：在岛体左右两侧和画布底边（都在窗口区域之外）取样，估计岛背后的明暗。
@@ -1011,6 +1016,22 @@ impl eframe::App for Shell {
             while let Some(ev)=self.quota.try_recv(self.app.quota_config()){self.app.quota_event(ev);}
         }
         mark!("邮件日程额度");
+        #[cfg(windows)]
+        {
+            let follow=self.app.follows_cursor();
+            if follow!=self.cursor_wake.is_some() {
+                self.cursor_wake=follow.then(||{
+                    let ctx=ctx.clone();
+                    daozai::follow_display::CursorWake::start(move||ctx.request_repaint())
+                });
+            }
+            // 光标所在的屏幕；正被全屏程序占用、需要隐藏岛体的屏幕不接岛体。
+            let cursor_display=env.desktop_cursor.filter(|_|follow)
+                .and_then(|(x,y)|self.app.displays.iter().find(|d|(d.bounds.left..d.bounds.right).contains(&x)&&(d.bounds.top..d.bounds.bottom).contains(&y)))
+                .filter(|d|!daozai::system::fullscreen(false).is_some_and(|active|active.hides_island(&self.app.settings,Some(d.bounds),false)))
+                .map(|d|d.id.clone());
+            self.app.set_cursor_display(cursor_display);
+        }
         let mut out = None;
         let pre_cost=frame_start.elapsed();
         let pre_parts={let mut last=Duration::ZERO;marks.iter().filter_map(|(name,at)|{let part=at.saturating_sub(last);last=*at;(part>=Duration::from_micros(500)).then(||format!("{name} {:.1}",part.as_secs_f64()*1000.0))}).collect::<Vec<_>>().join("、")};
@@ -1076,7 +1097,7 @@ impl eframe::App for Shell {
                 } else {self.oled_shift};
             if shift!=self.oled_shift {
                 self.oled_shift=shift;
-                let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
+                let display=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id());
                 if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()),self.app.placement_offset(),self.app.settings.dock,shift,self.horizontal_width))) {
                     self.placement_key.4=shift;
                 }
@@ -1153,15 +1174,17 @@ impl eframe::App for Shell {
             }
             let r = |r: egui::Rect| (r.left(), r.top(), r.width(), r.height());
             // 保留主窗口的事件循环，避免全屏隐藏后设置窗口无法关闭或重新打开。
-            let region=if self.hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
-            let interactive = !self.hidden;
+            // 换屏淡出时，没有可靠透明通道的画面按隐藏处理，和全屏隐藏走同一条路径。
+            let hidden=self.hidden || out.handoff_hidden;
+            let region=if hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
+            let interactive = !hidden;
             let hit=if !interactive || out.click_through && out.notice_hit.is_none() {(0.0,0.0,0.0,0.0)} else {r(out.hit)};
             let ppp=ctx.pixels_per_point();
-            let glass=if self.hidden {None}else{out.glass.as_deref()};
+            let glass=if hidden {None}else{out.glass.as_deref()};
             #[cfg(all(windows, feature = "sdk-material"))]
             let glass=glass.filter(|_| self.material.is_none());
             // 系统模糊要铺满整块轮廓，开着时不收紧窗口外框。
-            let tight=(!self.hidden && native.supports_compact_bounds() && !out.blur
+            let tight=(!hidden && native.supports_compact_bounds() && !out.blur
                 && !self.app.settings.minimal && !out.click_through).then(||{
                 let painted=ctx.paint_bounds();
                 if painted.is_positive() {
@@ -1175,7 +1198,7 @@ impl eframe::App for Shell {
                 out.notice_hit.filter(|_| interactive).map(r),
                 out.file_drop_zone.filter(|_| interactive).map(r),
                 glass, out.blur, ppp, out.editing && interactive, interactive && out.expanded,
-                out.resident_clip.as_deref().filter(|_| !self.hidden),
+                out.resident_clip.as_deref().filter(|_| !hidden),
             );
             let repaint_start=Instant::now();
             if let Some(wait)=wait {
@@ -1193,7 +1216,7 @@ impl eframe::App for Shell {
             native.set_page_scroll_area(out.page_scroll_area.filter(|_| interactive && out.expanded),ppp);
             if !self.hidden && self.app.settings.dock==daozai::model::Dock::Top {
                 let on_top=self.app.settings.avoid_top_bar && self.app.settings.top_bar_on_top;
-                if let Some(display)=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id)
+                if let Some(display)=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id())
                     .filter(|_|on_top || out.top_bar_notice.is_some()) {
                     let notice=out.top_bar_notice.filter(|_|!on_top).map(|rect|(rect,ppp));
                     native.keep_above_top_bar(display.bounds,notice);

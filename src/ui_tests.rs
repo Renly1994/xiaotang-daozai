@@ -1554,6 +1554,9 @@ struct H {
     fullscreen_game: bool,
     island_hotkey_pressed: bool,
     browser_at_top: Option<bool>,
+    opaque_surface: bool,
+    handoff_hidden: bool,
+    has_glass: bool,
     file_drop_zone:Option<Rect>,
     hovered_files:Vec<egui::HoveredFile>,
     dropped_files:Vec<egui::DroppedFile>,
@@ -1573,7 +1576,7 @@ impl H {
         std::env::set_var("DAOZAI_DATA_DIR", &dir);
         let ctx = egui::Context::default();
         let app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 1e9 });
-        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,island_hotkey_pressed:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
+        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,island_hotkey_pressed:false,browser_at_top:None,opaque_surface:false,handoff_hidden:false,has_glass:false,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
         self.frame_at_refresh(events, 60.0);
@@ -1611,6 +1614,7 @@ impl H {
             island_hotkey_pressed: std::mem::take(&mut self.island_hotkey_pressed),
             fullscreen_hidden:self.fullscreen && activity.hides_island(&self.app.settings, Some(monitor), false),
             browser_at_top:self.browser_at_top,
+            opaque_surface:self.opaque_surface,
             ..Default::default()
         };
         let cmds=&mut self.cmds;
@@ -1621,11 +1625,13 @@ impl H {
         let interactive_transition=&mut self.interactive_transition;
         let app = &mut self.app;
         let file_drop_zone=&mut self.file_drop_zone;
+        let handoff_hidden=&mut self.handoff_hidden;
+        let has_glass=&mut self.has_glass;
         let mut repaint_after=std::time::Duration::ZERO;
         let output = self.ctx.run(raw, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
                 let win = Rect::from_min_size(ui.max_rect().min,Vec2::new(WIN_W,WIN_H));
-                let frame=app.frame(ui, win, &env);*region=frame.region;*hit=frame.hit;*top_bar_notice=frame.top_bar_notice;*animating=frame.animating;*interactive_transition=frame.interactive_transition;*file_drop_zone=frame.file_drop_zone;cmds.extend(frame.cmds);
+                let frame=app.frame(ui, win, &env);*region=frame.region;*hit=frame.hit;*top_bar_notice=frame.top_bar_notice;*animating=frame.animating;*interactive_transition=frame.interactive_transition;*file_drop_zone=frame.file_drop_zone;*handoff_hidden=frame.handoff_hidden;*has_glass=frame.glass.is_some();cmds.extend(frame.cmds);
                 repaint_after=frame.repaint_after;
             });
         });
@@ -3120,6 +3126,84 @@ fn hover_expands_with_overshoot_and_leave_collapses() {
         h.frame(vec![]);
     }
     assert!(h.app.progress() < 0.02, "移开后应收起");
+}
+
+#[test]
+fn follow_cursor_hands_the_island_to_the_new_display_through_a_thin_line(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for shape in crate::model::IslandShape::ALL {
+        let mut h=H::new();
+        h.app.settings.island_shape=shape;
+        h.app.settings.display_id=crate::follow_display::FOLLOW_CURSOR.into();
+        h.app.set_cursor_display(Some("A".into()));
+        for _ in 0..60 {h.frame(vec![]);}
+        assert_eq!(h.app.island_display_id(),"A","首次拿到光标位置时直接停在该屏");
+        let resting=h.hit.height();
+        assert!(resting>20.0);
+        h.app.set_cursor_display(Some("B".into()));
+        let mut thinnest=f32::MAX;
+        for _ in 0..24 {h.frame(vec![]);}
+        assert_eq!(h.app.island_display_id(),"A","光标停留不足时不换屏");
+        for _ in 0..120 {h.frame(vec![]);thinnest=thinnest.min(h.hit.height());}
+        assert_eq!(h.app.island_display_id(),"B","光标停稳后岛体应换到新屏");
+        assert!(thinnest<resting*0.5,"{shape:?} 换屏前应先收成细线，最细 {thinnest}，原高 {resting}");
+        assert!((h.hit.height()-resting).abs()<1.0,"{shape:?} 换屏后应弹回原大小");
+        assert_eq!(h.app.settings.display_id,crate::follow_display::FOLLOW_CURSOR,"跟随换屏不能改写保存的设置");
+    }
+}
+
+#[test]
+fn follow_cursor_keeps_delivering_frames_while_a_minimal_island_fades(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.set_minimal(true);
+    h.app.settings.display_id=crate::follow_display::FOLLOW_CURSOR.into();
+    h.app.set_cursor_display(Some("A".into()));
+    for _ in 0..90 {h.frame(vec![]);}
+    h.app.set_cursor_display(Some("B".into()));
+    let mut idle_frames_during_handoff=0;
+    for _ in 0..120 {
+        let before=h.app.island_display_id().to_owned();
+        h.frame(vec![]);
+        if before!=h.app.island_display_id() && !h.interactive_transition {idle_frames_during_handoff+=1;}
+    }
+    assert_eq!(h.app.island_display_id(),"B");
+    assert_eq!(idle_frames_during_handoff,0,"极简细线换屏只改不透明度，也要按过渡逐帧交付画面");
+}
+
+#[test]
+fn follow_cursor_hides_opaque_surfaces_instead_of_fading_them(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.opaque_surface=true;
+    h.app.settings.display_id=crate::follow_display::FOLLOW_CURSOR.into();
+    h.app.set_cursor_display(Some("A".into()));
+    for _ in 0..60 {h.frame(vec![]);}
+    h.app.set_cursor_display(Some("B".into()));
+    let (mut hidden_frames,mut unclipped_frames)=(0,0);
+    for _ in 0..120 {
+        h.frame(vec![]);
+        if h.handoff_hidden {hidden_frames+=1;}
+        if !h.handoff_hidden && !h.has_glass {unclipped_frames+=1;}
+    }
+    assert_eq!(h.app.island_display_id(),"B");
+    assert!(hidden_frames>0,"没有可靠透明通道时，淡出后半段应交给外壳隐藏");
+    assert_eq!(unclipped_frames,0,"仍显示时要保留轮廓，供不透明画面裁剪");
+    assert!(!h.handoff_hidden && h.has_glass,"换屏结束后恢复显示");
+}
+
+#[test]
+fn follow_cursor_leaves_a_display_hidden_by_fullscreen(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.display_id=crate::follow_display::FOLLOW_CURSOR.into();
+    h.app.set_cursor_display(Some("A".into()));
+    for _ in 0..60 {h.frame(vec![]);}
+    h.fullscreen=true;
+    for _ in 0..30 {h.frame(vec![]);}
+    h.app.set_cursor_display(Some("B".into()));
+    for _ in 0..120 {h.frame(vec![]);}
+    assert_eq!(h.app.island_display_id(),"B","原屏被全屏程序隐藏时，光标停到其他屏幕后岛体应跟过去");
 }
 
 #[test]
