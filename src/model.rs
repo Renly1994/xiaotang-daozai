@@ -579,7 +579,7 @@ impl Settings {
                 #[cfg(windows)]
                 "mcp_focus_control" => s.mcp.focus_control = v == "1",
                 "avoid_browsers" => s.avoid_browsers = v != "0",
-                "avoid_apps" => s.avoid_apps = serde_json::from_str(&v).unwrap_or_default(),
+                "avoid_apps" => s.avoid_apps = crate::avoidance::merge_saved_apps(serde_json::from_str(&v).unwrap_or_default()),
                 "resident_order" => s.resident_order = crate::bar_layout::ResidentItem::parse_order(&v),
                 "show_page_shortcuts" => s.show_page_shortcuts = v == "1",
                 "hide_page_arrows" => s.hide_page_arrows = v == "1",
@@ -1304,6 +1304,53 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
         assert_eq!((legacy, enabled, disabled), (false, true, false));
+    }
+
+    #[test]
+    fn jianying_avoidance_merges_old_entries_on_settings_load() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = std::env::temp_dir().join(format!("daozai-jianying-settings-{}", std::process::id()));
+        let install = dir.join("JianyingPro");
+        let old = install.join("11.7.0.14652").join("JianyingPro.exe");
+        let current_dir = install.join("11.9.3.14945");
+        let current = current_dir.join("JianyingPro.exe");
+        let launcher = install.join("JianyingPro.exe");
+        let editor = (r"D:\Apps\Editor.exe".to_owned(), "编辑器".to_owned());
+        let separate = (r"D:\Other\11.9.3.14945\JianyingPro.exe".to_owned(), "另一套剪映".to_owned());
+        let settings_file = dir.join("settings.txt");
+        fs::create_dir_all(&current_dir).unwrap();
+        fs::write(&current, []).unwrap();
+        let rules = vec![
+            (old.to_string_lossy().into_owned(), "剪映".to_owned()),
+            editor.clone(),
+            (current.to_string_lossy().into_owned(), "剪映".to_owned()),
+            separate.clone(),
+        ];
+        fs::write(&settings_file, format!("avoid_apps={}\n", serde_json::to_string(&rules).unwrap())).unwrap();
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+
+        let without_launcher = Settings::load();
+        fs::write(&launcher, []).unwrap();
+        let with_launcher = Settings::load();
+        with_launcher.save();
+        let written: Vec<(String, String)> = read_kv(&settings_file).into_iter()
+            .find(|(key, _)| key == "avoid_apps")
+            .map(|(_, value)| serde_json::from_str(&value).unwrap()).unwrap();
+
+        match previous {
+            Some(path) => std::env::set_var("DAOZAI_DATA_DIR", path),
+            None => std::env::remove_var("DAOZAI_DATA_DIR"),
+        }
+        fs::remove_file(settings_file).unwrap();
+        fs::remove_file(&current).unwrap();
+        fs::remove_file(&launcher).unwrap();
+        fs::remove_dir(current_dir).unwrap();
+        fs::remove_dir(install).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(without_launcher.avoid_apps, [(current.to_string_lossy().into_owned(), "剪映".into()), editor.clone(), separate.clone()]);
+        assert_eq!(written, [(launcher.to_string_lossy().into_owned(), "剪映".into()), editor, separate]);
     }
 
     #[test]
