@@ -1580,6 +1580,8 @@ pub struct LocalPlugins {
     #[cfg(windows)]
     market_job: Option<market_state::MarketJob>,
     #[cfg(windows)]
+    market_file_update: Option<market_state::PendingFileUpdate>,
+    #[cfg(windows)]
     market_favorites: BTreeMap<String, String>,
     #[cfg(windows)]
     market_browse_preferences: MarketBrowsePreferences,
@@ -1638,6 +1640,8 @@ impl LocalPlugins {
             official_market: Default::default(),
             #[cfg(windows)]
             market_job: None,
+            #[cfg(windows)]
+            market_file_update: None,
             #[cfg(windows)]
             market_favorites: Default::default(),
             #[cfg(windows)]

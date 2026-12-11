@@ -657,6 +657,87 @@ mod test_market {
     }
 
     #[test]
+    fn market_file_permission_update_waits_for_consent_and_preserves_data() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut host = LocalPlugins::open(fixture.root.join("installed"));
+        fixture.install(&mut host)?;
+        let mut old = host.installed(ID)?;
+        old.enabled = true;
+        let setting = old.package.as_ref().unwrap().manifest.settings[0].key.clone();
+        old.values.insert(setting.clone(), json!("保留的课程"));
+        old.storage = json!({"saved": ["existing data"]});
+        host.put(ID, old)?;
+        let previous = fs::read(host.path(ID))?;
+
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest_path)?)?;
+        manifest["permissions"] = json!({"source.read": "file"});
+        fs::write(&fixture.manifest_path, serde_json::to_vec(&manifest)?)?;
+        fixture.publish("1.2.0", false)?;
+        host.refresh_market_catalog()?;
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert_eq!(host.market_file_update().map(|(_, v)| v), Some("1.2.0"));
+        assert!(host.market_busy());
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        host.resolve_market_file_update(false);
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        assert_eq!(status(&host), MarketStatus::Update);
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.enable(ID, false)?;
+        assert!(host.market_file_update().is_none());
+        host.resolve_market_file_update(true);
+        assert!(!host.records[ID].enabled);
+        assert_eq!(status(&host), MarketStatus::Update);
+        host.enable(ID, true)?;
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        let catalog = host.market_catalog(false).unwrap();
+        let mut changed = (*catalog).clone();
+        changed.entries[0].sha256 = "0".repeat(64);
+        host.market_catalog = Some(std::sync::Arc::new(changed));
+        host.resolve_market_file_update(true);
+        assert_eq!(status(&host), MarketStatus::Update);
+        assert_eq!(host.records[ID].package.as_ref().unwrap().manifest.version, "1.0.0");
+        host.market_catalog = Some(catalog);
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.resolve_market_file_update(true);
+        assert_eq!(status(&host), MarketStatus::Installed);
+        let restored = LocalPlugins::open(fixture.root.join("installed"));
+        let record = restored.installed(ID)?;
+        assert!(record.enabled);
+        assert_eq!(record.values[&setting], json!("保留的课程"));
+        assert_eq!(record.storage, json!({"saved": ["existing data"]}));
+        assert_eq!(record.source_kind(), Some(SourceKind::File));
+        assert!(record.source_grant().is_none());
+
+        // A new version with unchanged permissions does not ask again.
+        fixture.publish("1.2.1", false)?;
+        host.refresh_market_catalog()?;
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert!(host.market_file_update().is_none());
+        assert_eq!(status(&host), MarketStatus::Installed);
+
+        // Changing the existing permission to another source kind stays blocked.
+        manifest["permissions"] = json!({"source.read": "loopback"});
+        fs::write(&fixture.manifest_path, serde_json::to_vec(&manifest)?)?;
+        fixture.publish("1.3.0", false)?;
+        host.refresh_market_catalog()?;
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert!(host.market_file_update().is_none());
+        assert!(host.notice.contains("更新失败"));
+        assert_eq!(host.records[ID].package.as_ref().unwrap().manifest.version, "1.2.1");
+        Ok(())
+    }
+
+    #[test]
     fn official_market_updates_from_its_mirror_and_keeps_verified_state_on_failure() -> Result<()> {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use std::{
