@@ -738,6 +738,53 @@ mod test_market {
     }
 
     #[test]
+    fn file_source_fallback_renders_without_grant_and_on_read_failure() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest_path)?)?;
+        manifest["owner"] = json!("status");
+        manifest["capabilities"] = json!(["status.page", "settings"]);
+        manifest["permissions"] = json!({"source.read": "file"});
+        fs::write(fixture.manifest_path.with_file_name("main.js"), r#"
+            function refresh(input) {
+                return {status:{state:"idle",label:"Manual course",summary:input.source.status}};
+            }
+        "#)?;
+        let render = |manifest: &Value, source: SourceInput| -> Result<Output> {
+            fs::write(&fixture.manifest_path, manifest.to_string())?;
+            Package::read(&fixture.manifest_path)?.render_input(
+                &Values::default(), &Value::Null, "2026-12-14", source, Call::Refresh,
+            )
+        };
+        assert!(render(&manifest, SourceInput::Unconfigured)?.status.is_none());
+        assert!(render(&manifest, SourceInput::Offline)?.status.is_none());
+
+        manifest["sourceFileOptional"] = json!(true);
+        for (source, expected) in [
+            (SourceInput::Unconfigured, "unconfigured"),
+            (SourceInput::Offline, "offline"),
+            (SourceInput::Ready { text: String::new() }, "ready"),
+        ] {
+            let output = render(&manifest, source)?;
+            assert_eq!(output.status.and_then(|s| s.summary).as_deref(), Some(expected));
+        }
+        let mut host = LocalPlugins::open(fixture.root.join("installed"));
+        host.install(&fixture.manifest_path)?;
+        host.enable(ID, true)?;
+        settle(&mut host, "2026-12-14");
+        assert!(host.installed(ID)?.source_grant().is_none());
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("unconfigured"),
+        );
+
+        manifest["permissions"] = json!({"source.read": "loopback"});
+        assert!(Manifest::decode(&manifest.to_string()).is_err());
+        manifest["permissions"] = json!({});
+        assert!(Manifest::decode(&manifest.to_string()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn official_market_updates_from_its_mirror_and_keeps_verified_state_on_failure() -> Result<()> {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use std::{
