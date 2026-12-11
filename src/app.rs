@@ -520,6 +520,8 @@ pub struct FrameOut {
     pub water_view_transition: bool,
     /// 展开、收起、翻页或内容滚动仍有画面需要逐帧交付。
     pub interactive_transition: bool,
+    /// 换屏淡出淡入的后半段。画面没有可靠透明通道时，不透明度淡不掉岛体，由外壳按隐藏处理。
+    pub handoff_hidden: bool,
     pub plugin_action_changed: bool,
     pub repaint_after: std::time::Duration,
     pub cmds: Vec<Cmd>,
@@ -3630,6 +3632,7 @@ impl App {
             region: rel(floating_toast.into_iter().chain(self.shelf_menu_rect.map(|r|r.union(r + ctx.style().visuals.popup_shadow.margin()).expand(1.0 / ctx.pixels_per_point()))).fold(region,Rect::union).intersect(ui.max_rect())),
             // 换屏淡出、淡入时细线随不透明度消失，系统模糊底板不能单独留在原处。
             glass: glass_region.filter(|_| alpha >= 0.5),
+            handoff_hidden: env.opaque_surface && alpha < 0.5,
             blur: glass_skin && self.settings.glass_blur,
             #[cfg(all(windows, feature = "sdk-material"))]
             material_layer,

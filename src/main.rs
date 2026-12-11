@@ -1174,15 +1174,17 @@ impl eframe::App for Shell {
             }
             let r = |r: egui::Rect| (r.left(), r.top(), r.width(), r.height());
             // 保留主窗口的事件循环，避免全屏隐藏后设置窗口无法关闭或重新打开。
-            let region=if self.hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
-            let interactive = !self.hidden;
+            // 换屏淡出时，没有可靠透明通道的画面按隐藏处理，和全屏隐藏走同一条路径。
+            let hidden=self.hidden || out.handoff_hidden;
+            let region=if hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
+            let interactive = !hidden;
             let hit=if !interactive || out.click_through && out.notice_hit.is_none() {(0.0,0.0,0.0,0.0)} else {r(out.hit)};
             let ppp=ctx.pixels_per_point();
-            let glass=if self.hidden {None}else{out.glass.as_deref()};
+            let glass=if hidden {None}else{out.glass.as_deref()};
             #[cfg(all(windows, feature = "sdk-material"))]
             let glass=glass.filter(|_| self.material.is_none());
             // 系统模糊要铺满整块轮廓，开着时不收紧窗口外框。
-            let tight=(!self.hidden && native.supports_compact_bounds() && !out.blur
+            let tight=(!hidden && native.supports_compact_bounds() && !out.blur
                 && !self.app.settings.minimal && !out.click_through).then(||{
                 let painted=ctx.paint_bounds();
                 if painted.is_positive() {
@@ -1196,7 +1198,7 @@ impl eframe::App for Shell {
                 out.notice_hit.filter(|_| interactive).map(r),
                 out.file_drop_zone.filter(|_| interactive).map(r),
                 glass, out.blur, ppp, out.editing && interactive, interactive && out.expanded,
-                out.resident_clip.as_deref().filter(|_| !self.hidden),
+                out.resident_clip.as_deref().filter(|_| !hidden),
             );
             let repaint_start=Instant::now();
             if let Some(wait)=wait {
