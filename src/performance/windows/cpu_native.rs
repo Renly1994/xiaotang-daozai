@@ -10,6 +10,9 @@ use windows::Win32::{
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE},
 };
 
+pub(crate) const NATIVE_CPU_AVAILABLE: bool =
+    cfg!(daozai_bundled_cpu_probe) || option_env!("DAOZAI_TEST_BUILD").is_some();
+
 #[repr(C)]
 struct Sample {
     sequence: u32,
@@ -33,7 +36,7 @@ impl Sample {
 }
 
 pub(super) fn read() -> (Option<f32>, Option<f32>, bool) {
-    if option_env!("DAOZAI_TEST_BUILD").is_none() {
+    if !NATIVE_CPU_AVAILABLE {
         return (None, None, false);
     }
     let name: Vec<_> = format!(r"Local\Daozai.CpuSensor.{}", std::process::id())
@@ -69,17 +72,57 @@ pub(super) fn read() -> (Option<f32>, Option<f32>, bool) {
     }
 }
 
-pub(crate) fn start_cpu_probe() -> bool {
-    if option_env!("DAOZAI_TEST_BUILD").is_none() {
-        return false;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
+#[cfg(any(daozai_bundled_cpu_probe, test))]
+fn prepare_bundled_probe(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<std::fs::File> {
+    use std::{fs, io::Read, os::windows::fs::OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let open_verified = || {
+        let file = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(path)?;
+        let mut actual = Vec::new();
+        (&file).take(bytes.len() as u64 + 1).read_to_end(&mut actual)?;
+        if actual != bytes {
+            return Err(std::io::Error::other("CPU 采集器校验失败"));
+        }
+        Ok(file)
     };
-    let path = exe.with_file_name("cpu-temperature-probe").join("CpuTemperatureProbe.exe");
-    if !path.is_file() {
-        return false;
+    if let Ok(verified) = open_verified() {
+        return Ok(verified);
     }
+    fs::create_dir_all(path.parent().unwrap())?;
+    crate::model::atomic_write(path, bytes)?;
+    open_verified()
+}
+
+fn pawnio_installed() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+    let mut size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, w!("SYSTEM\\CurrentControlSet\\Services\\PawnIO"),
+            w!("Type"), RRF_RT_REG_DWORD, None, None, Some(&mut size)).is_ok()
+    }
+}
+
+pub(crate) fn start_cpu_probe() -> Result<(), &'static str> {
+    let failed = crate::tr!("无法启动 CPU 采集器", "Could not start the CPU sensor reader");
+    if !NATIVE_CPU_AVAILABLE {
+        return Err(failed);
+    }
+    if !pawnio_installed() {
+        return Err(crate::tr!("请先安装 PawnIO 驱动", "Install the PawnIO driver first"));
+    }
+    #[cfg(daozai_bundled_cpu_probe)]
+    let (path, _verified) = {
+        const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CpuTemperatureProbe.exe"));
+        let path = crate::model::config_dir().join("cpu-temperature-probe")
+            .join(concat!("CpuTemperatureProbe-", env!("CARGO_PKG_VERSION"), ".exe"));
+        // 保持只共享读取的句柄，防止已校验的文件在启动前被覆盖。
+        let verified = prepare_bundled_probe(&path, BYTES).map_err(|_| failed)?;
+        (path, verified)
+    };
+    #[cfg(not(daozai_bundled_cpu_probe))]
+    let path = std::env::current_exe().map_err(|_| failed)?
+        .with_file_name("cpu-temperature-probe").join("CpuTemperatureProbe.exe");
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let args: Vec<_> = format!("--serve {}", std::process::id())
         .encode_utf16()
@@ -95,7 +138,7 @@ pub(crate) fn start_cpu_probe() -> bool {
             SW_HIDE,
         )
     };
-    result.0 as isize > 32
+    if result.0 as isize > 32 { Ok(()) } else { Err(failed) }
 }
 
 #[derive(Default)]
@@ -174,6 +217,22 @@ pub(super) fn read_gpu(vendor: u32, device: u32) -> Option<(f32, super::super::G
 #[cfg(test)]
 mod tests {
     use super::{GpuSample, Sample};
+
+    #[test]
+    fn bundled_cpu_probe_is_available_with_only_the_main_exe_and_repairs_invalid_cache() {
+        let root = std::env::temp_dir().join(format!("daozai-cpu-probe-{}", std::process::id()));
+        let path = root.join("probe.exe");
+        let payload = b"verified helper";
+        let prepared = super::prepare_bundled_probe(&path, payload).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert!(std::fs::write(&path, b"invalid").is_err());
+        drop(prepared);
+        std::fs::write(&path, b"invalid").unwrap();
+        drop(super::prepare_bundled_probe(&path, payload).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn resident_gpu_power_requires_recent_matching_device_and_known_scope() {
