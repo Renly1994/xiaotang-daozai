@@ -3123,6 +3123,30 @@ fn hover_expands_with_overshoot_and_leave_collapses() {
 }
 
 #[test]
+fn follow_cursor_hands_the_island_to_the_new_display_through_a_thin_line(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for shape in crate::model::IslandShape::ALL {
+        let mut h=H::new();
+        h.app.settings.island_shape=shape;
+        h.app.settings.display_id=crate::follow_display::FOLLOW_CURSOR.into();
+        h.app.set_cursor_display(Some("A".into()));
+        for _ in 0..60 {h.frame(vec![]);}
+        assert_eq!(h.app.island_display_id(),"A","首次拿到光标位置时直接停在该屏");
+        let resting=h.hit.height();
+        assert!(resting>20.0);
+        h.app.set_cursor_display(Some("B".into()));
+        let mut thinnest=f32::MAX;
+        for _ in 0..24 {h.frame(vec![]);}
+        assert_eq!(h.app.island_display_id(),"A","光标停留不足时不换屏");
+        for _ in 0..120 {h.frame(vec![]);thinnest=thinnest.min(h.hit.height());}
+        assert_eq!(h.app.island_display_id(),"B","光标停稳后岛体应换到新屏");
+        assert!(thinnest<resting*0.5,"{shape:?} 换屏前应先收成细线，最细 {thinnest}，原高 {resting}");
+        assert!((h.hit.height()-resting).abs()<1.0,"{shape:?} 换屏后应弹回原大小");
+        assert_eq!(h.app.settings.display_id,crate::follow_display::FOLLOW_CURSOR,"跟随换屏不能改写保存的设置");
+    }
+}
+
+#[test]
 fn browser_minimal_preserves_preferences_and_restores_the_previous_mode(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.settings.pet=true;h.app.settings.minimal=false;h.browser_at_top=Some(true);
