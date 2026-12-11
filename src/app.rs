@@ -137,6 +137,8 @@ pub struct Env {
     pub today: String,
     /// 顶栏日期，例如 `10月28日 周三`
     pub date: String,
+    /// 选了自定义时区时，时钟和日期按这个时间显示。提醒、日程等仍按上面的本机时间计算。
+    pub shown: Option<crate::clock_zone::ShownTime>,
     pub battery: Option<u8>,
     pub charging: bool,
     /// 互联网连接状态；未知时不触发表情提醒。
@@ -181,12 +183,17 @@ pub struct Env {
     pub material_appearance: crate::material::Appearance,
 }
 
+/// 时钟和日期显示用的时间 `(clock, today, date)`：选了自定义时区时用该时区，否则用本机时间。
+pub(crate) fn shown_time(env: &Env) -> (&str, &str, &str) {
+    env.shown.as_ref().map_or((&env.clock, &env.today, &env.date), |shown| (&shown.clock, &shown.today, &shown.date))
+}
+
 impl Default for Env {
     fn default() -> Self {
         Self {
             t: 0.0,
             interaction_interval: crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
-            clock: String::new(), today: String::new(), date: String::new(),
+            clock: String::new(), today: String::new(), date: String::new(), shown: None,
             battery: None, charging: false, network: None, cursor: None, desktop_cursor: None,
             cancel_position_drag: false, primary_down: None, idle_seconds: None, screen_locked: false,
             recording: false, fullscreen_hidden: false, island_hotkey_pressed: false, browser_at_top: None, media: NowPlaying::default(),
@@ -2822,11 +2829,11 @@ impl App {
         if self.performance_on_bar() {layout.add_performance(self.settings.performance_bar.width(self.live_performance_metrics(),&self.settings.performance_metric_order));}
         for (position,extra) in self.quota_balance_layout(&ctx){layout.balance_tail(position,extra);}
         let resident_day=if self.settings.resident_date==model::ResidentDate::Off {None}else{
-            chrono::NaiveDate::parse_from_str(&env.today,"%Y-%m-%d").ok()
+            chrono::NaiveDate::parse_from_str(shown_time(env).1,"%Y-%m-%d").ok()
                 .and_then(|today|ResidentDay::new(self.settings.resident_date,today))
         };
         if let Some(day)=resident_day.as_ref() {
-            let clock=self.settings.show_clock.then(||self.settings.clock_text(&env.clock));
+            let clock=self.settings.show_clock.then(||self.settings.clock_text(shown_time(env).0));
             layout.set_clock_width(day.group_width(&ctx,clock.as_deref()));
         }else {
             if self.settings.clock_period!=0 {layout.widen_clock(40.0);}
@@ -4470,11 +4477,12 @@ impl App {
         let header=base.faded(1.0-lyric_alpha);
         let base=&header;
         let m = anim::ease_in_out(smoothstep(0.0, 0.85, p));
-        let clock = self.settings.clock_text(&env.clock);
+        let (shown_clock, _, shown_date) = shown_time(env);
+        let clock = self.settings.clock_text(shown_clock);
         let show_battery=self.settings.show_battery && env.battery.is_some();
 
         // 顶栏终点布局：[电池][日期][时钟] 作为一组整体居中
-        let date_w = base.text_w(&env.date, size::DATE, W::Regular);
+        let date_w = base.text_w(shown_date, size::DATE, W::Regular);
         let clock_w = paint::clock_width(base,&clock,size::CLOCK);
         let battery_space=if show_battery {24.0}else{0.0};
         let group = battery_space + date_w + 8.0 + clock_w;
@@ -4519,7 +4527,7 @@ impl App {
         }
         // 日期随内容淡入，从药丸方向轻轻滑出
         if reveal > 0.0 {
-            base.faded(reveal).text(hd + (1.0 - reveal) * 10.0, 22.5, &env.date, size::DATE*fit, W::Regular, Color32::from_rgb(210, 210, 214), H::Left);
+            base.faded(reveal).text(hd + (1.0 - reveal) * 10.0, 22.5, shown_date, size::DATE*fit, W::Regular, Color32::from_rgb(210, 210, 214), H::Left);
         }
         if self.open && reveal>0.95 && p>0.98 && !self.is_editing() && !self.drag_hot {
             if let Some(screen)=env.screen {

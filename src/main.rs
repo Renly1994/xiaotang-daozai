@@ -577,6 +577,7 @@ impl Shell {
             clock,
             today,
             date,
+            shown: self.app.settings.clock_zone().map(|zone| daozai::clock_zone::ShownTime::new(daozai::clock_zone::now_in(zone))),
             battery: self.sys.0,
             charging: self.sys.1,
             network: Some(self.system_state.network),
@@ -1642,15 +1643,7 @@ mod repaint_tests {
 fn local_now() -> (String, String, String) {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let st = unsafe { GetLocalTime() };
-    let wd = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-    let weekday = (st.wDayOfWeek as usize).min(6);
-    let date = if daozai::locale::is_english() {
-        let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        format!("{}, {} {}", days[weekday], months[st.wMonth.clamp(1,12) as usize-1], st.wDay)
-    } else {
-        format!("{}月{}日 {}", st.wMonth, st.wDay, wd[weekday])
-    };
+    let date = daozai::clock_zone::date_label(st.wMonth as u32, st.wDay as u32, st.wDayOfWeek as usize);
     (
         format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond),
         format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay),

@@ -1554,6 +1554,7 @@ struct H {
     fullscreen_game: bool,
     island_hotkey_pressed: bool,
     browser_at_top: Option<bool>,
+    shown: Option<crate::clock_zone::ShownTime>,
     file_drop_zone:Option<Rect>,
     hovered_files:Vec<egui::HoveredFile>,
     dropped_files:Vec<egui::DroppedFile>,
@@ -1573,7 +1574,7 @@ impl H {
         std::env::set_var("DAOZAI_DATA_DIR", &dir);
         let ctx = egui::Context::default();
         let app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 1e9 });
-        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,island_hotkey_pressed:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
+        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,island_hotkey_pressed:false,browser_at_top:None,shown:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
         self.frame_at_refresh(events, 60.0);
@@ -1598,6 +1599,7 @@ impl H {
             clock: "09:41:00".into(),
             today: "2026-10-28".into(),
             date: "10月28日 周三".into(),
+            shown: self.shown.clone(),
             cursor: self.cursor,
             bt: self.bt.clone(),
             bt_ready: true,
@@ -9190,6 +9192,27 @@ fn clock_seconds_formats_and_persists(){
 }
 
 #[test]
+fn clock_timezone_replaces_shown_clock_and_date(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings.pet=false;
+    assert_eq!(h.app.settings.clock_zone(),None);
+    let drawn=|h:&H,text:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==text));
+    for _ in 0..90{h.frame(vec![]);}
+    assert!(drawn(&h,"09:41"));
+    h.shown=Some(crate::clock_zone::ShownTime{clock:"00:41:00".into(),today:"2026-10-29".into(),date:"10月29日 周四".into()});
+    for _ in 0..90{h.frame(vec![]);}
+    assert!(drawn(&h,"00:41"));assert!(!drawn(&h,"09:41"),"选了时区后不再显示本机时间");
+    h.hover(Pos2::new(WIN_W/2.0,15.0),1.0);
+    assert!(drawn(&h,"10月29日 周四"),"展开顶栏的日期应跟随所选时区");
+    assert!(!drawn(&h,"10月28日 周三"));
+    h.app.settings.clock_timezone="Europe/London".into();h.app.settings.save();
+    let loaded=crate::model::Settings::load();
+    assert_eq!(loaded.clock_timezone,"Europe/London");assert_eq!(loaded.clock_zone(),Some(chrono_tz::Europe::London));
+    h.app.settings.clock_timezone="Mars/Olympus".into();h.app.settings.save();
+    assert_eq!(crate::model::Settings::load().clock_timezone,"","无效时区回到跟随系统");
+}
+
+#[test]
 fn clock_residency_only_hides_the_collapsed_clock(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for (seconds,twelve,period) in [(false,false,0),(true,false,0),(true,true,2)] {
@@ -9318,6 +9341,53 @@ fn clock_seconds_setting_toggles_and_saves(){
             image::save_buffer(dest.join(if enabled{"settings-on.png"}else{"settings-off.png"}),&rgba,780,1800,image::ColorType::Rgba8).unwrap();
         }
     }
+}
+
+#[test]
+fn clock_timezone_setting_searches_cities_and_returns_to_system(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(false);
+    let mut raster=crate::preview_raster::Raster::new(780,1800);
+    fn frame(h:&mut H,raster:&mut crate::preview_raster::Raster,events:Vec<egui::Event>){
+        h.t+=1.0/60.0;let time=h.t;
+        let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
+        egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+            let id=viewport.ids.this;
+            *capture.lock().unwrap()=Some(ctx.run(egui::RawInput{time:Some(time),viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(780.0,1800.0))),events:events.clone(),viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),..Default::default()})).collect(),..Default::default()},|ctx|(viewport.viewport_ui_cb)(ctx)));
+        });
+        let root=h.ctx.run(egui::RawInput{time:Some(time),..Default::default()},|ctx|h.app.settings_ui(ctx,false));let child=output.lock().unwrap().take().unwrap();
+        raster.update_textures(&root.textures_delta);raster.update_textures(&child.textures_delta);h.shapes=child.shapes;
+    }
+    fn text(h:&H,wanted:&str)->Option<Rect>{h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==wanted&&s.clip_rect.contains_rect(t.visual_bounding_rect())=>Some(t.visual_bounding_rect()),_=>None})}
+    // 外观设置里也有「跟随系统」，按标题所在行找时区下拉框。
+    fn text_in_row(h:&H,wanted:&str,row:Rect)->Option<Rect>{h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==wanted&&(t.visual_bounding_rect().center().y-row.center().y).abs()<12.0=>Some(t.visual_bounding_rect()),_=>None})}
+    fn click(h:&mut H,raster:&mut crate::preview_raster::Raster,at:Pos2){
+        for pressed in [true,false]{frame(h,raster,vec![egui::Event::PointerMoved(at),egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+        frame(h,raster,vec![]);
+    }
+    let preview=|h:&H,raster:&mut crate::preview_raster::Raster,name:&str|if let Some(dest)=std::env::var_os("DAOZAI_CLOCK_PREVIEW_DIR") {
+        let dest=std::path::PathBuf::from(dest);std::fs::create_dir_all(&dest).unwrap();
+        raster.buf.fill([0.08,0.08,0.09,1.0]);raster.draw(&h.ctx.tessellate(h.shapes.clone(),1.0),1.0);let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+        image::save_buffer(dest.join(name),&rgba,780,1800,image::ColorType::Rgba8).unwrap();
+    };
+    for _ in 0..3{frame(&mut h,&mut raster,vec![]);}
+    let title=text(&h,"时区").expect("时间日期格式应提供时区设置");
+    let combo=text_in_row(&h,"跟随系统",title).expect("时区默认跟随系统，下拉框与标题同行");
+    preview(&h,&mut raster,"timezone-system.png");
+    click(&mut h,&mut raster,combo.center());
+    frame(&mut h,&mut raster,vec![egui::Event::Text("伦敦".into())]);frame(&mut h,&mut raster,vec![]);
+    preview(&h,&mut raster,"timezone-search.png");
+    let london=text(&h,"伦敦 · 英国 · Europe/London").expect("搜索伦敦应列出伦敦");
+    click(&mut h,&mut raster,london.center());
+    assert_eq!(h.app.settings.clock_timezone,"Europe/London");
+    let selected=text_in_row(&h,"伦敦",title).expect("下拉框应显示所选城市").center();
+    preview(&h,&mut raster,"timezone-london.png");
+    click(&mut h,&mut raster,selected);
+    for _ in 0..10{frame(&mut h,&mut raster,vec![]);}
+    let combo=text_in_row(&h,"伦敦",text(&h,"时区").unwrap()).unwrap();
+    let system=h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()=="跟随系统"&&(0.0..50.0).contains(&(t.visual_bounding_rect().center().y-combo.center().y))=>Some(t.visual_bounding_rect().center()),_=>None}).expect("下拉列表第一项应是跟随系统");
+    click(&mut h,&mut raster,system);
+    assert_eq!(h.app.settings.clock_timezone,"");
 }
 
 #[test]

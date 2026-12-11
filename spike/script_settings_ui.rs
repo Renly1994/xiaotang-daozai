@@ -1,7 +1,8 @@
 use super::{egui, plugin_accent, plugin_switch, settings_control_row, settings_hint, Field, Values};
 use crate::{
     extras::{settings_segmented, time_stepper, SETTINGS_LABEL_W},
-    plugin_setting_catalog::{setting_color, timezone_cities, TimezoneCity, COLORS, ICONS},
+    plugin_setting_catalog::{setting_color, COLORS, ICONS},
+    timezones::{timezone_name, timezone_search},
 };
 use chrono::{Datelike, Local, Months, NaiveDate, Timelike};
 
@@ -311,41 +312,6 @@ fn timezone_picker(ui: &mut egui::Ui, key: &str, value: &mut String) {
         });
 }
 
-fn timezone_name(zone: &str) -> Option<&'static str> {
-    timezone_cities("").find(|city| city.zone.eq_ignore_ascii_case(zone)).map(|city| city.city)
-}
-
-fn timezone_search(ui: &mut egui::Ui, id: egui::Id, selected: &str) -> Option<&'static TimezoneCity> {
-    let initial = ui.data(|data| data.get_temp::<String>(id));
-    let first = initial.is_none();
-    let mut query = initial.unwrap_or_default();
-    let screen = ui.ctx().screen_rect();
-    let search = ui.add(egui::TextEdit::singleline(&mut query)
-        .hint_text("搜索城市、国家或时区")
-        .desired_width((screen.width() - 24.0).clamp(245.0, 350.0)));
-    if first { search.request_focus(); }
-    if first || search.changed() {
-        ui.data_mut(|data| data.insert_temp(id, query.clone()));
-    }
-    let matches: Vec<_> = timezone_cities(&query).collect();
-    if matches.is_empty() { ui.weak("没有符合条件的时区"); }
-    let row_height = ui.spacing().interact_size.y
-        .max(ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().button_padding.y * 2.0);
-    let mut choice = None;
-    egui::ScrollArea::vertical().id_salt(id).max_height((screen.height() * 0.62).clamp(202.0, 420.0))
-        .show_rows(ui, row_height, matches.len(), |ui, rows| {
-            for &city in &matches[rows] {
-                let label = format!("{} · {} · {}", city.city, city.region, city.zone);
-                if ui.add(egui::Button::new(&label).selected(selected == city.zone).frame(false).truncate())
-                    .on_hover_text(label).clicked() {
-                    choice = Some(city);
-                }
-            }
-        });
-    if choice.is_some() { ui.data_mut(|data| data.remove::<String>(id)); }
-    choice
-}
-
 fn multiline_text(ui: &mut egui::Ui, value: &mut String) -> bool {
     let id = ui.make_persistent_id("multiline");
     let submit = ui.memory(|memory| memory.has_focus(id))
@@ -606,7 +572,7 @@ mod tests {
     #[test]
     fn adding_a_city_preserves_the_selected_name_in_a_shared_timezone() {
         use crate::sdk_spike::local::management_test::{click, frame};
-        let city = timezone_cities("上海").find(|city| city.city == "上海").unwrap();
+        let city = crate::timezones::timezone_cities("上海").find(|city| city.city == "上海").unwrap();
         let label = format!("{} · {} · {}", city.city, city.region, city.zone);
         let field: Field = serde_json::from_value(serde_json::json!({
             "key":"cities","label":"城市","type":"list","default":"[]","maxItems":10,
