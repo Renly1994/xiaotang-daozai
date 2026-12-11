@@ -1414,7 +1414,7 @@ impl App {
             (ease("from", from), ease("to", to))
         });
         let note = match (hovered, focus) {
-            (Some(i), _) => format!("{} {}", programs[i].name, bytes(programs[i].memory)),
+            (Some(i), _) => format!("{} {}", programs[i].display_name(), bytes(programs[i].memory)),
             (None, _) if available_hover => crate::tr!("可用 {}", "{} available"; bytes(available)),
             (None, Some(i)) => format!("{} {}", parts[i].0, bytes(parts[i].1)),
             (None, None) => crate::tr!("可用 {}", "{} available"; bytes(available)),
