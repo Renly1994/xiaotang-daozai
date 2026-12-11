@@ -777,6 +777,31 @@ mod test_market {
             Some("unconfigured"),
         );
 
+        let selected = fixture.root.join("courses.ics");
+        fs::write(&selected, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")?;
+        host.set_source_grant(ID, Some(source_read::grant_file(&selected)?))?;
+        settle(&mut host, "2026-12-14");
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("ready"),
+        );
+
+        fs::remove_file(&selected)?;
+        host.next.remove(ID);
+        settle(&mut host, "2026-12-14");
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("offline"),
+        );
+
+        host.set_source_grant(ID, None)?;
+        settle(&mut host, "2026-12-14");
+        assert!(host.installed(ID)?.source_grant().is_none());
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("unconfigured"),
+        );
+
         manifest["permissions"] = json!({"source.read": "loopback"});
         assert!(Manifest::decode(&manifest.to_string()).is_err());
         manifest["permissions"] = json!({});
