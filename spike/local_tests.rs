@@ -664,7 +664,7 @@ mod test_market {
         let mut old = host.installed(ID)?;
         old.enabled = true;
         let setting = old.package.as_ref().unwrap().manifest.settings[0].key.clone();
-        old.values.insert(setting.clone(), json!("保留的课程"));
+        old.values.insert(setting.clone(), "保留的课程".to_owned());
         old.storage = json!({"saved": ["existing data"]});
         host.put(ID, old)?;
         let previous = fs::read(host.path(ID))?;
@@ -711,7 +711,7 @@ mod test_market {
         let restored = LocalPlugins::open(fixture.root.join("installed"));
         let record = restored.installed(ID)?;
         assert!(record.enabled);
-        assert_eq!(record.values[&setting], json!("保留的课程"));
+        assert_eq!(record.values[&setting], "保留的课程");
         assert_eq!(record.storage, json!({"saved": ["existing data"]}));
         assert_eq!(record.source_kind(), Some(SourceKind::File));
         assert!(record.source_grant().is_none());
