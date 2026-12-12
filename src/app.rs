@@ -2087,6 +2087,7 @@ impl App {
     }
 
     fn expand_page(&mut self) {
+        if self.page==TIME_ISLAND_PAGE && self.time_island.demo {self.time_island=Default::default();}
         self.open=true;
         self.tune_opening();
         self.w.target=PW;self.h.target=self.expanded_height();
@@ -3931,9 +3932,8 @@ impl App {
     /// 展开面板，让旁边的未读胶囊露出来。
     pub(crate) fn reveal_unread(&mut self){
         self.notice=None;
-        self.open=true; self.forced_open_until=self.t+4.0;
-        self.tune_opening();
-        self.w.target=PW;self.h.target=self.expanded_height();
+        self.expand_page();
+        self.forced_open_until=self.t+4.0;
     }
     fn notice_rect(&self,panel:Rect)->Option<Rect>{
         if !self.compact_notices(){return None;}

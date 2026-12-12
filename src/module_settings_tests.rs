@@ -37,6 +37,36 @@ fn time_island_settings_follow_page_order_and_toggle_independently() {
 }
 
 #[test]
+fn time_island_roam_starts_in_settings_and_returns_to_live_time() {
+    use crate::app::{TIME_ISLAND_PAGE, WEATHER_PAGE, CALENDAR_PAGE, TODO_PAGE};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings_tab=crate::extras::SETTINGS_TAB_TIME_ISLAND;
+    h.app.set_page_visible(TIME_ISLAND_PAGE,true);
+    for page in [WEATHER_PAGE,CALENDAR_PAGE,TODO_PAGE] {h.app.set_page_visible(page,false);}
+    h.ctx.set_embed_viewports(false);
+    h.app.open_settings();
+    for _ in 0..3 {draw_page_management(&mut h,vec![]);}
+    let title=page_management_text_rects(&h,"漫游时光岛").next().unwrap();
+    let start=page_management_text_rects(&h,"出发").next().unwrap();
+    assert!(start.left()>title.right());
+    click_page_management(&mut h,start.center());
+    assert!(!h.app.settings_open && h.app.open && h.app.time_island.demo);
+    assert_eq!(h.app.page(),TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    assert!(page_management_text_rects(&h,"17:00").next().is_some());
+    h.click_text("退出演示");
+    h.frame(vec![]);
+    assert!(!h.app.time_island.demo);
+    assert!(page_management_text_rects(&h,"09:41").next().is_some());
+    assert!([WEATHER_PAGE,CALENDAR_PAGE,TODO_PAGE].into_iter().all(|page|!h.app.module_on(page)));
+    h.click_text("看演示");
+    assert!(h.app.time_island.demo);
+    h.app.show_page(TIME_ISLAND_PAGE);
+    assert!(!h.app.time_island.demo);
+}
+
+#[test]
 fn time_island_shortcut_can_change_or_hide_without_enabling_a_page() {
     use crate::app::{FOCUS_PAGE, MUSIC_PAGE, TIME_ISLAND_PAGE, TODO_PAGE};
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
