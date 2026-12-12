@@ -25,6 +25,17 @@ internal sealed class DesktopWindows : IDisposable
     private readonly List<IntPtr> minimized = new List<IntPtr>();
     private readonly Dictionary<IntPtr, uint> minimizeTimes = new Dictionary<IntPtr, uint>();
     private readonly HashSet<IntPtr> visited = new HashSet<IntPtr>();
+    private enum WindowKind { Cover, Roof, Menu, FloatingMenu }
+    private struct WindowSnapshot
+    {
+        internal Rectangle Bounds, Frame;
+        internal WindowKind Kind;
+        internal bool AnimateMinimize;
+    }
+
+    private readonly Dictionary<IntPtr, WindowSnapshot> snapshots = new Dictionary<IntPtr, WindowSnapshot>();
+    private readonly HashSet<IntPtr> moved = new HashSet<IntPtr>();
+    private readonly HashSet<IntPtr> sampledMoves = new HashSet<IntPtr>();
     private readonly List<IntPtr> order = new List<IntPtr>();
     private readonly List<WindowCover> above = new List<WindowCover>();
     private readonly HashSet<IntPtr> aboveHandles = new HashSet<IntPtr>();
@@ -69,13 +80,19 @@ internal sealed class DesktopWindows : IDisposable
     private void OnWindowEvent(IntPtr hook, uint id, IntPtr window, int obj, int child, uint thread, uint time)
     {
         if (obj != 0 || child != 0) return;
+        if (id == 0x800b)
+        {
+            // 子窗口的位置变化不影响顶层遮挡；新出现的顶层窗口由结构事件或定期复查发现。
+            if (snapshots.ContainsKey(window)) moved.Add(window);
+            return;
+        }
         if (id == 0xA) moveWindow = window;
         if ((id == 0xB || id == 0x8001 || id == 0x8003) && window == moveWindow) moveWindow = IntPtr.Zero;
         if (id == 0x16 && known.ContainsKey(window)) minimizeTimes[window] = time;
         if (id == 0x17 || id == 0x8001) minimizeTimes.Remove(window);
         if (id == 0x14 || id == 0x15) switchUntil = Math.Max(switchUntil, sampleTime + .11);
         if (id == 3 || id == 0xA || id == 0xB || id == 0x20 || (id >= 0x14 && id <= 0x17)
-            || (id >= 0x8000 && id <= 0x8004) || id == 0x800b || id == 0x8017 || id == 0x8018)
+            || (id >= 0x8000 && id <= 0x8004) || id == 0x8017 || id == 0x8018)
             dirty = true;
     }
 
@@ -85,26 +102,36 @@ internal sealed class DesktopWindows : IDisposable
         sampleTime = now;
         UpdateSwitchSurface(now);
         if (moveWindow != IntPtr.Zero && !Native.IsWindow(moveWindow)) moveWindow = IntPtr.Zero;
+        bool rescan = dirty || Restacking || now >= nextSample;
+        // 个别应用自行移动窗口时没有位置事件，短时间继续跟踪已采样到位移的窗口。
+        if (now < moveUntil) moved.UnionWith(sampledMoves);
+        else sampledMoves.Clear();
         if (pickerVisible) dirty = true;
-        else if (dirty || Moving || Restacking || now >= nextSample)
+        else if (rescan || moveWindow != IntPtr.Zero || moved.Count != 0)
         {
-            dirty = false;
-            nextSample = now + .13;
-            visited.Clear();
-            order.Clear();
-            IntPtr hwnd = Native.GetTopWindow(IntPtr.Zero);
-            while (hwnd != IntPtr.Zero && visited.Count < 1024 && visited.Add(hwnd))
+            IntPtr hwnd = IntPtr.Zero;
+            if (rescan)
             {
-                order.Add(hwnd);
-                hwnd = Native.GetWindow(hwnd, 2);
-            }
-            // Z 序在枚举过程中发生变化时，重新取一份完整的系统窗口列表。
-            if (hwnd != IntPtr.Zero)
-            {
+                snapshots.Clear();
+                dirty = false;
+                nextSample = now + .13;
+                visited.Clear();
                 order.Clear();
-                Native.EnumWindows((handle, data) => { order.Add(handle); return true; }, IntPtr.Zero);
-                dirty = true;
+                hwnd = Native.GetTopWindow(IntPtr.Zero);
+                while (hwnd != IntPtr.Zero && visited.Count < 1024 && visited.Add(hwnd))
+                {
+                    order.Add(hwnd);
+                    hwnd = Native.GetWindow(hwnd, 2);
+                }
+                // Z 序在枚举过程中发生变化时，重新取一份完整的系统窗口列表。
+                if (hwnd != IntPtr.Zero)
+                {
+                    order.Clear();
+                    Native.EnumWindows((handle, data) => { order.Add(handle); return true; }, IntPtr.Zero);
+                    dirty = true;
+                }
             }
+            if (moveWindow != IntPtr.Zero) moved.Add(moveWindow);
             if (hwnd == IntPtr.Zero || order.Count > 0)
             {
                 Roofs.Clear();
@@ -113,12 +140,27 @@ internal sealed class DesktopWindows : IDisposable
                 FloatingMenus.Clear();
                 above.Clear();
                 aboveHandles.Clear();
-                foreach (var handle in order) Inspect(handle, now, layers, snow);
+                // 拖动时沿用最近一次 Z 序，只向系统查询位置发生变化的窗口。
+                foreach (var handle in order)
+                {
+                    WindowSnapshot snapshot;
+                    if (rescan || moved.Contains(handle))
+                    {
+                        if (!ReadWindow(handle, out snapshot))
+                        {
+                            snapshots.Remove(handle);
+                            continue;
+                        }
+                        snapshots[handle] = snapshot;
+                    }
+                    else if (!snapshots.TryGetValue(handle, out snapshot)) continue;
+                    Inspect(handle, snapshot, now, layers, snow);
+                }
                 stale.Clear();
                 minimized.Clear();
                 foreach (var entry in known)
                 {
-                    if (entry.Value.LastSeen == now) continue;
+                    if (entry.Value.LastSeen == now || (!rescan && !moved.Contains(entry.Key))) continue;
                     bool closed = !Native.IsWindow(entry.Key);
                     if (!closed && Native.IsIconic(entry.Key) && !entry.Value.Dumped)
                     {
@@ -155,6 +197,7 @@ internal sealed class DesktopWindows : IDisposable
                     known.Remove(key);
                 }
             }
+            moved.Clear();
         }
         CollapsingRoofs.Clear();
         foreach (var roof in known.Values)
@@ -206,21 +249,23 @@ internal sealed class DesktopWindows : IDisposable
         if (pickerVisible) switchUntil = now + .11;
     }
 
-    private void Inspect(IntPtr hwnd, double now, List<ScreenLayer> layers, Snowfall snow)
+    private bool ReadWindow(IntPtr hwnd, out WindowSnapshot snapshot)
     {
-        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return;
+        snapshot = new WindowSnapshot();
+        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
         uint owner;
         Native.GetWindowThreadProcessId(hwnd, out owner);
-        if (owner == process) return;
+        if (owner == process) return false;
         int cloak;
-        if (Native.GetDwmFlag(hwnd, 14, out cloak, 4) == 0 && cloak != 0) return;
+        if (Native.GetDwmFlag(hwnd, 14, out cloak, 4) == 0 && cloak != 0) return false;
         Native.Rect rect;
-        if (Native.GetDwmBounds(hwnd, 9, out rect, 16) != 0 && !Native.GetWindowRect(hwnd, out rect)) return;
+        if (Native.GetDwmBounds(hwnd, 9, out rect, 16) != 0 && !Native.GetWindowRect(hwnd, out rect)) return false;
         Rectangle bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-        if (bounds.Width < 8 || bounds.Height < 8) return;
+        if (bounds.Width < 8 || bounds.Height < 8) return false;
 
+        snapshot.Bounds = bounds;
         string name = ClassOf(hwnd);
-        if (name == "Progman" || name == "WorkerW" || IsSwitchHelper(name)) return;
+        if (name == "Progman" || name == "WorkerW" || IsSwitchHelper(name)) return false;
         long style = Native.GetWindowLongPtr(hwnd, -20).ToInt64();
         const long layered = 0x00080000L, transparent = 0x20L, toolAndNoActivate = 0x08000080L;
         if (name == "#32768" || name == "Xaml_WindowedPopupClass"
@@ -228,14 +273,33 @@ internal sealed class DesktopWindows : IDisposable
             || name.EndsWith("QWindowPopupSaveBits", StringComparison.Ordinal))
         {
             bool taskbarMenu = name == "Xaml_WindowedPopupClass" && HasTaskbarOwner(hwnd);
-            if ((style & 8) != 0 || taskbarMenu) FloatingMenus.Add(new WindowCover(hwnd, bounds));
+            snapshot.Kind = (style & 8) != 0 || taskbarMenu ? WindowKind.FloatingMenu : WindowKind.Menu;
+            return true;
+        }
+        if ((style & layered) != 0 && ((style & transparent) != 0 || (style & toolAndNoActivate) == toolAndNoActivate))
+            return false;
+        if (owner != islandProcess && (style & 0x08000080L) == 0 && bounds.Width >= 100 && bounds.Height >= 60
+            && name != "Shell_TrayWnd" && name != "Shell_SecondaryTrayWnd" && name != "#32768")
+        {
+            snapshot.Kind = WindowKind.Roof;
+            snapshot.AnimateMinimize = (Native.GetWindowLongPtr(hwnd, -16).ToInt64() & 0x00c40000L) != 0;
+            Native.Rect outer;
+            if (Native.GetWindowRect(hwnd, out outer))
+                snapshot.Frame = Rectangle.FromLTRB(outer.Left, outer.Top, outer.Right, outer.Bottom);
+        }
+        return true;
+    }
+
+    private void Inspect(IntPtr hwnd, WindowSnapshot snapshot, double now, List<ScreenLayer> layers, Snowfall snow)
+    {
+        Rectangle bounds = snapshot.Bounds;
+        if (snapshot.Kind == WindowKind.FloatingMenu || snapshot.Kind == WindowKind.Menu)
+        {
+            if (snapshot.Kind == WindowKind.FloatingMenu) FloatingMenus.Add(new WindowCover(hwnd, bounds));
             else MenuMasks.Add(bounds);
             return;
         }
-        if ((style & layered) != 0 && ((style & transparent) != 0 || (style & toolAndNoActivate) == toolAndNoActivate))
-            return;
-        if (owner != islandProcess && (style & 0x08000080L) == 0 && bounds.Width >= 100 && bounds.Height >= 60
-            && name != "Shell_TrayWnd" && name != "Shell_SecondaryTrayWnd" && name != "#32768")
+        if (snapshot.Kind == WindowKind.Roof)
         {
             ScreenLayer monitor = null;
             int overlap = 0;
@@ -253,20 +317,22 @@ internal sealed class DesktopWindows : IDisposable
                     known.Add(hwnd, roof = new WindowRoof(bounds, monitor.Scale, now, hwnd));
                     roof.RevealAfter(now);
                 }
-                Native.Rect outer;
-                if (Native.GetWindowRect(hwnd, out outer))
+                if (!snapshot.Frame.IsEmpty)
                 {
-                    var frame = Rectangle.FromLTRB(outer.Left, outer.Top, outer.Right, outer.Bottom);
-                    if (hwnd == moveWindow) bounds = roof.FollowFrame(bounds, frame);
-                    else roof.RememberFrame(bounds, frame);
+                    if (hwnd == moveWindow) bounds = roof.FollowFrame(bounds, snapshot.Frame);
+                    else roof.RememberFrame(bounds, snapshot.Frame);
                 }
                 roof.Exposed = bounds.Top > monitor.Bounds.Top + 2 * monitor.Scale && bounds.Top < monitor.WorkArea.Bottom;
-                roof.AnimateMinimize = (Native.GetWindowLongPtr(hwnd, -16).ToInt64() & 0x00c40000L) != 0;
+                roof.AnimateMinimize = snapshot.AnimateMinimize;
                 var work = monitor.WorkArea;
                 roof.MinimizeFloor = work.Bottom;
                 var strip = Rectangle.FromLTRB(bounds.Left, bounds.Top - (int)(22 * monitor.Scale), bounds.Right, bounds.Top + 2);
                 roof.SetCovers(above, aboveHandles, strip, now);
-                if (roof.Move(bounds, monitor.Scale, now, snow)) moveUntil = now + .15;
+                if (roof.Move(bounds, monitor.Scale, now, snow))
+                {
+                    moveUntil = now + .15;
+                    if (hwnd != moveWindow) sampledMoves.Add(hwnd);
+                }
                 Roofs.Add(roof);
             }
         }
@@ -306,7 +372,7 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
     private IntPtr menuAbove;
     private double fullscreenUntil;
     private double lastWindowDraw;
-    private int refreshRate;
+    private int refreshRate, highRateDivisor = 1;
     private FrameCadence cadence;
 
     internal ScreenLayer(Screen screen, float groundSnowDepth)
@@ -350,24 +416,35 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         else if (refreshRate == 0) refreshRate = 60;
     }
 
-    internal long FrameDeadline(long now, bool nativeRate)
+    internal long FrameDeadline(long now, bool highRate, double averageWork)
     {
-        double divisor = nativeRate ? 1 : Math.Ceiling(refreshRate / 30d);
-        return cadence.Deadline(now, refreshRate / divisor);
+        int lowRateDivisor = (int)Math.Ceiling(refreshRate / 30d);
+        if (!highRate) return cadence.Deadline(now, refreshRate / (double)lowRateDivisor);
+
+        // 帧耗时接近刷新周期时留出余量，负载明显回落再升帧。
+        double load = averageWork * refreshRate / Stopwatch.Frequency;
+        highRateDivisor = Math.Min(highRateDivisor, lowRateDivisor);
+        if (load > .92 * highRateDivisor)
+            highRateDivisor = Math.Min(lowRateDivisor, (int)Math.Ceiling(load / .9));
+        else if (highRateDivisor > 1 && load < .68 * (highRateDivisor - 1))
+            highRateDivisor = Math.Max(1, (int)Math.Ceiling(load / .68));
+        return cadence.Deadline(now, refreshRate / (double)highRateDivisor);
     }
 
     internal void CompleteFrame(long now) { cadence.Advance(now); }
 
     internal void UpdateDesktop(DesktopAttachment desktop)
     {
+        Native.Point position;
+        bool canAttach = desktop.TryGetPosition(Bounds, out position);
         if (desktopSnow != null)
         {
-            if (desktopSnow.Matches(desktop)) return;
+            if (canAttach && desktopSnow.Matches(desktop)) return;
             desktopSnow.Dispose();
             desktopSnow = null;
         }
-        if (desktop.Parent == IntPtr.Zero) return;
-        try { desktopSnow = new DesktopSnowLayer(desktop, Bounds); }
+        if (!canAttach) return;
+        try { desktopSnow = new DesktopSnowLayer(desktop, this, position); }
         catch (Win32Exception) { }
     }
 
@@ -380,7 +457,8 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         }
         // 桌面层挂载失败时，在覆盖层绘制飘雪，并沿窗口边界裁剪。
         bool includeDesktop = desktopSnow == null;
-        if (!includeDesktop && windows.Roofs.Count == 0 && windows.CollapsingRoofs.Count == 0 && !snow.HasWindowParticles())
+        if (!includeDesktop && windows.CollapsingRoofs.Count == 0 && !snow.HasWindowParticles(Bounds)
+            && !HasVisibleRoof(windows.Roofs))
         {
             HideWindowLayer();
             return;
@@ -402,6 +480,13 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
             visible = true;
             PlaceBelowMenu(menu);
         }
+    }
+
+    private bool HasVisibleRoof(List<WindowRoof> roofs)
+    {
+        foreach (var roof in roofs)
+            if (roof.MayDrawOn(this) && roof.Snow.HasVisibleSnow(roof.Compression)) return true;
+        return false;
     }
 
     private void PlaceBelowMenu(IntPtr menu)
@@ -479,6 +564,15 @@ internal static class Native
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct Blend { internal byte Operation, Flags, Opacity, Format; }
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct PaintStruct
+    {
+        internal IntPtr Dc;
+        internal int Erase;
+        internal Rect Area;
+        internal int Restore, Update;
+        private fixed byte reserved[32];
+    }
     // DEVMODEW 的显示设置只读取结构大小和当前刷新率。
     [StructLayout(LayoutKind.Explicit, Size = 220)]
     internal struct DisplayMode
@@ -503,13 +597,13 @@ internal static class Native
     [DllImport("user32.dll", EntryPoint = "EnumDisplaySettingsW", CharSet = CharSet.Unicode)]
     internal static extern bool EnumDisplaySettings(string device, int mode, ref DisplayMode settings);
     [DllImport("user32.dll", SetLastError = true)] internal static extern bool ScreenToClient(IntPtr window, ref Point position);
+    [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll", SetLastError = true)] internal static extern bool SetLayeredWindowAttributes(IntPtr window, uint key, byte alpha, uint flags);
-    [DllImport("user32.dll")] internal static extern bool InvalidateRect(IntPtr window, IntPtr rectangle, bool erase);
-    [DllImport("user32.dll")] internal static extern bool GetUpdateRect(IntPtr window, out Rect rectangle, bool erase);
-    [DllImport("user32.dll")] internal static extern bool ValidateRect(IntPtr window, IntPtr rectangle);
+    [DllImport("user32.dll")] internal static extern bool InvalidateRgn(IntPtr window, IntPtr region, bool erase);
+    [DllImport("user32.dll")] internal static extern IntPtr BeginPaint(IntPtr window, out PaintStruct paint);
+    [DllImport("user32.dll")] internal static extern bool EndPaint(IntPtr window, ref PaintStruct paint);
     [DllImport("user32.dll")] internal static extern bool UpdateWindow(IntPtr window);
-    [DllImport("user32.dll")] internal static extern IntPtr GetDC(IntPtr window);
-    [DllImport("user32.dll")] internal static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32.dll")] internal static extern IntPtr ExtCreateRegion(IntPtr transform, uint bytes, IntPtr region);
     [DllImport("gdi32.dll")] internal static extern bool BitBlt(IntPtr dest, int dx, int dy, int width, int height,
         IntPtr source, int sx, int sy, uint operation);
     [DllImport("gdi32.dll")] internal static extern bool GdiFlush();
