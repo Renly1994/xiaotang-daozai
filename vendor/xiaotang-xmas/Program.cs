@@ -542,6 +542,7 @@ internal sealed partial class SnowApplication : ApplicationContext
     private void UpdateDisplays()
     {
         Screen[] screens = Screen.AllScreens;
+        List<float> removedScales = null;
         for (int i = layers.Count - 1; i >= 0; --i)
         {
             ScreenLayer layer = layers[i];
@@ -554,6 +555,8 @@ internal sealed partial class SnowApplication : ApplicationContext
             }
             if (layer == playLayer) play.Cancel();
             if (layer == snow.Plow.Layer) StopSnowplow();
+            if (removedScales == null) removedScales = new List<float>();
+            removedScales.Add(layer.Scale);
             layer.Dispose();
             layers.RemoveAt(i);
         }
@@ -564,6 +567,8 @@ internal sealed partial class SnowApplication : ApplicationContext
             layers.Add(layer);
             snow.Seed(layer);
         }
+        if (removedScales != null)
+            foreach (float scale in removedScales) snow.ReleaseUnusedScale(scale, layers);
     }
 
     private double Elapsed(long timestamp)

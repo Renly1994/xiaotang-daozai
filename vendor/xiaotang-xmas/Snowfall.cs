@@ -104,6 +104,19 @@ internal sealed class Snowfall
         return set;
     }
 
+    internal void ReleaseUnusedScale(float scale, List<ScreenLayer> layers)
+    {
+        foreach (var layer in layers)
+            if (layer.Scale == scale) return;
+        SpriteSet set;
+        if (sprites.TryGetValue(scale, out set))
+        {
+            sprites.Remove(scale);
+            set.Dispose();
+        }
+        Scene.ReleaseGlows(scale);
+    }
+
     // ---------------- 生成 ----------------
 
     private bool startedGround;
@@ -423,9 +436,7 @@ internal sealed class Snowfall
             }
             else
             {
-                Sprite sprite = FlakeSprite(set, flake);
-                damage.Mark(Rectangle.Intersect(area, new Rectangle((int)flake.X - sprite.Half - 1,
-                    (int)flake.Y - sprite.Half - 1, sprite.Size + 2, sprite.Size + 2)));
+                damage.Mark(Rectangle.Intersect(area, SpriteBounds(set, flake)));
             }
         }
     }
@@ -440,13 +451,15 @@ internal sealed class Snowfall
             if (f.Kind == Kind.Chunk || f.Kind == Kind.Puff || !Visible(f, view, layer.WorkArea.Bottom)) continue;
             Sprite sprite = FlakeSprite(set, f);
             if (target == null) sprite.Draw(g, f.X, f.Y);
-            else sprite.DrawPixels(target.Pixels, view, f.X, f.Y);
+            else if (f.Y + sprite.Half + 1 >= target.Bounds.Top && f.Y - sprite.Half - 1 < target.Bounds.Bottom)
+                sprite.DrawPixels(target.Pixels, target.Bounds, f.X, f.Y);
         }
     }
 
     internal void DrawDesktopFragments(Graphics g, ScreenLayer layer, LayerPixels target = null)
     {
         Rectangle area = Rectangle.Intersect(layer.Bounds, layer.WorkArea);
+        if (target != null && !area.IntersectsWith(target.Bounds)) return;
         GraphicsState state = g.Save();
         g.SetClip(area, CombineMode.Intersect);
         bool pendingGraphics = Plow.Layer == layer;
@@ -469,19 +482,49 @@ internal sealed class Snowfall
                 {
                     if (pendingGraphics) g.Flush(FlushIntention.Sync);
                     pendingGraphics = false;
-                    sprite.DrawPixels(target.Pixels, layer.Bounds, flake.X, flake.Y, area);
+                    sprite.DrawPixels(target.Pixels, target.Bounds, flake.X, flake.Y, area);
                 }
             }
         }
         g.Restore(state);
     }
 
-    internal bool HasWindowParticles(Rectangle? view = null)
+    private static Rectangle SpriteBounds(SpriteSet set, Flake flake)
+    {
+        Sprite sprite = FlakeSprite(set, flake);
+        return new Rectangle((int)flake.X - sprite.Half - 1, (int)flake.Y - sprite.Half - 1,
+            sprite.Size + 2, sprite.Size + 2);
+    }
+
+    internal bool HasWindowParticles()
     {
         foreach (var flake in flakes)
-            if (!flake.DesktopChunk && (flake.Kind == Kind.Chunk || flake.Kind == Kind.Puff)
-                && (!view.HasValue || Visible(flake, view.Value, view.Value.Bottom))) return true;
+            if (!flake.DesktopChunk && (flake.Kind == Kind.Chunk || flake.Kind == Kind.Puff)) return true;
         return false;
+    }
+
+    internal Rectangle WindowBounds(ScreenLayer layer, List<WindowRoof> roofs, List<WindowRoof> collapsing)
+    {
+        Rectangle area = Rectangle.Empty;
+        foreach (var roof in roofs)
+            if (roof.MayDrawOn(layer) && roof.Snow.HasVisibleSnow(roof.Compression))
+                Include(ref area, layer.Bounds, WindowRoof.SnowStrip(roof.Bounds, roof.Snow.Scale));
+        foreach (var roof in collapsing)
+            Include(ref area, layer.Bounds, WindowRoof.SnowStrip(roof.Bounds, roof.Snow.Scale));
+        foreach (var flake in flakes)
+        {
+            if (flake.DesktopChunk || (flake.Kind != Kind.Chunk && flake.Kind != Kind.Puff)) continue;
+            if (Visible(flake, layer.Bounds, layer.Bounds.Bottom))
+                Include(ref area, layer.Bounds, SpriteBounds(Sprites(layer.Scale), flake));
+        }
+        return area;
+    }
+
+    private static void Include(ref Rectangle area, Rectangle screen, Rectangle item)
+    {
+        Rectangle part = Rectangle.Intersect(screen, item);
+        if (part.Width > 0 && part.Height > 0)
+            area = area.IsEmpty ? part : Rectangle.Union(area, part);
     }
 
     internal void Draw(Graphics g, ScreenLayer layer, List<WindowRoof> roofs, List<Rectangle> occluders,
@@ -537,7 +580,7 @@ internal sealed class Snowfall
             {
                 if (!flushed) g.Flush(FlushIntention.Sync);
                 flushed = true;
-                sprite.DrawPixels(target.Pixels, view, f.X, f.Y);
+                sprite.DrawPixels(target.Pixels, target.Bounds, f.X, f.Y);
             }
         }
         g.Restore(scene);

@@ -400,6 +400,10 @@ internal sealed class WindowRoof
     internal readonly SnowBank Snow;
     internal float Left { get { return Bounds.Left + 2 * Snow.Scale; } }
     internal float Edge { get { return Bounds.Top; } }
+    internal static Rectangle SnowStrip(Rectangle bounds, float scale)
+    {
+        return Rectangle.FromLTRB(bounds.Left, bounds.Top - (int)(22 * scale), bounds.Right, bounds.Top + 2);
+    }
     private double lastMove;
     private float vx, vy, credit, load;
 

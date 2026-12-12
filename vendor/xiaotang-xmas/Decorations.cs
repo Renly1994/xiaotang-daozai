@@ -69,6 +69,14 @@ internal sealed partial class Decorations
         return set;
     }
 
+    internal void ReleaseGlows(float scale)
+    {
+        Bitmap[,] set;
+        if (!glows.TryGetValue(scale, out set)) return;
+        glows.Remove(scale);
+        foreach (var image in set) image.Dispose();
+    }
+
     internal static Rectangle SceneryBounds(ScreenLayer layer)
     {
         // 底图只包含地面积雪、装饰和提示，顶部余量留给树上的提示框。

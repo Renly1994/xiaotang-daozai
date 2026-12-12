@@ -326,8 +326,7 @@ internal sealed class DesktopWindows : IDisposable
                 roof.AnimateMinimize = snapshot.AnimateMinimize;
                 var work = monitor.WorkArea;
                 roof.MinimizeFloor = work.Bottom;
-                var strip = Rectangle.FromLTRB(bounds.Left, bounds.Top - (int)(22 * monitor.Scale), bounds.Right, bounds.Top + 2);
-                roof.SetCovers(above, aboveHandles, strip, now);
+                roof.SetCovers(above, aboveHandles, WindowRoof.SnowStrip(bounds, monitor.Scale), now);
                 if (roof.Move(bounds, monitor.Scale, now, snow))
                 {
                     moveUntil = now + .15;
@@ -365,7 +364,9 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
     internal readonly bool Primary;
     internal float SpawnCredit;
     private readonly string device;
-    private readonly LayerPixels surface;
+    private LayerPixels surface;
+    private double shrinkAfter;
+    private DesktopAttachment desktop;
     private DesktopSnowLayer desktopSnow;
     private bool visible;
     private bool stableFullscreen;
@@ -392,15 +393,6 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         if (Scale < .5f) Scale = 1f;
         RefreshDisplayRate();
         Floor = new SnowBank(WorkArea.Width, Scale, false, groundSnowDepth, 0);
-        try
-        {
-            surface = new LayerPixels(Bounds);
-        }
-        catch
-        {
-            Dispose();
-            throw;
-        }
     }
 
     internal bool Matches(Screen screen)
@@ -433,32 +425,39 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
 
     internal void CompleteFrame(long now) { cadence.Advance(now); }
 
-    internal void UpdateDesktop(DesktopAttachment desktop)
+    internal void UpdateDesktop(DesktopAttachment attachment)
     {
+        desktop = attachment;
+        if (desktopSnow == null) return;
         Native.Point position;
-        bool canAttach = desktop.TryGetPosition(Bounds, out position);
-        if (desktopSnow != null)
-        {
-            if (canAttach && desktopSnow.Matches(desktop)) return;
-            desktopSnow.Dispose();
-            desktopSnow = null;
-        }
-        if (!canAttach) return;
-        try { desktopSnow = new DesktopSnowLayer(desktop, this, position); }
-        catch (Win32Exception) { }
+        if (desktop.TryGetPosition(Bounds, out position) && desktopSnow.Matches(desktop)) return;
+        desktopSnow.Dispose();
+        desktopSnow = null;
     }
 
     internal void Draw(Snowfall snow, DesktopWindows windows, bool fastWindowLayer, double now, bool interacting = false)
     {
-        if (desktopSnow != null && !desktopSnow.TryDraw(snow, this, interacting))
+        // 仅在屏幕实际显示落雪时挂载。失败时沿用覆盖层，下一次桌面检查后再尝试。
+        if (desktopSnow == null && desktop.Parent != IntPtr.Zero)
+        {
+            Native.Point position;
+            if (desktop.TryGetPosition(Bounds, out position))
+            {
+                try { desktopSnow = new DesktopSnowLayer(desktop, this, position); }
+                catch (Win32Exception) { }
+            }
+            if (desktopSnow == null) desktop = default(DesktopAttachment);
+        }
+        if (desktopSnow != null && !desktopSnow.TryDraw(snow, interacting))
         {
             desktopSnow.Dispose();
             desktopSnow = null;
+            desktop = default(DesktopAttachment);
         }
         // 桌面层挂载失败时，在覆盖层绘制飘雪，并沿窗口边界裁剪。
         bool includeDesktop = desktopSnow == null;
-        if (!includeDesktop && windows.CollapsingRoofs.Count == 0 && !snow.HasWindowParticles(Bounds)
-            && !HasVisibleRoof(windows.Roofs))
+        Rectangle area = includeDesktop ? Bounds : snow.WindowBounds(this, windows.Roofs, windows.CollapsingRoofs);
+        if (area.IsEmpty)
         {
             HideWindowLayer();
             return;
@@ -471,9 +470,10 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
             if (popup.Bounds.IntersectsWith(Bounds)) menu = popup.Handle;
         if (windows.SwitchSurface.Bounds.IntersectsWith(Bounds)) menu = windows.SwitchSurface.Handle;
         if (visible) PlaceBelowMenu(menu);
+        PrepareSurface(area, now);
         surface.Canvas.Clear(Color.Transparent);
         snow.Draw(surface.Canvas, this, windows.Roofs, windows.Occluders, windows.MenuMasks, windows.CollapsingRoofs, includeDesktop, surface);
-        if (!surface.Present(Handle, Bounds)) return;
+        if (!surface.Present(Handle)) return;
         if (!visible || !Native.IsWindowVisible(Handle))
         {
             Native.ShowWindow(Handle, 4);
@@ -482,11 +482,31 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         }
     }
 
-    private bool HasVisibleRoof(List<WindowRoof> roofs)
+    private void PrepareSurface(Rectangle area, double now)
     {
-        foreach (var roof in roofs)
-            if (roof.MayDrawOn(this) && roof.Snow.HasVisibleSnow(roof.Compression)) return true;
-        return false;
+        // 按档扩容，拖动时只平移画布。雪块散去后，持续空闲的空间再收回。
+        int width = Math.Min(Bounds.Width, (area.Width + 127) / 128 * 128);
+        int height = Math.Min(Bounds.Height, (area.Height + 127) / 128 * 128);
+        if (surface != null)
+        {
+            var old = surface.Bounds;
+            if (width * height > old.Width * old.Height / 2) shrinkAfter = now + 1;
+            if (now < shrinkAfter)
+            {
+                width = Math.Max(width, old.Width);
+                height = Math.Max(height, old.Height);
+            }
+        }
+        int x = Math.Min(area.Left, Bounds.Right - width);
+        int y = Math.Min(area.Top, Bounds.Bottom - height);
+        if (surface != null && surface.Bounds.Width == width && surface.Bounds.Height == height)
+        {
+            surface.MoveTo(x, y);
+            return;
+        }
+        if (surface != null) surface.Dispose();
+        surface = new LayerPixels(new Rectangle(x, y, width, height));
+        shrinkAfter = now + 1;
     }
 
     private void PlaceBelowMenu(IntPtr menu)
@@ -526,15 +546,23 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
 
     internal void Hide()
     {
-        if (desktopSnow != null) desktopSnow.Hide();
+        if (desktopSnow != null)
+        {
+            desktopSnow.Dispose();
+            desktopSnow = null;
+        }
         HideWindowLayer();
     }
 
     private void HideWindowLayer()
     {
-        if (!visible) return;
-        Native.ShowWindow(Handle, 0);
+        if (visible) Native.ShowWindow(Handle, 0);
         visible = false;
+        if (surface != null)
+        {
+            surface.Dispose();
+            surface = null;
+        }
     }
 
     protected override void WndProc(ref Message message)
@@ -600,6 +628,7 @@ internal static class Native
     [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll", SetLastError = true)] internal static extern bool SetLayeredWindowAttributes(IntPtr window, uint key, byte alpha, uint flags);
     [DllImport("user32.dll")] internal static extern bool InvalidateRgn(IntPtr window, IntPtr region, bool erase);
+    [DllImport("user32.dll")] internal static extern bool GetUpdateRect(IntPtr window, out Rect area, bool erase);
     [DllImport("user32.dll")] internal static extern IntPtr BeginPaint(IntPtr window, out PaintStruct paint);
     [DllImport("user32.dll")] internal static extern bool EndPaint(IntPtr window, ref PaintStruct paint);
     [DllImport("user32.dll")] internal static extern bool UpdateWindow(IntPtr window);
