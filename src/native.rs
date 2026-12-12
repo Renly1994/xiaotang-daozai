@@ -28,6 +28,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[path = "native_capture.rs"]
 mod capture;
 
+/// 岛仔窗口是否常驻整块画布。
+///
+/// 裁剪只省一点合成面积，代价是每次尺寸变化都要重建交换链，重建期间会露出一帧空白。
+/// 默认常驻；设 `DAOZAI_CROP=1` 可恢复按内容收紧外框的旧行为（便于 A/B 对比）。
+fn keep_full_canvas()->bool {
+    static KEEP:OnceLock<bool>=OnceLock::new();
+    *KEEP.get_or_init(||std::env::var_os("DAOZAI_CROP").is_none())
+}
+
 const SUBCLASS_ID: usize = 0x4E55_5341; // "DAOZAI"
 const ISLAND_HOTKEY_IDS: [i32; 2] = [0x4440, 0x4441];
 #[allow(dead_code)]
@@ -1308,7 +1317,11 @@ impl Window {
                         right:(to_px(tight.right()).ceil() as i32).min(frame.right).clamp(0,full.right),
                         bottom:(to_px(tight.bottom()).ceil() as i32).min(frame.bottom).clamp(0,full.bottom),
                     };
-                    let (target,delay)=self.crop.plan.target(current,if capture {full} else {tight},full,transitioning||capture,Instant::now());
+                    // 交互期间保持整块画布，不再按内容收紧外框。每次 `SetWindowPos` 改尺寸都会
+                    // 让交换链重建，合成器先交出一帧尚未绘制的空白面 —— 悬停展开和翻页时那道闪
+                    // 就是它。`tight` 只留作对照：设 `DAOZAI_CROP=1` 恢复旧的紧凑外框行为。
+                    let settled=if keep_full_canvas() || capture || expanded {full} else {tight};
+                    let (target,delay)=self.crop.plan.target(current,settled,full,transitioning||capture,Instant::now());
                     wait=delay;
                     target
                 } else {
