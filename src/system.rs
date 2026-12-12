@@ -16,7 +16,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
+    GetActiveWindow, GetKeyState, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL, VK_NUMLOCK,
+    VK_SCROLL,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Notifications::Management::{
@@ -1002,13 +1003,44 @@ pub fn pick_folder_for(title:&str) -> Result<Option<std::path::PathBuf>> {
     Ok(pick_items_for(title,FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)?.into_iter().next())
 }
 
+/// 解析系统文件/文件夹选择框的父窗口。
+/// 仅绑定当前进程内可见、未最小化的普通窗口（例如「岛仔设置」），避免切到别的应用再切回时
+/// 无主选择框被父窗口遮挡且界面假死；同时排除置顶浮层窗口（如主岛），避免选择框被强行置顶。
+unsafe fn dialog_owner_for(candidate: HWND, current_pid: u32) -> Option<HWND> {
+    if candidate.0.is_null() || !IsWindow(candidate).as_bool() {
+        return None;
+    }
+    let root = GetAncestor(candidate, GA_ROOTOWNER);
+    let owner = if !root.0.is_null() && IsWindow(root).as_bool() {
+        root
+    } else {
+        candidate
+    };
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(owner, Some(&mut pid));
+    if pid != current_pid || !IsWindowVisible(owner).as_bool() || IsIconic(owner).as_bool() {
+        return None;
+    }
+    let overlay_bits = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize;
+    if GetWindowLongPtrW(owner, GWL_EXSTYLE) & overlay_bits != 0 {
+        return None;
+    }
+    Some(owner)
+}
+
+unsafe fn dialog_owner_window() -> Option<HWND> {
+    let current_pid = GetCurrentProcessId();
+    dialog_owner_for(GetActiveWindow(), current_pid)
+        .or_else(|| dialog_owner_for(GetForegroundWindow(), current_pid))
+}
+
 fn pick_items_for(title:&str,options:windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS) -> Result<Vec<std::path::PathBuf>> {
     unsafe {
         use windows::Win32::UI::Shell::*;
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
         dialog.SetOptions(FOS_FORCEFILESYSTEM | options)?;
         dialog.SetTitle(&HSTRING::from(title))?;
-        if let Err(e) = dialog.Show(None) {
+        if let Err(e) = dialog.Show(dialog_owner_window().unwrap_or_default()) {
             if e.code().0 as u32 == 0x800704c7 {
                 return Ok(vec![]);
             }
@@ -1322,6 +1354,76 @@ mod tests {
             if initialized {
                 OleUninitialize();
             }
+        }
+    }
+
+    #[test]
+    fn dialog_owner_binds_normal_process_window_and_skips_overlays_or_hidden_windows() {
+        unsafe {
+            let pid = GetCurrentProcessId();
+            let normal = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_OVERLAPPEDWINDOW,
+                -10000,
+                -10000,
+                320,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let popup = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                -10000,
+                -10000,
+                160,
+                120,
+                normal,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let overlay = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                -10000,
+                -10000,
+                200,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(dialog_owner_for(HWND::default(), pid), None);
+            assert_eq!(dialog_owner_for(normal, pid), None, "隐藏窗口不应作为文件框父窗口");
+
+            let _ = ShowWindow(normal, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
+
+            assert_eq!(dialog_owner_for(normal, pid), Some(normal));
+            assert_eq!(dialog_owner_for(popup, pid), Some(normal), "弹窗应解析到所属普通主窗口");
+            assert_eq!(dialog_owner_for(normal, pid ^ 1), None, "非本进程窗口不应作为父窗口");
+            assert_eq!(dialog_owner_for(overlay, pid), None, "置顶浮层窗口不应作为文件框父窗口");
+
+            let _ = ShowWindow(normal, SW_SHOWMINNOACTIVE);
+            assert_eq!(dialog_owner_for(normal, pid), None, "最小化窗口不应作为文件框父窗口");
+
+            let _ = DestroyWindow(overlay);
+            let _ = DestroyWindow(normal);
         }
     }
 }
