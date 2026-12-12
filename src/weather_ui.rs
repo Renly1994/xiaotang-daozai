@@ -350,7 +350,7 @@ fn thermo_glyph(c: &Card, x: f32, y: f32, color: Color32) {
     c.seg((x, y - 2.5), (x, y + 2.0), 1.4, color);
 }
 
-fn wind_glyph(c: &Card, x: f32, y: f32, color: Color32) {
+pub(crate) fn wind_glyph(c: &Card, x: f32, y: f32, color: Color32) {
     c.seg((x - 6.0, y - 2.5), (x + 2.0, y - 2.5), 1.3, color);
     c.arc(x + 2.0, y - 4.5, 2.0, FRAC_PI_2, -PI, 1.3, color);
     c.seg((x - 6.0, y + 1.5), (x + 4.0, y + 1.5), 1.3, color);
@@ -358,7 +358,7 @@ fn wind_glyph(c: &Card, x: f32, y: f32, color: Color32) {
 }
 
 /// 日出图形：`rise` 让太阳从地平线后升起（0..1），只画地平线以上的部分。
-fn sunrise_glyph(c: &Card, x: f32, y: f32, rise: f32, color: Color32) {
+pub(crate) fn sunrise_glyph(c: &Card, x: f32, y: f32, rise: f32, color: Color32) {
     c.clipped(x - 8.0, y - 12.0, 16.0, 14.5).ring(x, y + 2.5 - 2.4 * rise, 4.2, 1.4, color);
     c.seg((x - 6.5, y + 2.5), (x + 6.5, y + 2.5), 1.3, color);
     for a in [-2.36_f32, -1.57, -0.79] { c.seg((x + a.cos() * 5.6, y + 2.5 + a.sin() * 5.6), (x + a.cos() * 7.2, y + 2.5 + a.sin() * 7.2), 1.1, color); }

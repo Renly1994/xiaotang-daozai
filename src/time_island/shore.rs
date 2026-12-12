@@ -245,6 +245,19 @@ pub(super) fn draw(c: &Card, s: Scene, t: f32, body: Backdrop, light: bool, cach
         c.fill(x - w / 2., y, w, h, h / 2., cloud);
         c.fill(x - w * 0.26, y - h * 0.9, w * 0.55, h * 1.2, h / 2., cloud);
     }
+    if s.thunder > 0.01 {
+        // 电光止于远山，留在灯塔和文字之间。
+        let bolt = sky_view.faded(s.thunder);
+        let path = [
+            (239., 13.), (228., 25.), (231., 28.), (217., 40.), (225., 38.),
+            (215., 52.), (218., 53.), (207., 74.),
+        ];
+        bolt.glow(232., 28., 31., paint::alpha(rgb(0xb6aaff), 0.63));
+        bolt.path(&path, 5., paint::alpha(rgb(0x9fbdff), 0.28));
+        bolt.path(&path, 1.6, rgb(0xf0f4ff));
+        bolt.path(&[(231., 28.), (245., 31.), (248., 39.), (256., 43.)], 1., rgb(0xcddfff));
+        bolt.path(&[(215., 52.), (206., 54.), (201., 61.)], 0.8, rgb(0xcddfff));
+    }
     for i in 0..2 {
         let mountains = if i == 0 {
             [
@@ -326,6 +339,28 @@ pub(super) fn draw(c: &Card, s: Scene, t: f32, body: Backdrop, light: bool, cach
             );
         }
     }
+    // 远雾遮山，近雾掠过塔脚。用移动的波峰带动厚薄变化，左侧文字下方保持通透。
+    let fog_bank = |height: f32, spread: f32, speed: f32| {
+        if s.fog <= 0.01 {
+            return;
+        }
+        let mist = paint::mix(rgb(0xf4fcff), rgb(0xb6c9eb), s.night);
+        ribbon(c, columns().map(|x| {
+            let phase = (x - t * speed) * 0.054 + height;
+            let roll = phase.sin();
+            let swell = (phase * 1.65 + t * 0.25).cos();
+            let y = height + 3.8 * roll + 1.7 * swell;
+            let h = spread * (1. + 0.22 * swell);
+            let a = s.fog * smoothstep(168., 224., x) * (0.42 + 0.22 * roll + 0.12 * swell);
+            (x, [
+                (y - h, Color32::TRANSPARENT),
+                (y, paint::alpha(mist, a)),
+                (y + h, Color32::TRANSPARENT),
+            ])
+        }));
+    };
+    fog_bank(47., 25., 10.);
+    fog_bank(66., 21., 15.);
     c.poly(
         &[(242., 87.), (276., 78.), (303., 65.), (right, 53.), (right, 88.)],
         ink,
@@ -389,6 +424,7 @@ pub(super) fn draw(c: &Card, s: Scene, t: f32, body: Backdrop, light: bool, cach
             c.fill(x + k, y - 6., 2.4, 4., 0., paint::mix(deep, SUN, lit));
         }
     }
+    fog_bank(81., 12., 21.);
     let flight = (t + 3.5) % 16.;
     let birds = clear * (1. - s.night) * smoothstep(0., 1., flight) * (1. - smoothstep(6., 7.5, flight));
     if birds > 0.01 {
@@ -522,7 +558,28 @@ fn companion(c: &Card, s: &Scene, t: f32) {
     }
     if s.snow > 0.01 {
         let c = &c.faded(s.snow);
-        c.fill(-19., -15., 37., 5., 2.5, Color32::WHITE);
+        // 雪沿两侧圆角垂下，左边堆得更厚，右边留一小簇垂雪。
+        let cap = [
+            (-20.5, -7.5, -6.7), (-20., -9.5, -6.1), (-19.2, -11., -6.),
+            (-18.3, -12.2, -6.6), (-17.4, -13.1, -8.2), (-16., -14., -9.3),
+            (-14., -14.7, -9.8), (-12., -14.9, -9.6), (-10., -15.4, -9.8),
+            (-8., -16.6, -10.5), (-6., -17.3, -10.7), (-4., -17.5, -10.4),
+            (-2., -17.2, -9.8), (0., -16.5, -9.6), (2., -15.9, -10.),
+            (4., -15.8, -10.7), (6., -16.2, -11.), (8., -16.6, -10.8),
+            (10., -16.5, -10.1), (11., -16.2, -9.2), (11.5, -16., -7.6),
+            (12.3, -15.7, -7.), (13., -15.4, -7.2), (13.7, -15., -8.6),
+            (14.5, -14.5, -9.2), (16., -13.7, -9.1), (17.5, -12.4, -8.3),
+            (18.8, -10.8, -7.9), (19.7, -9., -8.2),
+        ];
+        ribbon(c, cap.into_iter().map(|(x, top, bottom)| {
+            (x, [
+                (top - 0.45, Color32::TRANSPARENT),
+                (top + 0.35, Color32::WHITE),
+                (top + (bottom - top) * 0.72, Color32::WHITE),
+                (bottom, rgb(0xb8daf7)),
+                (bottom + 0.6, Color32::TRANSPARENT),
+            ])
+        }));
         c.circle(36., 7., 9., SNOW);
         c.circle(36., -5., 6., Color32::WHITE);
         c.circle(34., -6., 1., Color32::BLACK);

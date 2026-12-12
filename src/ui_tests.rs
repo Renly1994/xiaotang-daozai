@@ -245,6 +245,66 @@ fn time_island_uses_current_conditions_until_the_timeline_moves() {
 }
 
 #[test]
+fn time_island_weather_strip_previews_all_scenes_without_changing_real_data() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.click_text("看演示");
+    h.hover(H::local(180.,70.),0.2);
+    let has=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains(label)));
+    for (i,(clock,label)) in [
+        ("14:00","晴"),("14:30","晴间多云"),("15:00","阴"),("15:30","雾"),
+        ("16:00","毛毛雨"),("16:30","小雨"),("17:00","日落"),("18:00","阵雨"),
+        ("19:00","雷阵雨"),("19:30","夜间多云"),("20:00","大风"),("21:00","小雪"),("22:00","晴夜"),
+    ].into_iter().enumerate() {
+        h.click(H::local(53.5+i as f32*26.,235.));
+        h.frame(vec![]);
+        assert!(has(&h,clock) && has(&h,&format!("天气演示  ·  {label} ")),"{label}");
+        assert!(h.ctx.read_response(egui::Id::new(("card",true,"umbrella"))).is_none());
+    }
+    h.click(H::local(209.5,182.));
+    h.frame(vec![]);
+    assert!(has(&h,"天气演示  ·  阵雨"));
+    h.click_text("退出演示");
+    h.frame(vec![]);
+    assert!(has(&h,"09:41") && !has(&h,"天气演示"));
+    assert!(h.app.weather.snapshot.is_none() && h.app.todos.items.is_empty());
+}
+
+#[test]
+fn time_island_scrubs_and_hides_the_pointer_only_on_the_track() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.click_text("看演示");
+    let is_time=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label));
+    let button=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+    for y in [95.,155.,172.,192.,201.] {
+        let from=H::local(140.,y);
+        h.hover(from,0.1);
+        assert_ne!(h.cursor_icon,egui::CursorIcon::None,"y={y}");
+        h.frame(vec![button(from,true)]);
+        let to=H::local(285.,182.);
+        h.hover(to,0.1);
+        h.frame(vec![button(to,false)]);
+        assert!(is_time(&h,"17:00"),"y={y}");
+    }
+    let from=H::local(168.,182.);
+    h.hover(from,0.1);
+    assert_eq!(h.cursor_icon,egui::CursorIcon::None);
+    h.frame(vec![button(from,true)]);
+    h.hover(H::local(209.5,182.),0.1);
+    assert!(is_time(&h,"18:00"));
+    let off=H::local(330.,201.);
+    h.hover(off,0.1);
+    assert_ne!(h.cursor_icon,egui::CursorIcon::None);
+    h.frame(vec![button(off,false)]);
+    assert!(is_time(&h,"18:00"));
+}
+
+#[test]
 fn time_island_animates_only_when_open_and_visible() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
@@ -1727,6 +1787,7 @@ struct H {
     ctx: egui::Context,
     app: App,
     t: f64,
+    cursor_icon: egui::CursorIcon,
     cursor: Option<Pos2>,
     cmds:Vec<crate::app::Cmd>,
     region:Rect,
@@ -1765,7 +1826,7 @@ impl H {
         std::env::set_var("DAOZAI_DATA_DIR", &dir);
         let ctx = egui::Context::default();
         let app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 1e9 });
-        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,island_hotkey_pressed:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
+        Self { ctx, app, t: 0.0, cursor_icon:Default::default(),cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,island_hotkey_pressed:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
         self.frame_at_refresh(events, 60.0);
@@ -1821,6 +1882,7 @@ impl H {
                 repaint_after=frame.repaint_after;
             });
         });
+        self.cursor_icon=output.platform_output.cursor_icon;
         self.shapes=output.shapes;
         repaint_after
     }
@@ -10633,11 +10695,15 @@ fn time_island_gallery(){
     h.click(H::local(345.,55.));
     h.click(H::local(335.,182.));
     draw(&mut h,"time-snow");
+    h.app.settings.skin=Default::default();
+    h.app.settings.island_shape=Default::default();
+    for (i,name) in [(11,"snow-cap"),(3,"fog"),(8,"thunder"),(6,"sunset")] {
+        h.click(H::local(53.5+i as f32*26.,235.));
+        draw(&mut h,name);
+    }
     if let Some(dir)=std::env::var_os("DAOZAI_MOTION_PREVIEW_DIR") {
         let dir=std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        h.app.settings.skin=Default::default();
-        h.app.settings.island_shape=Default::default();
         h.click(H::local(168.,182.));
         for i in 0..76 {
             let x=match i { 0..=20=>168., 21..=36=>168.+(i-20) as f32*2.6, 37..=56=>209.5, 57..=67=>209.5+(i-56) as f32*14.6,_=>370. };

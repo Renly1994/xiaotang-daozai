@@ -3101,8 +3101,8 @@ impl App {
             }
         } else {self.wheel_delta=0.0;}
         let volume_dragging=self.music_volume_open && ctx.is_being_dragged(egui::Id::new(("card-drag",true,"m-volume-track")));
-        let time_dragging=self.page==TIME_ISLAND_PAGE && ["island-timeline","island-sky"].into_iter()
-            .any(|id|ctx.is_being_dragged(egui::Id::new(("card-drag",true,id))));
+        let time_dragging=self.page==TIME_ISLAND_PAGE
+            && ctx.is_being_dragged(egui::Id::new(("card-drag",true,"island-timeline")));
         if opening_area_hovered && !page_hover && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.hover_lock = true;
         }

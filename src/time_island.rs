@@ -1,5 +1,6 @@
 //! 时光岛按所选时刻合并日程、待办和已有的逐小时天气。
 mod agenda;
+mod demo;
 mod motion;
 mod shore;
 use crate::app::{App, Cmd, Env, CALENDAR_PAGE, FOCUS_PAGE, TODO_PAGE, WEATHER_PAGE};
@@ -23,7 +24,6 @@ pub(crate) struct State {
     pub(crate) backdrop: Option<Backdrop>,
     pub(crate) demo: bool,
     step: usize,
-    drag_origin: usize,
     list_page: Option<usize>,
     pub(crate) repaint_after: Option<std::time::Duration>,
     motion: motion::Motion,
@@ -61,17 +61,7 @@ fn clock_hours(now: i64, forecast: &[weather::Hour]) -> Vec<weather::Hour> {
 }
 
 fn example() -> [weather::Hour; 9] {
-    let codes = [0, 0, 1, 2, 80, 61, 3, 71, 0];
-    std::array::from_fn(|i| weather::Hour {
-        at: i as i64 * 3600,
-        hour: 14 + i as u32,
-        temp: Some([24., 24., 23., 21., 19., 16., 9., 1., 0.][i]),
-        code: Some(codes[i]),
-        day: i < 4,
-        wind_scale: Some(if i == 6 { 6 } else { 2 }),
-        rain: Some([0, 0, 10, 20, 80, 65, 20, 90, 0][i]),
-        ..Default::default()
-    })
+    std::array::from_fn(|i| demo::hour(4 * i))
 }
 
 fn at_step(hours: &[weather::Hour], step: usize) -> (&weather::Hour, u32) {
@@ -88,28 +78,11 @@ fn local_time(at: i64) -> DateTime<Local> {
     Local.timestamp_opt(at, 0).single().unwrap_or_else(Local::now)
 }
 
-// 光标中心就是落点，拖动时两翼收拢。只在岛内的有效拖动区域接管系统指针。
-fn scrub_cursor(c: &Card, track: &egui::Response, sky: &egui::Response, night: f32) {
-    let held = track.is_pointer_button_down_on() || sky.is_pointer_button_down_on();
-    if !c.live || !(held || track.hovered() || sky.hovered()) {
-        return;
-    }
-    let Some(pos) = c.ui.input(|i| i.pointer.hover_pos()) else {
-        return;
-    };
-    if !c.painter.clip_rect().shrink(8. * c.s).contains(pos) {
-        return;
-    }
-    if !held
-        && c.ui
-            .ctx()
-            .output(|o| o.cursor_icon == egui::CursorIcon::PointingHand)
-    {
-        return;
-    }
+// 指针离开刻度带时恢复系统样式，按住鼠标也不例外。
+fn scrub_cursor(c: &Card, pos: egui::Pos2, held: bool, night: f32) {
     c.ui.ctx().set_cursor_icon(egui::CursorIcon::None);
     let p = c.to_local(pos);
-    let c = &c.shifted(p.x, p.y);
+    let c = &c.shifted(p.x, Y);
     let radius = if held { 12. } else { 15. };
     let tint = paint::mix(SUN_LIGHT, MOON, night);
     c.fill(
@@ -188,30 +161,25 @@ impl App {
         let mut jump = None;
 
         let max = (hours.len() - 1) * 4;
-        let margin = crate::app::STATUS_BODY_MARGIN;
-        let width = crate::app::PW - 2. * margin;
-        let drag = c.hit_drag(margin, 162., width, 51., "island-timeline");
-        let scene = c.hit_drag(margin, 62., width, 99., "island-sky");
-        if scene.drag_started() {
-            state.drag_origin = state.step;
-        }
-        let target = if drag.is_pointer_button_down_on() || drag.clicked() {
-            drag.interact_pointer_pos()
-                .map(|p| (c.to_local(p).x - LEFT) / SPAN * max as f32)
-        } else if scene.dragged() {
-            c.ui.input(|i| i.pointer.press_origin())
-                .zip(scene.interact_pointer_pos())
-                .map(|(start, end)| state.drag_origin as f32 + (end.x - start.x) * max as f32 / (c.s * SPAN))
-        } else {
-            None
-        };
-        let next = target.map_or(state.step, |t| t.round() as usize).min(max);
+        let drag = c.hit_drag(LEFT - 4., Y - 7., SPAN + 8., 14., "island-timeline");
+        let (pointer, origin) = c.ui.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin()));
+        let held = drag.is_pointer_button_down_on() && origin.is_some_and(|pos| drag.rect.contains(pos));
+        let on_track = pointer.filter(|&pos| {
+            visible && c.live && drag.rect.contains(pos) && (drag.hovered() || held || drag.clicked())
+        });
+        let next = on_track
+            .filter(|_| held || drag.clicked())
+            .map_or(state.step, |pos| {
+                (((c.to_local(pos).x - LEFT) / SPAN * max as f32).round() as usize).min(max)
+            });
         if state.step != next {
             state.failed = false;
             state.step = next;
         }
         let step = state.step;
         let (hour, min) = at_step(hours, step);
+        let sample = demo.then(|| demo::hour(step));
+        let hour = sample.as_ref().unwrap_or(hour);
         let min = if !demo && hour.at <= now && now < hour.at + 3600 {
             min.max(((now - hour.at) / 60) as u32)
         } else {
@@ -280,7 +248,7 @@ impl App {
         }
 
         let city = if demo {
-            crate::tr!("时光岛  ·  演示", "Time Isle  ·  Demo").into()
+            demo::title(step)
         } else if let Some(s) = available.filter(|_| !forecast.is_empty() || current.is_some()) {
             format!(
                 "{}  ·  {}",
@@ -442,47 +410,42 @@ impl App {
             );
         }
         let reminder = wet && !demo && tasks && at - 600 > now + 59;
-        let on_umbrella = reminder
-            && c.ui.input(|i| {
-                i.pointer
-                    .hover_pos()
-                    .is_some_and(|p| c.rect(242., 83., 76., 84.).contains(p))
-            });
-        if visible && !on_umbrella && state.list_page.is_none() {
-            scrub_cursor(c, &drag, &scene, view.night);
+        if let Some(pos) = on_track {
+            scrub_cursor(c, pos, held, view.night);
         }
         crate::skin_paint::tone_since(c.ui.ctx(), c.painter.layer_id(), from, |color, _| color);
-        let pending = agenda.pending;
-        let gap = match plan {
-            Some(p) if p.start <= at => {
-                if p.end.is_some_and(|end| end > at) {
-                    crate::tr!("日程进行中", "In progress").into()
-                } else {
-                    crate::tr!("正好到点", "Due now").into()
-                }
-            }
-            Some(p) => {
-                let minutes = (p.start - at + 59) / 60;
-                if minutes >= 60 {
-                    crate::tr!("离下一项还有 {} 小时 {} 分","Next in {} h {} min";minutes/60, minutes%60)
-                } else {
-                    crate::tr!("离下一项还有 {minutes} 分钟","Next in {minutes} min";)
-                }
-            }
-            None => crate::tr!("左右拖动，预览接下来的时光", "Drag to explore the day").into(),
-        };
-        c.centered_text(28., 235., &gap, 11.5, W::Semibold, theme::WHITE, H::Left);
         if demo {
-            c.centered_text(
-                390.,
-                235.,
-                crate::tr!("演示安排", "Sample plans"),
-                11.,
-                W::Regular,
-                theme::GRAY,
-                H::Right,
-            );
+            demo::strip(c, &mut state.step);
         } else {
+            let pending = agenda.pending;
+            let gap = match plan {
+                Some(p) if p.start <= at => {
+                    if p.end.is_some_and(|end| end > at) {
+                        crate::tr!("日程进行中", "In progress").into()
+                    } else {
+                        crate::tr!("正好到点", "Due now").into()
+                    }
+                }
+                Some(p) => {
+                    let minutes = (p.start - at + 59) / 60;
+                    if minutes >= 60 {
+                        crate::tr!("离下一项还有 {} 小时 {} 分","Next in {} h {} min";minutes/60, minutes%60)
+                    } else {
+                        crate::tr!("离下一项还有 {minutes} 分钟","Next in {minutes} min";)
+                    }
+                }
+                None => crate::tr!("拖动时间轴，预览接下来的时光", "Drag the timeline to explore").into(),
+            };
+            c.centered_text(
+                28.,
+                235.,
+                &c.fit(&gap, 11.5, W::Semibold, 200.),
+                11.5,
+                W::Semibold,
+                theme::WHITE,
+                H::Left,
+            );
+
             let shortcut = self
                 .settings
                 .time_island_shortcut
