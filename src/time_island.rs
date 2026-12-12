@@ -7,6 +7,7 @@ use crate::weather::{self, Kind};
 use crate::weather_ui::{temp_text, weather_now, MOON, RAIN, SNOW, SUN, SUN_LIGHT};
 use chrono::{DateTime, Local, TimeZone, Timelike};
 use eframe::egui::{self, Color32};
+pub(crate) use shore::Backdrop;
 use std::f32::consts::{PI, TAU};
 
 pub(crate) const HEIGHT: f32 = 268.;
@@ -16,6 +17,7 @@ const Y: f32 = 182.;
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) backdrop: Option<Backdrop>,
     pub(crate) demo: bool,
     step: usize,
     drag_origin: usize,
@@ -302,7 +304,24 @@ impl App {
             kind,
             elapsed,
         };
-        shore::draw(&c.shifted(24., 36.), scene);
+        let Some(backdrop) = state.backdrop.take() else {
+            return;
+        };
+        let light = backdrop
+            .palette
+            .as_ref()
+            .is_some_and(crate::skin_paint::light_paper);
+        let fg = if light {
+            Color32::from_rgb(43, 37, 54)
+        } else {
+            theme::WHITE
+        };
+        let accent = if light {
+            Color32::from_rgb(147, 76, 21)
+        } else {
+            SUN
+        };
+        shore::draw(&c.shifted(24., 36.), scene, backdrop, light);
 
         let city = if demo {
             crate::tr!("时光岛  ·  演示", "Time Isle  ·  Demo").into()
@@ -325,11 +344,11 @@ impl App {
             &c.fit(&city, 10.5, W::Semibold, 162.),
             10.5,
             W::Semibold,
-            Color32::from_gray(235),
+            paint::alpha(fg, 0.88),
             H::Left,
         );
         let time = format!("{:02}:{min:02}", hour.hour);
-        let width = c.text(40., 91., &time, 30., W::Bold, theme::WHITE, H::Left);
+        let width = c.text(40., 91., &time, 30., W::Bold, fg, H::Left);
         if hour.hour < hours[0].hour && !demo {
             c.text(
                 47. + width,
@@ -337,7 +356,7 @@ impl App {
                 crate::tr!("明天", "Tomorrow"),
                 10.,
                 W::Semibold,
-                theme::WHITE,
+                fg,
                 H::Left,
             );
         }
@@ -361,7 +380,7 @@ impl App {
             &c.fit(&text, 11., W::Semibold, 176.),
             11.,
             W::Semibold,
-            theme::WHITE,
+            fg,
             H::Left,
         );
         let plan = agenda
@@ -388,9 +407,20 @@ impl App {
         }
         let visible = c.fit(&hint, 10.5, W::Semibold, 156.);
         let w = c.text_w(&visible, 10.5, W::Semibold) + 22.;
-        c.fill(40., 122., w, 22., 11., Color32::from_black_alpha(100));
-        c.circle(49., 133., 2., SUN);
-        c.centered_text(56., 133., &visible, 10.5, W::Semibold, theme::WHITE, H::Left);
+        c.fill(
+            40.,
+            122.,
+            w,
+            22.,
+            11.,
+            if light {
+                Color32::from_white_alpha(165)
+            } else {
+                Color32::from_black_alpha(100)
+            },
+        );
+        c.circle(49., 133., 2., accent);
+        c.centered_text(56., 133., &visible, 10.5, W::Semibold, fg, H::Left);
 
         if !demo && (plan.is_some() || agenda.untimed.is_some()) {
             if c.hit(40., 122., w, 22., "island-agenda")
@@ -412,7 +442,15 @@ impl App {
                     x,
                     Y - 10.,
                     2.,
-                    if plan.page == TODO_PAGE { theme::CYAN } else { SUN },
+                    if plan.page == TODO_PAGE {
+                        if light {
+                            Color32::from_rgb(19, 106, 146)
+                        } else {
+                            theme::CYAN
+                        }
+                    } else {
+                        accent
+                    },
                 );
                 last = x;
             }
@@ -425,7 +463,7 @@ impl App {
                 (x, Y - r),
                 (x, Y + r),
                 1.,
-                Color32::from_white_alpha(if major { 190 } else { 85 }),
+                paint::alpha(fg, if major { 0.76 } else { 0.35 }),
             );
             if major && (i == max || (i % 8 == 0 && max - i >= 6)) {
                 let label = if i == 0 && !demo && (hours[0].at..hours[0].at + 3600).contains(&now) {
@@ -439,14 +477,20 @@ impl App {
                     &label,
                     9.5,
                     W::Regular,
-                    Color32::from_gray(231),
+                    paint::alpha(fg, 0.90),
                     H::Center,
                 );
             }
         }
         let x = LEFT + step as f32 * SPAN / max.max(1) as f32;
-        let tint = if night { RAIN } else { SUN_LIGHT };
-        c.seg((LEFT, Y), (LEFT + SPAN, Y), 1.2, Color32::from_white_alpha(70));
+        let tint = if light {
+            accent
+        } else if night {
+            RAIN
+        } else {
+            SUN_LIGHT
+        };
+        c.seg((LEFT, Y), (LEFT + SPAN, Y), 1.2, paint::alpha(fg, 0.30));
         if step > 0 {
             c.seg((LEFT, Y), (x, Y), 1.5, tint)
         }
@@ -459,7 +503,11 @@ impl App {
             61.,
             19.,
             9.5,
-            Color32::from_black_alpha(if switch.hovered() { 185 } else { 115 }),
+            if light {
+                Color32::from_white_alpha(if switch.hovered() { 225 } else { 156 })
+            } else {
+                Color32::from_black_alpha(if switch.hovered() { 185 } else { 115 })
+            },
         );
         c.centered_text(
             349.5,
@@ -471,7 +519,7 @@ impl App {
             },
             10.,
             W::Semibold,
-            theme::WHITE,
+            fg,
             H::Center,
         );
 

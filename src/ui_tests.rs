@@ -261,10 +261,12 @@ fn time_island_works_with_weather_off_and_links_to_focus() {
         assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label)),"{label}");
     }
     assert!(!h.app.weather.loading);
-    let full_width=h.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Mesh(m)
-        if m.vertices.len()==6 && (m.vertices[1].pos.x-m.vertices[0].pos.x-crate::app::PW).abs()<0.5
-        && m.vertices.iter().any(|v|v.color==egui::Color32::TRANSPARENT))).count();
-    assert!(full_width>=2,"天空和时间轴应铺满岛体并渐隐到当前皮肤");
+    let fills_body=h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Mesh(m)
+        if m.vertices.len()>100 && m.vertices.iter().all(|v|v.color.a()>100)
+        && s.shape.visual_bounding_rect().width()>=crate::app::PW-1.
+        && s.shape.visual_bounding_rect().height()>=crate::time_island::HEIGHT-1.
+        && m.vertices.iter().any(|v|v.color!=m.vertices[0].color)));
+    assert!(fills_body,"一整片风景应延续至标题和操作区的外缘");
     h.click_text("去专注");
     assert_eq!(h.app.page,crate::app::FOCUS_PAGE);
     assert!(!h.app.pomo.running);
@@ -10487,8 +10489,16 @@ fn time_island_gallery(){
         h.click(H::local(x,182.));
         draw(&mut h,name);
     }
-    h.app.settings.skin=crate::model::Skin::Cream;
-    draw(&mut h,"time-cream");
+    use crate::model::Skin;
+    for (skin,name) in [(Skin::Cream,"time-cream"),(Skin::GlassLight,"time-light"),(Skin::GlassDark,"time-dark"),(Skin::DeepSea,"time-deep"),(Skin::Fluid,"time-fluid"),(Skin::GlassLens,"time-lens"),(Skin::StarRain,"time-stars")] {
+        h.app.settings.skin=skin;
+        draw(&mut h,name);
+    }
+    h.app.settings.skin=Skin::Cream;
+    h.click(H::local(286.,182.));
+    draw(&mut h,"time-cream-dusk");
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    draw(&mut h,"time-pill");
 }
 
 #[test]

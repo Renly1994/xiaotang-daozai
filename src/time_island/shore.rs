@@ -15,22 +15,87 @@ fn rgb(n: u32) -> Color32 {
     Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
 }
 
-// 相邻色带共用一排顶点，透明端露出当前皮肤。
-fn bands(c: &Card, left: f32, right: f32, stops: &[(f32, Color32)]) {
+pub(crate) struct Backdrop {
+    pub slot: egui::layers::ShapeIdx,
+    pub rect: egui::Rect,
+    pub dock: crate::model::Dock,
+    pub radius: f32,
+    pub shoulder: Option<(f32, f32)>,
+    pub palette: Option<crate::skin_paint::Palette>,
+    pub translucent: bool,
+}
+
+// 天空和水色共用岛体轮廓。仅在长直边之间补点，整片底色只提交一个网格。
+impl Backdrop {
+    fn paint(&self, c: &Card, shade: impl Fn(f32, f32) -> Color32) {
+        use crate::shape;
+        let dock = if self.shoulder.is_some() {
+            self.dock
+        } else {
+            crate::model::Dock::Top
+        };
+        let (map, rect) = shape::EdgeMap::of(self.rect, dock);
+        let (flare, h) = self.shoulder.unwrap_or_default();
+        let mut rows = shape::sections(rect, flare, h, self.radius);
+        if self.shoulder.is_none() {
+            rows.retain(|r| r.0 >= rect.bottom() - self.radius);
+            let top = rows
+                .iter()
+                .rev()
+                .map(|&(y, l, r)| (2. * rect.center().y - y, l, r))
+                .collect::<Vec<_>>();
+            rows.splice(0..0, top);
+        }
+        let mut mesh = egui::Mesh::default();
+        let cols = if dock.is_side() { 19 } else { 12 };
+        let mut row = |y: f32, l: f32, r: f32| {
+            for i in 0..=cols {
+                let p = map.apply(egui::pos2(l + (r - l) * i as f32 / cols as f32, y));
+                let local = c.to_local(p);
+                let n = mesh.vertices.len() as u32;
+                mesh.colored_vertex(p, shade(local.x, local.y));
+                if i > 0 && n > cols {
+                    mesh.add_triangle(n - cols - 2, n - cols - 1, n);
+                    mesh.add_triangle(n - cols - 2, n, n - 1);
+                }
+            }
+        };
+        for pair in rows.windows(2) {
+            let (ya, la, ra) = pair[0];
+            let (yb, lb, rb) = pair[1];
+            let steps = ((yb - ya) / 14.).ceil().max(1.) as u32;
+            for j in 0..steps {
+                let t = j as f32 / steps as f32;
+                row(ya + (yb - ya) * t, la + (lb - la) * t, ra + (rb - ra) * t);
+            }
+        }
+        let &(y, l, r) = rows.last().unwrap();
+        row(y, l, r);
+        let mut painter = c.ui.painter().clone();
+        painter.multiply_opacity(c.painter.opacity());
+        painter.set(self.slot, egui::Shape::mesh(mesh));
+    }
+}
+
+// 沿横向连接山脊、海岸等不规则曲线，让前景在纵向自然过渡。
+fn ribbon<const N: usize>(c: &Card, cols: impl Iterator<Item = (f32, [(f32, Color32); N])>) {
     let mut mesh = egui::Mesh::default();
-    for &(y, color) in stops {
-        let n = mesh.vertices.len() as u32;
-        mesh.colored_vertex(c.pos(left, y), color);
-        mesh.colored_vertex(c.pos(right, y), color);
-        if n > 0 {
-            mesh.add_triangle(n - 2, n - 1, n);
-            mesh.add_triangle(n, n - 1, n + 1);
+    for (x, points) in cols {
+        for (i, (y, color)) in points.into_iter().enumerate() {
+            let n = mesh.vertices.len() as u32;
+            mesh.colored_vertex(c.pos(x, y), color);
+            if i > 0 && n > N as u32 {
+                let prev = n - N as u32;
+                mesh.add_triangle(prev - 1, n - 1, n);
+                mesh.add_triangle(prev - 1, n, prev);
+            }
         }
     }
     c.painter.add(egui::Shape::mesh(mesh));
 }
 
-pub(super) fn draw(c: &Card, s: Scene) {
+pub(super) fn draw(c: &Card, s: Scene, body: Backdrop, light: bool) {
+    use crate::anim::smoothstep;
     let dusk = ((s.daylight - 0.5).abs() * 4. - 0.58).clamp(0., 1.);
     let overcast = s.wet || s.snow || s.kind == Kind::Fog;
     let palette = if overcast {
@@ -48,35 +113,54 @@ pub(super) fn draw(c: &Card, s: Scene) {
             if overcast || s.night { 0. } else { dusk },
         )
     });
-    let base = paint::mix(rgb(0x0c1020), deep, 0.23);
+    let paper = body.palette.map_or(rgb(0x050917), |p| {
+        Color32::from_rgb(p.paper[0], p.paper[1], p.paper[2])
+    });
+    let ground = if light {
+        paint::mix(paper, haze, 0.15)
+    } else {
+        paint::mix(paper, ink, 0.43)
+    };
+    let top = if light {
+        paint::mix(paper, sky, 0.15)
+    } else {
+        paint::mix(ground, sky, 0.3)
+    };
+    let lower = if light {
+        paint::mix(paper, surf, 0.3)
+    } else {
+        paint::mix(ground, deep, 0.52)
+    };
+    let visibility = |x| 0.045 + 0.955 * smoothstep(81., 204., x);
+    let high = paint::mix(top, sky, if light { 0.5 } else { 0.88 });
+    body.paint(c, |x, y| {
+        let focus = visibility(x);
+        let sky_t = smoothstep(-32., 82., y);
+        let sunset = paint::mix(high, haze, sky_t * sky_t);
+        let shore = paint::mix(lower, ground, smoothstep(119., 236., y + (x - 172.) * 0.09));
+        let land = smoothstep(69., 129., y + 0.00065 * (x - 205.) * (x - 205.));
+        let near = paint::mix(top, shore, smoothstep(-34., 140., y));
+        let far = paint::mix(sunset, shore, land);
+        let open = smoothstep(-41., 34., y) * (0.15 + 0.85 * focus);
+        let tint = paint::mix(near, far, open);
+        let strength = if body.translucent {
+            0.46 + 0.51 * open * (1. - smoothstep(90., 205., y))
+        } else {
+            0.96
+        };
+        paint::alpha(tint, strength)
+    });
+    // 岛体上、下圆角只由底层网格绘制。其余物件落在中间的直边区域。
     let clip = c.painter.clip_rect();
     let (tl, br) = (c.to_local(clip.min), c.to_local(clip.max));
-    // 切页及收起时，正文会先于岛体到达目标高度，保留动态圆角的空间。
-    let inset = (crate::app::RAD - (br.y - 192.).min(-3. - tl.y)).clamp(0., crate::app::RAD);
-    let left = tl.x + inset;
-    let right = br.x - inset;
-    if right <= left {
+    let left = tl.x;
+    let right = br.x;
+    let y0 = (tl.y + body.radius).max(-4.);
+    let y1 = (br.y - body.radius).min(194.);
+    if y1 <= y0 {
         return;
     }
-    let body = c.clipped(left, -3., right - left, 195.);
-    let c = &body;
-    bands(
-        c,
-        left,
-        right,
-        &[
-            (-3., Color32::TRANSPARENT),
-            (17., paint::mix(sky, haze, 0.16)),
-            (80., paint::mix(sky, haze, 0.86)),
-        ],
-    );
-    bands(
-        c,
-        left,
-        right,
-        &[(131., base), (166., base), (192., Color32::TRANSPARENT)],
-    );
-    let view = c.clipped(left, 0., right - left, 132.);
+    let view = c.clipped(left, y0, right - left, y1 - y0);
     let c = &view;
     let mut seed = 7303u32;
     let mut random = || {
@@ -107,22 +191,22 @@ pub(super) fn draw(c: &Card, s: Scene) {
     }
     if !overcast {
         let color = if s.night { MOON } else { rgb(0xfff7c8) };
-        let sun = c.clipped(4., 0., 363., 80.);
+        let sun = c.clipped(4., -3., 363., 83.);
         sun.glow(
             x,
             y,
-            if s.night { 29. } else { 57. },
+            if s.night { 29. } else { 57_f32.min(y + 2.) },
             paint::alpha(if s.night { color } else { rgb(0xffac42) }, 0.65),
         );
         c.circle(x, y, if s.night { 8. } else { 10. }, color);
     }
     for _ in 0..if overcast { 13 } else { 7 } {
-        let (x, y) = (50. + random() * 263., 12. + random() * 43.);
+        let (x, y) = (153. + random() * 192., 8. + random() * 43.);
         let w = 21. + random() * 34.;
         let h = if overcast { 6. } else { 2.4 };
         let cloud = paint::alpha(
             if overcast { sky } else { haze },
-            if s.night { 0.15 } else { 0.27 },
+            if s.night || light { 0.14 } else { 0.22 },
         );
         c.fill(x - w / 2., y, w, h, h / 2., cloud);
         c.fill(x - w * 0.26, y - h * 0.9, w * 0.55, h * 1.2, h / 2., cloud);
@@ -151,17 +235,41 @@ pub(super) fn draw(c: &Card, s: Scene) {
                 (right, 42.),
             ]
         };
-        for w in mountains.windows(2) {
-            c.poly(
-                &[w[0], w[1], (w[1].0, 80.), (w[0].0, 80.)],
-                paint::mix(deep, haze, if i == 0 { 0.54 } else { 0.26 }),
-            );
-        }
+
+        let color = paint::mix(deep, haze, if i == 0 { 0.54 } else { 0.26 });
+        ribbon(
+            c,
+            mountains.into_iter().map(|(x, y)| {
+                let tint = paint::alpha(color, visibility(x));
+                (x, [(y, tint), (77., tint)])
+            }),
+        );
     }
-    bands(c, left, right, &[(77., surf), (132., deep)]);
+    let columns = || (0..=28).map(|i| left + (right - left) * i as f32 / 28.);
+    ribbon(
+        c,
+        columns().map(|x| {
+            let a = visibility(x);
+            (
+                x,
+                [
+                    (77., paint::alpha(surf, a)),
+                    (99., paint::alpha(deep, 0.8 * a)),
+                    (130. + (x * 0.03).cos() * 8., Color32::TRANSPARENT),
+                ],
+            )
+        }),
+    );
     for _ in 0..65 {
         let (x, y) = (left + random() * (right - left - 21.), 77. + random() * 39.);
-        c.fill(x, y, random() * 19. + 2., 0.75, 0.3, paint::alpha(haze, 0.38));
+        c.fill(
+            x,
+            y,
+            random() * 19. + 2.,
+            0.75,
+            0.3,
+            paint::alpha(haze, 0.38 * visibility(x)),
+        );
     }
     if !overcast {
         for _ in 0..33 {
@@ -247,20 +355,47 @@ pub(super) fn draw(c: &Card, s: Scene) {
             c.path(&[(x - 3., y), (x, y + 1.6), (x + 3., y - 0.7)], 1., ink);
         }
     }
-    let ground = |x: f32| 117. - ((x - 267.) * 0.19).max(0.);
-    let grass = if s.snow { SNOW } else { turf };
-    for (y, color) in [(117., grass), (123., ink)] {
-        c.fill(left, y, 267. - left, 132. - y, 0., color);
-        c.poly(
-            &[
-                (266., y),
-                (right, y - (right - 267.) * 0.19),
-                (right, 132.),
-                (266., 132.),
-            ],
-            color,
-        );
-    }
+
+    let ground = |x: f32| 117. + 2.5 * ((x - 256.) * 0.033).sin() - ((x - 266.) * 0.2).max(0.);
+    let grass = if s.snow {
+        SNOW
+    } else if light {
+        paint::mix(turf, haze, 0.32)
+    } else {
+        turf
+    };
+    let bank = if light { paint::mix(lower, deep, 0.31) } else { ink };
+    ribbon(
+        c,
+        columns().map(|x| {
+            let y = ground(x);
+            let a = visibility(x);
+            (
+                x,
+                [
+                    (y, paint::alpha(grass, a)),
+                    (y + 4., paint::alpha(grass, a)),
+                    (y + 7., paint::alpha(bank, a)),
+                    (y + 32. + (x * 0.02).cos() * 7., Color32::TRANSPARENT),
+                ],
+            )
+        }),
+    );
+    // 前景起伏延续到时间轴下方，不在控件两侧截断。
+    ribbon(
+        c,
+        columns().map(|x| {
+            let crest = 145. + 10. * (x * 0.019).sin() - x * 0.027;
+            let tint = if light { paint::mix(haze, surf, 0.44) } else { ink };
+            (
+                x,
+                [
+                    (crest, paint::alpha(tint, 0.22)),
+                    (crest + 42., Color32::TRANSPARENT),
+                ],
+            )
+        }),
+    );
     for _ in 0..48 {
         let x = 126. + random() * (right - 129.);
         let y = ground(x) + 2.;
@@ -292,23 +427,6 @@ pub(super) fn draw(c: &Card, s: Scene) {
         }
     }
     companion(c, &s);
-    // 从文字背后到天际线逐渐透出原景，顶端与天空一起融入标题栏。
-    let mut shade = egui::Mesh::default();
-    for (row, (y, a)) in [(-3., 0.), (17., 1.), (132., 1.)].into_iter().enumerate() {
-        for (i, (x, opacity)) in [(left, 1.), (40., 0.91), (123., 0.63), (204., 0.)]
-            .into_iter()
-            .enumerate()
-        {
-            let n = shade.vertices.len() as u32;
-            shade.colored_vertex(body.pos(x, y), paint::alpha(rgb(0x101329), a * opacity));
-            if row > 0 && i > 0 {
-                shade.add_triangle(n - 5, n - 4, n);
-                shade.add_triangle(n - 5, n, n - 1);
-            }
-        }
-    }
-    body.painter.add(egui::Shape::mesh(shade));
-    bands(c, left, right, &[(109., Color32::TRANSPARENT), (132., base)]);
 }
 
 fn companion(c: &Card, s: &Scene) {

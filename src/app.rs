@@ -3263,6 +3263,15 @@ impl App {
             let base_slot = if skin == model::Skin::GlassLens { _body_slot } else { None };
             crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref(), fallback, base_slot)
         });
+        // 风景在标题、导航和装饰下方，拖动时仍能按本帧选中的时刻取色。
+        if pc>0.45 && (self.page==TIME_ISLAND_PAGE || self.page_from==TIME_ISLAND_PAGE && self.page_e()<PAGE_TURN_DURATION) {
+            self.time_island.backdrop=Some(crate::time_island::Backdrop{
+                slot:painter.add(egui::Shape::Noop),rect:panel,radius,dock,
+                shoulder:(!pill).then_some((flare,flare_h)),palette,
+                translucent:skin.is_glass() || self.glassy() || skin.has_animated_surface()
+                    || matches!(skin,model::Skin::GlassLens|model::Skin::Fluid),
+            });
+        }
         if lifted > 0.01 {self.paint_lift_halo(&painter, body, flare, flare_h, radius, lifted.min(1.0));}
         let arrival=1.0-smoothstep(0.0,0.12,(self.t-self.crossed_at) as f32);
         if self.seam_guide>0.01 || arrival>0.0 {
