@@ -261,6 +261,10 @@ fn time_island_works_with_weather_off_and_links_to_focus() {
         assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label)),"{label}");
     }
     assert!(!h.app.weather.loading);
+    let full_width=h.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Mesh(m)
+        if m.vertices.len()==6 && (m.vertices[1].pos.x-m.vertices[0].pos.x-crate::app::PW).abs()<0.5
+        && m.vertices.iter().any(|v|v.color==egui::Color32::TRANSPARENT))).count();
+    assert!(full_width>=2,"天空和时间轴应铺满岛体并渐隐到当前皮肤");
     h.click_text("去专注");
     assert_eq!(h.app.page,crate::app::FOCUS_PAGE);
     assert!(!h.app.pomo.running);
@@ -10483,6 +10487,8 @@ fn time_island_gallery(){
         h.click(H::local(x,182.));
         draw(&mut h,name);
     }
+    h.app.settings.skin=crate::model::Skin::Cream;
+    draw(&mut h,"time-cream");
 }
 
 #[test]

@@ -224,17 +224,19 @@ impl App {
         let agenda = state.agenda.as_ref().unwrap();
         let hours = &agenda.hours[..];
         let switch = c
-            .hit(325., 39., 63., 23., "island-example")
+            .hit(318., 39., 63., 23., "island-example")
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let from = crate::skin_paint::shape_count(c.ui.ctx(), c.painter.layer_id());
         let mut jump = None;
 
         let max = (hours.len() - 1) * 4;
+        let margin = crate::app::STATUS_BODY_MARGIN;
+        let width = crate::app::PW - 2. * margin;
         let drag = c
-            .hit_drag(28., 162., 363., 51., "island-timeline")
+            .hit_drag(margin, 162., width, 51., "island-timeline")
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
         let scene = c
-            .hit_drag(28., 62., 363., 99., "island-sky")
+            .hit_drag(margin, 62., width, 99., "island-sky")
             .on_hover_cursor(egui::CursorIcon::Grab);
         if scene.drag_started() {
             state.drag_origin = state.step;
@@ -452,7 +454,7 @@ impl App {
         c.circle(x, Y, 6., Color32::WHITE);
 
         c.fill(
-            326.,
+            319.,
             41.,
             61.,
             19.,
@@ -460,7 +462,7 @@ impl App {
             Color32::from_black_alpha(if switch.hovered() { 185 } else { 115 }),
         );
         c.centered_text(
-            356.5,
+            349.5,
             50.5,
             if demo {
                 crate::tr!("退出演示", "End demo")
@@ -569,7 +571,9 @@ impl App {
             self.select_calendar_day(day);
         }
         if wet && !demo && tasks && at - 600 > now + 59 {
+            let from = crate::skin_paint::shape_count(c.ui.ctx(), c.painter.layer_id());
             self.umbrella_reminder(c, at - 600);
+            crate::skin_paint::tone_since(c.ui.ctx(), c.painter.layer_id(), from, |color, _| color);
         }
         if let Some(page) = jump {
             self.show_page(page);
