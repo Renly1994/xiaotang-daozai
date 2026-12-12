@@ -33,17 +33,6 @@ pub(crate) struct State {
     failed: bool,
 }
 
-impl State {
-    pub(crate) fn set_demo(&mut self, demo: bool) {
-        *self = Self {
-            demo,
-            step: if demo { 12 } else { 0 },
-            motion: std::mem::take(&mut self.motion),
-            ..Default::default()
-        };
-    }
-}
-
 fn clock_hours(now: i64, forecast: &[weather::Hour]) -> Vec<weather::Hour> {
     let first = if let Some(h) = forecast.first() {
         now - (now - h.at).rem_euclid(3600)
@@ -129,7 +118,7 @@ impl App {
 
     pub(crate) fn page_time_island(&mut self, c: &Card, header: &Card, env: &Env, cmds: &mut Vec<Cmd>) {
         let now = weather_now(env);
-        let demo = self.time_island.demo;
+        let demo = crate::app::test_scenes_enabled() && self.time_island.demo;
         let weather_on = self.module_on(WEATHER_PAGE);
         let tasks = self.module_on(TODO_PAGE);
         let calendar = self.module_on(CALENDAR_PAGE);
@@ -164,7 +153,7 @@ impl App {
         let list_open = state.list_page.is_some();
         let muted = c.ghost();
         let c = if list_open { &muted } else { c };
-        let switch = (demo || crate::app::test_scenes_enabled()).then(|| {
+        let switch = crate::app::test_scenes_enabled().then(|| {
             c.hit(318., 39., 63., 23., "island-example")
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
         });
@@ -412,7 +401,7 @@ impl App {
                 if demo {
                     crate::tr!("退出演示", "End demo")
                 } else {
-                    crate::tr!("看演示", "Demo")
+                    crate::tr!("漫游时光岛", "Demo")
                 },
                 10.,
                 W::Semibold,
@@ -531,7 +520,12 @@ impl App {
             self.show_page(page);
         }
         if switch.is_some_and(|r| r.clicked()) {
-            self.time_island.set_demo(!demo);
+            self.time_island = State {
+                demo: !demo,
+                step: if demo { 0 } else { 12 },
+                motion: std::mem::take(&mut self.time_island.motion),
+                ..Default::default()
+            };
             c.ui.ctx().request_repaint();
         }
     }

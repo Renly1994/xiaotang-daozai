@@ -2742,22 +2742,6 @@ impl App {
                     SETTINGS_TAB_TIME_ISLAND=>{
                         use crate::app::{TIME_ISLAND_PAGE, WEATHER_PAGE, CALENDAR_PAGE, TODO_PAGE, PAGE_SETTINGS_TABS};
                         let on=self.settings_feature_header(ui,TIME_ISLAND_PAGE,crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),|_,_|{});
-                        ui.add_space(4.0);
-                        ui.add_enabled_ui(on,|ui|settings_card(ui,|ui|{
-                            ui.horizontal(|ui|{
-                                let width=ui.available_width()-92.0;
-                                setting_row_text(ui,crate::tr!("漫游时光岛", "Explore Time Isle"),
-                                    crate::tr!("陪岛仔看晚霞与星空，遇见晴雨和风雪。", "Join Daozai for sunsets, starry skies, rain and snow."),width);
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                    if ui.button(crate::tr!("出发", "Explore")).clicked(){
-                                        self.settings_open=false;
-                                        self.show_page(TIME_ISLAND_PAGE);
-                                        self.time_island.set_demo(true);
-                                        ctx.request_repaint_of(egui::ViewportId::ROOT);
-                                    }
-                                });
-                            });
-                        }));
                         settings_label(ui,crate::tr!("关联功能", "Connected features"));
                         ui.add_enabled_ui(on,|ui|settings_card(ui,|ui|{
                             for (page,description) in [
