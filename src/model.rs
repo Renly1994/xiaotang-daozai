@@ -396,6 +396,7 @@ pub struct Settings {
     // 以插件 ID 保存位置。数字表示该插件前面的内置页面数量。
     pub(crate) plugin_page_order: Vec<(String, usize)>,
     pub show_page_shortcuts: bool,
+    pub time_island_shortcut: Option<usize>,
     pub hide_page_arrows: bool,
     pub show_clock: bool,
     pub resident_date: ResidentDate,
@@ -496,7 +497,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true], hidden_settings_pages: [false; 12], page_order: [0,1,2,3,4,5,6,7,8,11,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, calendar_tasks_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true], hidden_settings_pages: [false; 12], page_order: [0,1,2,3,4,5,6,7,8,11,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, time_island_shortcut: Some(crate::app::FOCUS_PAGE), hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, calendar_tasks_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
     }
 }
 
@@ -584,6 +585,12 @@ impl Settings {
                 "avoid_apps" => s.avoid_apps = crate::avoidance::merge_saved_apps(serde_json::from_str(&v).unwrap_or_default()),
                 "resident_order" => s.resident_order = crate::bar_layout::ResidentItem::parse_order(&v),
                 "show_page_shortcuts" => s.show_page_shortcuts = v == "1",
+                "time_island_shortcut" if v == "none" => s.time_island_shortcut = None,
+                "time_island_shortcut" => {
+                    if let Some(page) = crate::app::PAGE_SHORTCUT_KEYS.iter().position(|&key| key == v).filter(|&p| p != TIME_ISLAND_PAGE) {
+                        s.time_island_shortcut = Some(page);
+                    }
+                }
                 "hide_page_arrows" => s.hide_page_arrows = v == "1",
                 "page_order" => {
                     if let Ok(order)=v.split(',').map(str::parse::<usize>).collect::<Result<Vec<_>,_>>() {
@@ -767,6 +774,10 @@ impl Settings {
                 ("island_hotkey_enabled".into(), u8::from(self.island_hotkey_enabled).to_string()),
                 ("island_hotkey".into(), self.island_hotkey.chars().filter(|c| !c.is_control()).collect()),
                 ("show_page_shortcuts".into(), (self.show_page_shortcuts as u8).to_string()),
+                ("time_island_shortcut".into(), self.time_island_shortcut
+                    .filter(|&page| page != crate::app::TIME_ISLAND_PAGE)
+                    .and_then(|page| crate::app::PAGE_SHORTCUT_KEYS.get(page).copied())
+                    .unwrap_or("none").into()),
                 ("hide_page_arrows".into(), (self.hide_page_arrows as u8).to_string()),
                 ("show_performance".into(),u8::from(self.show_performance).to_string()),
                 ("performance_bar".into(),self.performance_bar.key().into()),
@@ -1424,6 +1435,49 @@ mod tests {
         assert!(!disabled.performance_temperature);
         assert_eq!(disabled.performance_metrics, selected);
         assert_eq!(disabled.performance_visible_metrics(), Metric::Cpu.bit());
+    }
+
+    #[test]
+    fn time_island_shortcut_preserves_legacy_focus_and_saves_builtin_or_hidden() {
+        use crate::app::{FOCUS_PAGE, PAGE_SHORTCUT_KEYS, SHELF_PAGE, TIME_ISLAND_PAGE};
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let dir = std::env::temp_dir().join(format!("daozai-time-shortcut-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.txt");
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+
+        fs::write(&path,"page_order=2,8,0,1,3,4,5,6,7,9,10\n").unwrap();
+        let mut settings = Settings::load();
+        let legacy = settings.time_island_shortcut;
+        settings.time_island_shortcut = Some(SHELF_PAGE);
+        settings.page_order.rotate_left(3);
+        settings.save();
+        let builtin = Settings::load().time_island_shortcut;
+        let saved = fs::read_to_string(&path).unwrap();
+        settings.time_island_shortcut = None;
+        settings.save();
+        let hidden = Settings::load().time_island_shortcut;
+        let invalid = [TIME_ISLAND_PAGE, PAGE_SHORTCUT_KEYS.len()].map(|page| {
+            settings.time_island_shortcut = Some(page);
+            settings.save();
+            Settings::load().time_island_shortcut
+        });
+        fs::write(&path, "time_island_shortcut=plugin:example\n").unwrap();
+        let unknown = Settings::load().time_island_shortcut;
+
+        match previous {
+            Some(path) => std::env::set_var("DAOZAI_DATA_DIR", path),
+            None => std::env::remove_var("DAOZAI_DATA_DIR"),
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(legacy, Some(FOCUS_PAGE));
+        assert_eq!(builtin, Some(SHELF_PAGE));
+        assert!(saved.lines().any(|line| line=="time_island_shortcut=shelf"));
+        assert_eq!(hidden, None);
+        assert_eq!(invalid, [None, None]);
+        assert_eq!(unknown, Some(FOCUS_PAGE));
     }
 
     #[test]

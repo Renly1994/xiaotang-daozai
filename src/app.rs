@@ -29,7 +29,6 @@ pub const PW: f32 = 419.0; // 展开面板宽
 pub const PH: f32 = 140.0; // 展开面板高
 const NAV_ARROW_X: f32 = 21.0;
 const NAV_ARROW_HIT_RADIUS: f32 = 13.0;
-#[cfg(feature="sdk-js")]
 pub(crate) const STATUS_BODY_MARGIN: f32 = NAV_ARROW_X + NAV_ARROW_HIT_RADIUS + 4.0;
 const PAGE_SHORTCUT_ROW_H: f32 = 24.0;
 pub const MUSIC_PAGE: usize = 0;
@@ -47,6 +46,10 @@ pub const WEATHER_PAGE: usize = 8;
 pub const PERFORMANCE_PAGE: usize = 9;
 pub const BLUETOOTH_PAGE: usize = 10;
 pub const TIME_ISLAND_PAGE: usize = 11;
+
+pub(crate) fn test_scenes_enabled()->bool {
+    cfg!(test) || option_env!("DAOZAI_TEST_BUILD")==Some("1")
+}
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
@@ -1018,6 +1021,8 @@ pub struct App {
     pub(crate) shelf_tab: usize,
     #[cfg(windows)]
     pub(crate) smart_shelf: crate::shelf_smart::SmartShelf,
+    #[cfg(windows)]
+    pub(crate) shelf_api: crate::shelf_smart::ShelfApi,
     pub clipboard: crate::clipboard::Shared,
     pub(crate) clip_first: usize,
     pub(crate) clip_confirm_clear: Option<f64>,
@@ -1300,6 +1305,8 @@ impl App {
             shelf_tab: 0,
             #[cfg(windows)]
             smart_shelf: Default::default(),
+            #[cfg(windows)]
+            shelf_api: Default::default(),
             clipboard: crate::clipboard::Shared::new(clipboard_on),
             clip_first: 0,
             clip_confirm_clear: None,
@@ -3264,6 +3271,7 @@ impl App {
             crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref(), fallback, base_slot)
         });
         // 风景在标题、导航和装饰下方，拖动时仍能按本帧选中的时刻取色。
+        self.time_island.repaint_after=None;
         if pc>0.45 && (self.page==TIME_ISLAND_PAGE || self.page_from==TIME_ISLAND_PAGE && self.page_e()<PAGE_TURN_DURATION) {
             self.time_island.backdrop=Some(crate::time_island::Backdrop{
                 slot:painter.add(egui::Shape::Noop),rect:panel,radius,dock,
@@ -3563,6 +3571,9 @@ impl App {
         let repaint_after=repaint_after
             .min(canvas_repaint.unwrap_or(std::time::Duration::MAX))
             .min(pinned_repaint.unwrap_or(std::time::Duration::MAX));
+        let repaint_after=if self.open && self.page==TIME_ISLAND_PAGE {
+            repaint_after.min(self.time_island.repaint_after.unwrap_or(Duration::MAX))
+        } else { repaint_after };
         #[cfg(feature="sdk-js")]
         let repaint_after=if pet_visible {
             repaint_after.min(self.pet.body_frame_delay().unwrap_or(std::time::Duration::MAX))

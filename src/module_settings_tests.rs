@@ -37,6 +37,34 @@ fn time_island_settings_follow_page_order_and_toggle_independently() {
 }
 
 #[test]
+fn time_island_shortcut_can_change_or_hide_without_enabling_a_page() {
+    use crate::app::{FOCUS_PAGE, MUSIC_PAGE, TIME_ISLAND_PAGE, TODO_PAGE};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings_tab=crate::extras::SETTINGS_TAB_TIME_ISLAND;
+    for page in [TIME_ISLAND_PAGE,MUSIC_PAGE,TODO_PAGE] {h.app.set_page_visible(page,true);}
+    h.app.settings.time_island_shortcut=Some(FOCUS_PAGE);
+    h.app.set_page_visible(FOCUS_PAGE,false);
+    h.app.open_settings();
+    h.ctx.set_embed_viewports(false);
+    for (current,choice,expected) in [("专注（已关闭）","音乐",Some(MUSIC_PAGE)),("音乐","隐藏",None)] {
+        for _ in 0..3 {draw_page_management(&mut h,vec![]);}
+        let row=page_management_text_rects(&h,"快捷入口").next().unwrap();
+        let button=page_management_text_rects(&h,current).find(|r|r.left()>row.right()).unwrap();
+        click_page_management(&mut h,button.center());
+        for _ in 0..2 {draw_page_management(&mut h,vec![]);}
+        let option=|label:&str|page_management_text_rects(&h,label)
+            .find(|r|r.left()>row.right() && r.center().y>row.bottom());
+        for excluded in ["专注","待办","时光岛"] {assert!(option(excluded).is_none());}
+        let target=option(choice).unwrap();
+        click_page_management(&mut h,target.center());
+        assert_eq!(h.app.settings.time_island_shortcut,expected);
+        assert_eq!(crate::model::Settings::load().time_island_shortcut,expected);
+        assert!(!h.app.module_on(FOCUS_PAGE));
+    }
+}
+
+#[test]
 fn disabled_module_settings_dismiss_existing_popups_and_allow_reenabling() {
     use crate::app::{CALENDAR_PAGE, MAIL_PAGE, PAGE_SETTINGS_TABS, QUOTA_PAGE, WEATHER_PAGE};
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());

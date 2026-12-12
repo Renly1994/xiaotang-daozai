@@ -1,10 +1,13 @@
 //! 时光岛按所选时刻合并日程、待办和已有的逐小时天气。
+mod agenda;
+mod motion;
 mod shore;
 use crate::app::{App, Cmd, Env, CALENDAR_PAGE, FOCUS_PAGE, TODO_PAGE, WEATHER_PAGE};
 use crate::paint::{self, Card, H};
 use crate::theme::{self, W};
 use crate::weather::{self, Kind};
 use crate::weather_ui::{temp_text, weather_now, MOON, RAIN, SNOW, SUN, SUN_LIGHT};
+use agenda::Agenda;
 use chrono::{DateTime, Local, TimeZone, Timelike};
 use eframe::egui::{self, Color32};
 pub(crate) use shore::Backdrop;
@@ -21,26 +24,13 @@ pub(crate) struct State {
     pub(crate) demo: bool,
     step: usize,
     drag_origin: usize,
-    moved: f64,
-    conditions: (bool, bool, bool),
+    list_page: Option<usize>,
+    pub(crate) repaint_after: Option<std::time::Duration>,
+    motion: motion::Motion,
+    background: Option<shore::Cache>,
     agenda: Option<Agenda>,
+    reminder: Option<(i64, String, bool)>,
     failed: bool,
-}
-
-struct Plan {
-    start: i64,
-    end: Option<i64>,
-    label: String,
-    page: usize,
-}
-
-struct Agenda {
-    key: (i64, bool, bool, Option<i64>),
-    hours: Vec<weather::Hour>,
-    untimed: Option<String>,
-    checked: f64,
-    plans: Vec<Plan>,
-    pending: usize,
 }
 
 fn clock_hours(now: i64, forecast: &[weather::Hour]) -> Vec<weather::Hour> {
@@ -71,14 +61,15 @@ fn clock_hours(now: i64, forecast: &[weather::Hour]) -> Vec<weather::Hour> {
 }
 
 fn example() -> [weather::Hour; 9] {
-    let codes = [0, 0, 1, 2, 80, 61, 3, 0, 0];
+    let codes = [0, 0, 1, 2, 80, 61, 3, 71, 0];
     std::array::from_fn(|i| weather::Hour {
         at: i as i64 * 3600,
         hour: 14 + i as u32,
-        temp: Some([24., 24., 23., 21., 19., 18., 18., 17., 17.][i]),
+        temp: Some([24., 24., 23., 21., 19., 16., 9., 1., 0.][i]),
         code: Some(codes[i]),
         day: i < 4,
-        rain: Some([0, 0, 10, 20, 80, 65, 20, 5, 0][i]),
+        wind_scale: Some(if i == 6 { 6 } else { 2 }),
+        rain: Some([0, 0, 10, 20, 80, 65, 20, 90, 0][i]),
         ..Default::default()
     })
 }
@@ -97,111 +88,64 @@ fn local_time(at: i64) -> DateTime<Local> {
     Local.timestamp_opt(at, 0).single().unwrap_or_else(Local::now)
 }
 
+// 光标中心就是落点，拖动时两翼收拢。只在岛内的有效拖动区域接管系统指针。
+fn scrub_cursor(c: &Card, track: &egui::Response, sky: &egui::Response, night: f32) {
+    let held = track.is_pointer_button_down_on() || sky.is_pointer_button_down_on();
+    if !c.live || !(held || track.hovered() || sky.hovered()) {
+        return;
+    }
+    let Some(pos) = c.ui.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    if !c.painter.clip_rect().shrink(8. * c.s).contains(pos) {
+        return;
+    }
+    if !held
+        && c.ui
+            .ctx()
+            .output(|o| o.cursor_icon == egui::CursorIcon::PointingHand)
+    {
+        return;
+    }
+    c.ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+    let p = c.to_local(pos);
+    let c = &c.shifted(p.x, p.y);
+    let radius = if held { 12. } else { 15. };
+    let tint = paint::mix(SUN_LIGHT, MOON, night);
+    c.fill(
+        -radius,
+        -7.,
+        radius * 2.,
+        14.,
+        7.,
+        Color32::from_rgba_unmultiplied(12, 22, 45, 227),
+    );
+    c.stroke(-radius, -7., radius * 2., 14., 7., 0.85, paint::alpha(tint, 0.86));
+    for d in [-1., 1.] {
+        let x = (radius - 4.) * d;
+        c.path(
+            &[(x - 2.3 * d, -2.4), (x, 0.), (x - 2.3 * d, 2.4)],
+            1.3,
+            Color32::WHITE,
+        );
+    }
+    c.circle(0., -1.3, 2.75, tint);
+    c.seg((-3.4, 1.8), (3.4, 1.8), 1.15, theme::CYAN);
+    c.seg((-1.6, 3.7), (1.6, 3.7), 0.85, theme::CYAN);
+}
+
 impl App {
-    // 同一时间轴在拖动时共用一次合并结果。只读本地与已同步的记录。
-    fn island_agenda(
-        &self,
-        key: (i64, bool, bool, Option<i64>),
-        checked: f64,
-        forecast: &[weather::Hour],
-    ) -> Agenda {
-        let (now, calendar, tasks, _) = key;
-        let mut plans = Vec::new();
-        let mut pending = 0;
-        let mut untimed = None;
-        if self.time_island.demo {
-            for (hour, title) in [
-                (14, crate::tr!("脚本讨论", "Script review")),
-                (16, crate::tr!("剪片", "Edit video")),
-                (18, crate::tr!("出门聚餐", "Dinner")),
-                (20, crate::tr!("河边散步", "Riverside walk")),
-            ] {
-                plans.push(Plan {
-                    start: (hour - 14) * 3600,
-                    end: None,
-                    label: format!("{hour}:00  {title}"),
-                    page: CALENDAR_PAGE,
-                });
-            }
-            return Agenda {
-                key,
-                hours: example().into(),
-                untimed,
-                checked,
-                plans,
-                pending,
-            };
-        }
-        let day = local_time(now).date_naive();
-        let mut add = |start: i64, end: Option<i64>, title: &str, page: usize| {
-            if start <= now + 86400 && (start >= now || end.is_some_and(|t| t > now)) {
-                let at = local_time(start);
-                let prefix = if at.date_naive() > day {
-                    crate::tr!("明天 ", "Tomorrow ")
-                } else {
-                    ""
-                };
-                plans.push(Plan {
-                    start,
-                    end,
-                    label: format!("{prefix}{}  {title}", at.format("%H:%M")),
-                    page,
-                });
-            }
-        };
-        if calendar {
-            for entry in self.timed_entries(day, now, now + 86400) {
-                let event = entry.event;
-                add(event.start, event.end, &event.title, CALENDAR_PAGE);
-            }
-        }
-        if tasks {
-            for date in day.iter_days().take(2) {
-                let today = date.to_string();
-                let mut task = |due: Option<&str>, title: &str, repeat: bool| {
-                    if date == day {
-                        pending += 1;
-                        if untimed.is_none() && due.is_none() {
-                            untimed = Some(crate::tr!("待办  {title}","Task  {title}";));
-                        }
-                    }
-                    let Some(due) = due.filter(|d| repeat || d.get(..10) == Some(today.as_str())) else {
-                        return;
-                    };
-                    let Some(clock) = due
-                        .get(11..16)
-                        .and_then(|s| chrono::NaiveTime::parse_from_str(s, "%H:%M").ok())
-                    else {
-                        return;
-                    };
-                    if let Some(t) = date.and_time(clock).and_local_timezone(Local).earliest() {
-                        add(t.timestamp(), None, title, TODO_PAGE);
-                    }
-                };
-                for item in &self.todos.items {
-                    if !item.done_for(&today) && item.scheduled_on(&today) {
-                        task(item.due.as_deref(), &item.text, item.is_repeating());
-                    }
-                }
-                for item in self.synced_tasks().filter(|t| !t.completed) {
-                    task(item.due.as_deref(), &item.title, false);
-                }
-            }
-        }
-        plans.sort_by_key(|plan| plan.start);
-        Agenda {
-            key,
-            hours: clock_hours(now, forecast),
-            untimed,
-            checked,
-            plans,
-            pending,
-        }
+    pub(crate) fn shortcut_pages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.settings
+            .page_order
+            .iter()
+            .copied()
+            .filter(|&page| page != crate::app::TIME_ISLAND_PAGE && page != TODO_PAGE && self.module_on(page))
     }
 
     pub(crate) fn page_time_island(&mut self, c: &Card, header: &Card, env: &Env, cmds: &mut Vec<Cmd>) {
         let now = weather_now(env);
-        let demo = self.time_island.demo;
+        let demo = crate::app::test_scenes_enabled() && self.time_island.demo;
         let weather_on = self.module_on(WEATHER_PAGE);
         let tasks = self.module_on(TODO_PAGE);
         let calendar = self.module_on(CALENDAR_PAGE);
@@ -220,26 +164,34 @@ impl App {
             .is_none_or(|a| a.key != key || env.t - a.checked >= 5.)
         {
             self.time_island.agenda = Some(self.island_agenda(key, env.t, forecast));
+            self.time_island.reminder = None;
         }
         let stale = available.is_some_and(|s| self.weather_is_stale(s)) || self.weather.error.is_some();
+        let visible = self.open
+            && self.module_on(crate::app::TIME_ISLAND_PAGE)
+            && self.page == crate::app::TIME_ISLAND_PAGE
+            && c.live
+            && !env.fullscreen_hidden
+            && !env.screen_locked;
         let state = &mut self.time_island;
         let agenda = state.agenda.as_ref().unwrap();
         let hours = &agenda.hours[..];
-        let switch = c
-            .hit(318., 39., 63., 23., "island-example")
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let live_c = c;
+        let list_open = state.list_page.is_some();
+        let muted = c.ghost();
+        let c = if list_open { &muted } else { c };
+        let switch = crate::app::test_scenes_enabled().then(|| {
+            c.hit(318., 39., 63., 23., "island-example")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+        });
         let from = crate::skin_paint::shape_count(c.ui.ctx(), c.painter.layer_id());
         let mut jump = None;
 
         let max = (hours.len() - 1) * 4;
         let margin = crate::app::STATUS_BODY_MARGIN;
         let width = crate::app::PW - 2. * margin;
-        let drag = c
-            .hit_drag(margin, 162., width, 51., "island-timeline")
-            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-        let scene = c
-            .hit_drag(margin, 62., width, 99., "island-sky")
-            .on_hover_cursor(egui::CursorIcon::Grab);
+        let drag = c.hit_drag(margin, 162., width, 51., "island-timeline");
+        let scene = c.hit_drag(margin, 62., width, 99., "island-sky");
         if scene.drag_started() {
             state.drag_origin = state.step;
         }
@@ -266,47 +218,36 @@ impl App {
             min
         };
         let at = hour.at + min as i64 * 60;
-        let kind = weather::kind(hour.code.unwrap_or(3), hour.day);
+        let current = available.filter(|s| at == key.0 && (0..3600).contains(&(now - s.at)) && !stale);
+        let code = current.map(|s| s.code).or(hour.code);
+        let kind = weather::kind(code.unwrap_or(3), hour.day);
         let wet = matches!(kind, Kind::Drizzle | Kind::Rain | Kind::Shower | Kind::Thunder);
-        let snow = kind == Kind::Snow;
-        let wind = hour.wind_scale.unwrap_or_default() >= 5;
-        if state.conditions != (wet, snow, wind) {
-            state.conditions = (wet, snow, wind);
-            state.moved = env.t;
-        }
-        let elapsed = (env.t - state.moved).clamp(0., 1.5) as f32;
-        let active = wet || snow || wind;
-        if active && c.live && elapsed < 1.5 {
-            c.ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(40));
-        }
-        let sun = available.filter(|_| !demo).and_then(|s| {
+        let wind = current
+            .and_then(|s| s.wind)
+            .map_or(hour.wind_scale.unwrap_or_default() >= 5, |kmh| kmh >= 28.8);
+        let sun = available.and_then(|s| {
             s.sun_times
                 .iter()
                 .chain(&s.next_sun_times)
                 .find(|d| (d.day_start..d.day_end).contains(&at))
         });
         let h = hour.hour as f32 + min as f32 / 60.;
-        let daylight = sun.map_or((h - 6.) / 12., |d| {
-            (at - d.sunrise) as f32 / (d.sunset - d.sunrise).max(1) as f32
+        let (daylight, day_minutes) = sun.map_or(((h - 6.) / 12., 720.), |d| {
+            let day = (d.sunset - d.sunrise).max(1) as f32;
+            ((at - d.sunrise) as f32 / day, day / 60.)
         });
-        let night = if sun.is_some() {
-            !(0.0..1.).contains(&daylight)
-        } else {
-            !hour.day
-        };
-        let scene = shore::Scene {
-            night,
-            daylight,
-            wet,
-            snow,
-            wind,
-            kind,
-            elapsed,
-        };
         let Some(backdrop) = state.backdrop.take() else {
             return;
         };
+        let active = visible
+            && !list_open
+            && crate::bar_layout::animations_enabled()
+            && c.ui.style().animation_time > 0.;
+        let (view, elapsed, delay) =
+            state
+                .motion
+                .frame(motion::Scene::at(daylight, day_minutes, kind, wind), env, active);
+        state.repaint_after = delay;
         let light = backdrop
             .palette
             .as_ref()
@@ -321,15 +262,32 @@ impl App {
         } else {
             SUN
         };
-        shore::draw(&c.shifted(24., 36.), scene, backdrop, light);
+        shore::draw(
+            &c.shifted(24., 36.),
+            view,
+            elapsed,
+            backdrop,
+            light,
+            &mut state.background,
+        );
+        if list_open {
+            let target = agenda.list(live_c, &mut state.list_page, at, light);
+            crate::skin_paint::tone_since(c.ui.ctx(), c.painter.layer_id(), from, |color, _| color);
+            if let Some((page, focus)) = target {
+                self.open_island_plan(page, focus);
+            }
+            return;
+        }
 
         let city = if demo {
             crate::tr!("时光岛  ·  演示", "Time Isle  ·  Demo").into()
-        } else if let Some(s) = available.filter(|_| !forecast.is_empty()) {
+        } else if let Some(s) = available.filter(|_| !forecast.is_empty() || current.is_some()) {
             format!(
                 "{}  ·  {}",
                 s.place,
-                if stale {
+                if current.is_some() {
+                    crate::tr!("实况", "Now")
+                } else if stale {
                     crate::tr!("缓存", "Cached")
                 } else {
                     crate::tr!("逐小时预报", "Hourly")
@@ -360,14 +318,18 @@ impl App {
                 H::Left,
             );
         }
-        let temp = hour.temp.map(temp_text).unwrap_or_else(|| "—".into());
-        let label = hour.code.map(weather::describe).unwrap_or("—");
+        let temp = current
+            .map(|s| s.temp)
+            .or(hour.temp)
+            .map(temp_text)
+            .unwrap_or_else(|| "—".into());
+        let label = code.map(weather::describe).unwrap_or("—");
         let rain = hour
             .rain
             .map(|n| crate::tr!("  ·  降水 {n}%","  ·  Rain {n}%";))
             .unwrap_or_default();
 
-        let text = if demo || hour.code.is_some() {
+        let text = if demo || code.is_some() {
             format!("{temp}  {label}{rain}")
         } else if weather_on {
             crate::tr!("逐小时预报待更新", "Waiting for hourly data").into()
@@ -383,53 +345,10 @@ impl App {
             fg,
             H::Left,
         );
-        let plan = agenda
-            .plans
-            .iter()
-            .find(|p| p.start >= at || p.end.is_some_and(|end| end > at));
-        let mut hint = plan.map_or_else(
-            || {
-                if let Some(title) = &agenda.untimed {
-                    title.clone()
-                } else if !demo && !tasks && !calendar {
-                    crate::tr!("日程和待办已关闭", "Calendar & tasks off").into()
-                } else {
-                    crate::tr!("暂无定时安排", "No timed plans").into()
-                }
-            },
-            |p| p.label.clone(),
-        );
-        if plan.is_some()
-            && !demo
-            && (local_time(hour.at).hour() != hour.hour || local_time(hour.at).minute() != 0)
-        {
-            hint.insert_str(0, crate::tr!("本机 ", "PC "));
-        }
-        let visible = c.fit(&hint, 10.5, W::Semibold, 156.);
-        let w = c.text_w(&visible, 10.5, W::Semibold) + 22.;
-        c.fill(
-            40.,
-            122.,
-            w,
-            22.,
-            11.,
-            if light {
-                Color32::from_white_alpha(165)
-            } else {
-                Color32::from_black_alpha(100)
-            },
-        );
-        c.circle(49., 133., 2., accent);
-        c.centered_text(56., 133., &visible, 10.5, W::Semibold, fg, H::Left);
-
-        if !demo && (plan.is_some() || agenda.untimed.is_some()) {
-            if c.hit(40., 122., w, 22., "island-agenda")
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(&hint)
-                .clicked()
-            {
-                jump = Some(plan.map_or(TODO_PAGE, |p| p.page));
-            }
+        let plan = agenda.next(at);
+        let target = agenda.summary(c, &mut state.list_page, at, light);
+        if state.list_page.is_some() {
+            state.repaint_after = None;
         }
         let mut last = 0.;
         for plan in &agenda.plans {
@@ -485,10 +404,8 @@ impl App {
         let x = LEFT + step as f32 * SPAN / max.max(1) as f32;
         let tint = if light {
             accent
-        } else if night {
-            RAIN
         } else {
-            SUN_LIGHT
+            paint::mix(SUN_LIGHT, RAIN, view.night)
         };
         c.seg((LEFT, Y), (LEFT + SPAN, Y), 1.2, paint::alpha(fg, 0.30));
         if step > 0 {
@@ -497,37 +414,45 @@ impl App {
         c.glow(x, Y, 15., paint::alpha(tint, 0.6));
         c.circle(x, Y, 6., Color32::WHITE);
 
-        c.fill(
-            319.,
-            41.,
-            61.,
-            19.,
-            9.5,
-            if light {
-                Color32::from_white_alpha(if switch.hovered() { 225 } else { 156 })
-            } else {
-                Color32::from_black_alpha(if switch.hovered() { 185 } else { 115 })
-            },
-        );
-        c.centered_text(
-            349.5,
-            50.5,
-            if demo {
-                crate::tr!("退出演示", "End demo")
-            } else {
-                crate::tr!("看演示", "Demo")
-            },
-            10.,
-            W::Semibold,
-            fg,
-            H::Center,
-        );
-
+        if let Some(switch) = &switch {
+            c.fill(
+                319.,
+                41.,
+                61.,
+                19.,
+                9.5,
+                if light {
+                    Color32::from_white_alpha(if switch.hovered() { 225 } else { 156 })
+                } else {
+                    Color32::from_black_alpha(if switch.hovered() { 185 } else { 115 })
+                },
+            );
+            c.centered_text(
+                349.5,
+                50.5,
+                if demo {
+                    crate::tr!("退出演示", "End demo")
+                } else {
+                    crate::tr!("看演示", "Demo")
+                },
+                10.,
+                W::Semibold,
+                fg,
+                H::Center,
+            );
+        }
+        let reminder = wet && !demo && tasks && at - 600 > now + 59;
+        let on_umbrella = reminder
+            && c.ui.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|p| c.rect(242., 83., 76., 84.).contains(p))
+            });
+        if visible && !on_umbrella && state.list_page.is_none() {
+            scrub_cursor(c, &drag, &scene, view.night);
+        }
         crate::skin_paint::tone_since(c.ui.ctx(), c.painter.layer_id(), from, |color, _| color);
         let pending = agenda.pending;
-        let calendar_day = plan
-            .filter(|p| jump == Some(CALENDAR_PAGE) && p.page == CALENDAR_PAGE)
-            .map(|p| local_time(at.max(p.start)).date_naive());
         let gap = match plan {
             Some(p) if p.start <= at => {
                 if p.end.is_some_and(|end| end > at) {
@@ -558,13 +483,21 @@ impl App {
                 H::Right,
             );
         } else {
-            for (x, page, label) in [
-                (235., TODO_PAGE, crate::tr!("待办 {pending}","Tasks {pending}";)),
-                (318., FOCUS_PAGE, crate::tr!("去专注", "Focus").to_owned()),
-            ] {
-                if !self.module_on(page) {
-                    continue;
-                }
+            let shortcut = self
+                .settings
+                .time_island_shortcut
+                .filter(|page| self.shortcut_pages().any(|p| p == *page));
+            for page in tasks.then_some(TODO_PAGE).into_iter().chain(shortcut) {
+                let x = if page == TODO_PAGE && shortcut.is_some() {
+                    235.
+                } else {
+                    318.
+                };
+                let label = match page {
+                    TODO_PAGE => crate::tr!("待办 {pending}","Tasks {pending}";),
+                    FOCUS_PAGE => crate::tr!("去专注", "Focus").to_owned(),
+                    _ => self.navigation_page_name(page).to_owned(),
+                };
                 let button = c
                     .hit(x, 222., 76., 26., ("island-open", page))
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -589,7 +522,7 @@ impl App {
                     jump = Some(page);
                 }
             }
-            if weather_on && !forecast.is_empty() {
+            if weather_on && (!forecast.is_empty() || current.is_some()) {
                 self.weather_credit(c, HEIGHT - 4., true, cmds);
             }
             if step > 0 {
@@ -607,18 +540,15 @@ impl App {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    self.time_island = State {
-                        moved: env.t,
-                        ..Default::default()
-                    };
+                    self.time_island.step = 0;
+                    self.time_island.failed = false;
                 }
             }
         }
-        if let Some(day) = calendar_day {
-            self.calendar.agenda = false;
-            self.select_calendar_day(day);
+        if let Some((page, focus)) = target {
+            self.open_island_plan(page, focus);
         }
-        if wet && !demo && tasks && at - 600 > now + 59 {
+        if reminder {
             let from = crate::skin_paint::shape_count(c.ui.ctx(), c.painter.layer_id());
             self.umbrella_reminder(c, at - 600);
             crate::skin_paint::tone_since(c.ui.ctx(), c.painter.layer_id(), from, |color, _| color);
@@ -626,11 +556,11 @@ impl App {
         if let Some(page) = jump {
             self.show_page(page);
         }
-        if switch.clicked() {
+        if switch.is_some_and(|r| r.clicked()) {
             self.time_island = State {
                 demo: !demo,
                 step: if demo { 0 } else { 12 },
-                moved: env.t,
+                motion: std::mem::take(&mut self.time_island.motion),
                 ..Default::default()
             };
             c.ui.ctx().request_repaint();
@@ -638,15 +568,24 @@ impl App {
     }
 
     fn umbrella_reminder(&mut self, c: &Card, at: i64) {
-        let due = local_time(at).format("%Y-%m-%d %H:%M").to_string();
         let title = crate::tr!("出门记得带伞", "Take an umbrella");
-        let saved = self
-            .todos
-            .items
-            .iter()
-            .any(|item| item.due.as_ref() == Some(&due) && item.text == title && item.done_on.is_none());
-        let button=c.hit(242.,83.,76.,84.,"umbrella").on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(crate::tr!("提前 10 分钟提醒带伞，电脑本地时间 {due}","Remind me 10 minutes before, local time {due}";));
+        let button = c
+            .hit(242., 83., 76., 84., "umbrella")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let cache = &mut self.time_island.reminder;
+        if button.clicked() || cache.as_ref().is_none_or(|(time, _, _)| *time != at) {
+            let due = local_time(at).format("%Y-%m-%d %H:%M").to_string();
+            let saved =
+                self.todos.items.iter().any(|item| {
+                    item.due.as_ref() == Some(&due) && item.text == title && item.done_on.is_none()
+                });
+            *cache = Some((at, due, saved));
+        }
+        let (_, due, saved) = cache.as_ref().unwrap();
+        let saved = *saved;
+        let button=button.on_hover_ui(|ui| {
+            ui.label(crate::tr!("提前 10 分钟提醒带伞，电脑本地时间 {due}","Remind me 10 minutes before, local time {due}";));
+        });
         let mut added = saved;
         if button.clicked() && !saved {
             let mut list = self.todos.clone();

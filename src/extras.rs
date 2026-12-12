@@ -2740,15 +2740,14 @@ impl App {
                         ui.add_enabled_ui(on,|ui|self.weather_settings(ui));
                     }
                     SETTINGS_TAB_TIME_ISLAND=>{
-                        use crate::app::{TIME_ISLAND_PAGE, WEATHER_PAGE, CALENDAR_PAGE, TODO_PAGE, FOCUS_PAGE, PAGE_SETTINGS_TABS};
+                        use crate::app::{TIME_ISLAND_PAGE, WEATHER_PAGE, CALENDAR_PAGE, TODO_PAGE, PAGE_SETTINGS_TABS};
                         let on=self.settings_feature_header(ui,TIME_ISLAND_PAGE,crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),|_,_|{});
                         settings_label(ui,crate::tr!("关联功能", "Connected features"));
                         ui.add_enabled_ui(on,|ui|settings_card(ui,|ui|{
                             for (page,description) in [
-                                (WEATHER_PAGE,crate::tr!("在风景中显示逐小时预报", "Show hourly weather in the landscape")),
-                                (CALENDAR_PAGE,crate::tr!("查看下一场日程", "See upcoming events")),
-                                (TODO_PAGE,crate::tr!("查看设有提醒时间的待办", "See tasks with reminders")),
-                                (FOCUS_PAGE,crate::tr!("从时光岛进入专注计时", "Start a focus session from Time Isle")),
+                                (WEATHER_PAGE,crate::tr!("显示逐小时预报，关闭后仍有昼夜风景", "Show hourly forecasts. Day and night scenery stays visible when off.")),
+                                (CALENDAR_PAGE,crate::tr!("查看未来 24 小时的日程，含全天安排", "See events in the next 24 hours, including all-day events")),
+                                (TODO_PAGE,crate::tr!("查看未完成的待办，含未设提醒的事项", "See unfinished tasks, including those without reminders")),
                             ] {
                                 if page!=WEATHER_PAGE {settings_separator(ui);}
                                 ui.horizontal(|ui|{
@@ -2760,7 +2759,25 @@ impl App {
                                     });
                                 });
                             }
-                            settings_hint(ui,crate::tr!("关闭天气后，时光岛仍显示昼夜风景和已开启的日程、待办。", "With Weather off, Time Isle still shows day and night, plus events and tasks from enabled pages."));
+                            settings_hint(ui,crate::tr!("有多项安排时，点击岛上的日程或待办可展开列表。", "When several plans are available, click the event or task to see the list."));
+                            settings_separator(ui);
+                            let mut shortcut=self.settings.time_island_shortcut;
+                            let hidden=crate::tr!("隐藏", "Hide");
+                            let selected=match shortcut {
+                                Some(page) if !self.module_on(page)=>crate::tr!("{}（已关闭）", "{} (Off)";self.navigation_page_name(page)),
+                                Some(page)=>self.navigation_page_name(page).to_owned(),
+                                None=>hidden.to_owned(),
+                            };
+                            settings_control_row(ui,crate::tr!("快捷入口", "Shortcut"),SETTINGS_LABEL_W,|ui|{
+                                egui::ComboBox::from_id_salt("time-island-shortcut").width(170.0).selected_text(selected).show_ui(ui,|ui|{
+                                    ui.selectable_value(&mut shortcut,None,hidden);
+                                    for page in self.shortcut_pages() {
+                                        ui.selectable_value(&mut shortcut,Some(page),self.navigation_page_name(page));
+                                    }
+                                }).response
+                            });
+                            self.settings.time_island_shortcut=shortcut;
+                            settings_hint(ui,crate::tr!("选择时光岛底部的快捷入口。所选页面关闭后，入口自动隐藏。", "Choose a shortcut for the bottom of Time Isle. It hides when the selected page is off."));
                         }));
                     }
                     11=>{
@@ -3169,6 +3186,7 @@ impl App {
                             let mut pet=self.settings.pet;
                             setting_row(ui,crate::tr!("岛仔吉祥物", "Daozai Mascot"),crate::tr!("收起时常驻，播放音乐时一起唱歌", "Show the mascot when collapsed and animate it during music playback"),&mut pet);
                             if pet!=self.settings.pet {self.set_pet(pet);}
+                            if crate::app::test_scenes_enabled() {crate::pet::preview::settings(ui);}
                             #[cfg(feature="sdk-js")]
                             {
                                 use crate::sdk_spike::local::appearance_assets::Kind;
@@ -3347,6 +3365,8 @@ impl App {
                                 settings_hint(ui,&crate::tr!("本机保存最近 {} 条；密码管理器标记为敏感的内容不会记录。", "Keep the last {} entries on this PC. Items marked as sensitive by password managers are skipped.";crate::clipboard::MAX_RECENT));
                                 if ui.button(crate::tr!("打开剪贴板", "Open Clipboard")).clicked(){self.settings_open=false;self.shelf_tab=1;self.show_page(3);}
                             });
+                            #[cfg(windows)]
+                            settings_card(ui,|ui| self.shelf_api_settings(ui));
                         });
                     }
                     6=>{

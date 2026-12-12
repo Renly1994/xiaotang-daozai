@@ -199,6 +199,103 @@ fn gemini_closed_dialogs_discard_completed_logins_without_saving(){
 }
 
 #[test]
+fn time_island_shortcut_is_optional_and_never_turns_a_page_on() {
+    use crate::app::{CALENDAR_PAGE, FOCUS_PAGE, TODO_PAGE, TIME_ISLAND_PAGE};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    assert_eq!(h.app.settings.time_island_shortcut,Some(FOCUS_PAGE));
+    assert!(h.app.shortcut_pages().all(|p|p!=TODO_PAGE && p!=TIME_ISLAND_PAGE));
+    h.app.show_page(TIME_ISLAND_PAGE);
+    h.app.settings.time_island_shortcut=None;
+    h.hover(H::local(180.,70.),1.);
+    let has=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label));
+    assert!(!has(&h,"去专注") && has(&h,"待办 0"));
+    h.app.settings.time_island_shortcut=Some(CALENDAR_PAGE);
+    h.app.settings.visible_pages[CALENDAR_PAGE]=false;
+    h.frame(vec![]);
+    assert!(!has(&h,"日程") && !h.app.module_on(CALENDAR_PAGE));
+    h.app.settings.visible_pages[CALENDAR_PAGE]=true;
+    h.hover(H::local(180.,70.),0.2);
+    h.click_text("日程");
+    assert_eq!(h.app.page,CALENDAR_PAGE);
+    assert!(h.app.module_on(FOCUS_PAGE) && !h.app.pomo.running);
+}
+
+#[test]
+fn time_island_uses_current_conditions_until_the_timeline_moves() {
+    use chrono::TimeZone;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let start=chrono::Local.with_ymd_and_hms(2026,10,28,9,0,0).single().unwrap().timestamp();
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{
+        at:start+2400,code:71,temp:-2.,place:"杭州".into(),
+        hourly:(0..12).map(|i|crate::weather::Hour{at:start+3600*i,hour:9+i as u32,code:Some(61),day:true,..Default::default()}).collect(),
+        ..Default::default()
+    });
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(205.,70.),1.);
+    let has=|h:&H,needle:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(needle)));
+    assert!(has(&h,"实况") && has(&h,"雪"));
+    h.click(H::local(377.,182.));
+    h.frame(vec![]);
+    assert!(has(&h,"逐小时预报") && has(&h,"雨"));
+    h.ctx.style_mut(|s|s.animation_time=0.);
+    h.frame(vec![]);
+    assert!(h.app.time_island.repaint_after.is_none());
+}
+
+#[test]
+fn time_island_animates_only_when_open_and_visible() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    let moving=crate::bar_layout::animations_enabled() && h.ctx.style().animation_time>0.;
+    assert_eq!(h.app.time_island.repaint_after.is_some(),moving);
+    h.click_text("看演示");
+    h.hover(H::local(75.,133.),0.8);
+    h.click(H::local(75.,133.));
+    h.frame(vec![]);
+    assert!(h.app.time_island.repaint_after.is_none());
+    h.click(H::local(345.,55.));
+    h.hover(H::local(180.,70.),0.2);
+    assert_eq!(h.app.time_island.repaint_after.is_some(),moving);
+    h.screen_locked=true;
+    h.frame(vec![]);
+    assert!(h.app.time_island.repaint_after.is_none());
+    h.screen_locked=false;
+    h.app.show_page(crate::app::FOCUS_PAGE);
+    h.frame(vec![]);
+    assert!(h.app.time_island.repaint_after.is_none());
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.t+=5.;
+    h.hover(Pos2::new(2.,WIN_H-2.),1.);
+    assert!(!h.app.open && h.app.time_island.repaint_after.is_none());
+}
+
+#[test]
+fn time_island_rain_keeps_moving_after_entry() {
+    if !crate::bar_layout::animations_enabled() {return;}
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.click_text("看演示");
+    h.frame(vec![]);
+    h.click(H::local(209.5,182.));
+    h.hover(H::local(180.,70.),2.);
+    let drops=|h:&H|h.shapes.iter().filter_map(|s|match &s.shape {
+        egui::Shape::LineSegment{points,stroke} if stroke.width<1. && points[1].y-points[0].y>3. => Some(*points),
+        _=>None,
+    }).collect::<Vec<_>>();
+    let first=drops(&h);
+    assert!(first.len()>10);
+    h.hover(H::local(180.,70.),0.3);
+    assert_ne!(first,drops(&h));
+}
+
+#[test]
 fn time_island_preview_is_isolated_and_preserves_hourly() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
@@ -8042,6 +8139,34 @@ fn smart_shelf_receipt_alert_requires_one_matching_task_and_click() {
 
 #[test]
 #[cfg(windows)]
+fn smart_shelf_asks_before_sending_and_returns_the_full_result() {
+    use crate::shelf_smart::SmartShelf;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.clipboard_history=true;
+    h.app.show_page(crate::app::SHELF_PAGE);
+    h.app.shelf_tab=1;
+    for label in ["译成中文","英文润色"] {
+        h.app.smart_shelf=SmartShelf::Review{text:"Hello".into(),title:"Hello".into(),due:None,path:None};
+        h.hover(H::local(300.,60.),0.8);
+        h.click_text(label);
+        h.frame(vec![]);
+        assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="发送")));
+        let SmartShelf::Confirm{action,text}=std::mem::take(&mut h.app.smart_shelf) else {panic!("需要确认后才能发送");};
+        assert_eq!(text,"Hello");
+        let full="海边的灯塔亮起来了。\n".repeat(12);
+        h.app.smart_shelf=SmartShelf::Output{action,text:full.clone(),offsets:vec![0]};
+        h.frame(vec![]);
+        h.click_text("›");
+        h.frame(vec![]);
+        assert!(matches!(&h.app.smart_shelf,SmartShelf::Output{offsets,..} if offsets.len()==2));
+        h.click_text("复制全文");
+        assert!(h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Copy(t) if t==&full)));
+    }
+}
+
+#[test]
+#[cfg(windows)]
 fn smart_shelf_stages_image_task_until_explicit_save() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
@@ -10485,6 +10610,7 @@ fn time_island_gallery(){
     let mut raster=feature_raster();
     let mut draw=|h:&mut H,name|shoot_feature(h,&mut raster,&dest,name,50,Some(H::local(180.,80.)),"2026-11-04");
     draw(&mut h,"time-now");
+    h.app.settings.time_island_shortcut=Some(crate::app::CALENDAR_PAGE);
     for (x,name) in [(286.,"time-sunset"),(316.,"time-rain")]{
         h.click(H::local(x,182.));
         draw(&mut h,name);
@@ -10499,6 +10625,28 @@ fn time_island_gallery(){
     draw(&mut h,"time-cream-dusk");
     h.app.settings.island_shape=crate::model::IslandShape::Pill;
     draw(&mut h,"time-pill");
+    h.app.settings.skin=Skin::Cream;
+    h.click(H::local(349.,51.));
+    draw(&mut h,"time-demo");
+    h.click(H::local(75.,133.));
+    draw(&mut h,"time-agenda");
+    h.click(H::local(345.,55.));
+    h.click(H::local(335.,182.));
+    draw(&mut h,"time-snow");
+    if let Some(dir)=std::env::var_os("DAOZAI_MOTION_PREVIEW_DIR") {
+        let dir=std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        h.app.settings.skin=Default::default();
+        h.app.settings.island_shape=Default::default();
+        h.click(H::local(168.,182.));
+        for i in 0..76 {
+            let x=match i { 0..=20=>168., 21..=36=>168.+(i-20) as f32*2.6, 37..=56=>209.5, 57..=67=>209.5+(i-56) as f32*14.6,_=>370. };
+            let drag=matches!(i,21..=36|57..=67);
+            if drag {h.click(H::local(x,182.));}
+            let pos=if drag {H::local(x,182.)} else {H::local(195.,25.)};
+            shoot_feature(&mut h,&mut raster,&dir,&format!("frame-{i:02}"),if drag{2}else{5},Some(pos),"2026-11-04");
+        }
+    }
 }
 
 #[test]

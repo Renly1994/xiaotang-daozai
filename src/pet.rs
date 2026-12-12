@@ -5,6 +5,8 @@ use crate::theme::{self, W};
 use crate::pet_expressions::Expression;
 use eframe::egui::Color32;
 
+pub(crate) mod preview;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PetState {
     Awake,
