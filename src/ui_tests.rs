@@ -9315,8 +9315,9 @@ fn general_settings_controls_fit_when_resizing_to_minimum_width() {
     let mut h=H::new();
     h.app.open_settings();
     h.app.settings.skin=crate::model::Skin::GlassDark;
+    h.app.set_page_visible(crate::app::MAIL_PAGE,true);
     h.ctx.set_embed_viewports(false);
-    for (width,scale) in [(800.0,1.0),(600.0,2.0),(690.0,1.25)] {
+    for (width,scale) in [(800.0,1.0),(600.0,1.5),(600.0,2.0),(690.0,1.25)] {
         let output=std::sync::Arc::new(Mutex::new(None));
         let capture=output.clone();
         egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
@@ -9326,7 +9327,7 @@ fn general_settings_controls_fit_when_resizing_to_minimum_width() {
             *capture.lock().unwrap()=Some(ctx.run(input,|ctx|(viewport.viewport_ui_cb)(ctx)));
         });
         // 皮肤与大小在「外观」，位置微调在「位置」。
-        for (tab,labels) in [(0,vec!["全屏时隐藏","游戏全屏防误触"]),(crate::extras::SETTINGS_TAB_APPEARANCE,vec!["经典","奶油","毛玻璃·浅","毛玻璃·深","悬浮云","恢复默认"]),(crate::extras::SETTINGS_TAB_POSITION,vec!["恢复居中"])] {
+        for (tab,labels) in [(7,vec!["打开","已开启"]),(0,vec!["全屏时隐藏","游戏全屏防误触"]),(crate::extras::SETTINGS_TAB_APPEARANCE,vec!["经典","奶油","毛玻璃·浅","毛玻璃·深","悬浮云","恢复默认"]),(crate::extras::SETTINGS_TAB_POSITION,vec!["恢复居中"])] {
         h.app.settings_tab=tab;
         for _ in 0..3 {let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
         let frame=output.lock().unwrap().take().unwrap();
@@ -9334,6 +9335,16 @@ fn general_settings_controls_fit_when_resizing_to_minimum_width() {
             let shape=frame.shapes.iter().find(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label))
                 .unwrap_or_else(||panic!("窗口宽 {width} 时缺少控件 {label}"));
             assert!(shape.clip_rect.contains_rect(shape.shape.visual_bounding_rect()),"窗口宽 {width} 时 {label} 被裁切");
+        }
+        if tab==7 {
+            let text_rect=|label:&str|frame.shapes.iter().find_map(|s|match &s.shape {
+                egui::Shape::Text(t) if t.galley.text()==label=>Some(t.visual_bounding_rect()),_=>None,
+            }).unwrap();
+            let description=text_rect("新邮件提醒与验证码；岛上歌词模式显示右侧图标");
+            let chip=text_rect("已开启");
+            let button=text_rect("打开");
+            assert!(description.right()+8.0<=chip.left() && chip.right()<button.left() && button.right()<width,
+                "窗口宽 {width}，缩放 {scale}：说明 {description:?}、状态 {chip:?}、按钮 {button:?} 应各自完整可见");
         }
         for shape in &frame.shapes {
             if let egui::Shape::Rect(r)=&shape.shape {
