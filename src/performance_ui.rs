@@ -547,15 +547,13 @@ fn program_name(c: &Card, (x, base): (f32, f32), width: f32, size: f32, program:
     let title = program.display_name();
     let label = c.fit(title, size, W::Regular, width);
     c.text(x, base, &label, size, W::Regular, INK, H::Left);
-    if c.live && (label != title || program.presentation.description.is_some()) {
+    if c.live {
         let rect = c.rect(x - 18., base - 13., width + 18., 17.).intersect(c.painter.clip_rect());
         c.ui.interact(rect, c.ui.id().with(("performance-program-name", id)), egui::Sense::hover())
             .on_hover_ui(|ui| {
                 ui.label(title);
-                let executable = program.presentation.path.as_deref()
-                    .and_then(|path| std::path::Path::new(path).file_name()?.to_str())
-                    .unwrap_or(&program.name);
-                if !title.eq_ignore_ascii_case(executable) {
+                let executable = program.executable_name();
+                if title != executable {
                     ui.label(executable);
                 }
             });
@@ -1775,6 +1773,32 @@ fn paint_metric_chip(painter: &egui::Painter, dark: bool, rect: egui::Rect, metr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performance_hover_shows_original_filename_without_metadata() {
+        let ctx = egui::Context::default();
+        let program = Process { name: "Tiny.EXE".into(), ..Default::default() };
+        let mut texts = Vec::new();
+        for frame in 0..12 {
+            let input = egui::RawInput {
+                time: Some(frame as f64 * 0.2),
+                events: vec![egui::Event::PointerMoved(egui::pos2(50., 46.))],
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let card = Card::new(ui, Pos2::ZERO, ui.max_rect());
+                    program_name(&card, (40., 52.), 120., 10., &program, "sample");
+                });
+            });
+            texts = output.shapes.into_iter().filter_map(|item| match item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+        }
+        assert!(texts.iter().filter(|text| text.as_str() == "Tiny").count() >= 2, "榜单和悬停都应显示短名称：{texts:?}");
+        assert!(texts.iter().any(|text| text == "Tiny.EXE"), "悬停应保留采样的文件名及后缀大小写：{texts:?}");
+    }
 
     fn draw_program_icons(ctx: &egui::Context, names: &[usize]) -> egui::FullOutput {
         let image = std::sync::Arc::new(egui::ColorImage::new([1, 1], Color32::WHITE));

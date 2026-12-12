@@ -194,7 +194,9 @@ impl View {
 /// 一个程序（同名进程合并）在最近一秒的处理器占用和私有内存。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Process {
+    /// 系统采样的原始映像名，保留扩展名及其大小写。
     pub name: String,
+    pub system_title: Option<&'static str>,
     pub cpu: f32,
     pub memory: u64,
     /// 最近一秒的读写字节数（文件、管道等全部读写，不只磁盘）。
@@ -215,9 +217,29 @@ pub(crate) struct ProcessPresentation {
 
 impl Process {
     pub(crate) fn display_name(&self) -> &str {
-        self.presentation.description.as_deref().unwrap_or(&self.name)
+        self.system_title.or(self.presentation.description.as_deref()).unwrap_or_else(|| {
+            let name = self.executable_name();
+            match name.len().checked_sub(4) {
+                Some(end) if name.get(end..).is_some_and(|ext| ext.eq_ignore_ascii_case(".exe")) => &name[..end],
+                _ => name,
+            }
+        })
+    }
+
+    pub(crate) fn executable_name(&self) -> &str {
+        &self.name
     }
 }
+#[cfg(test)]
+#[test]
+fn performance_program_name_preserves_sampled_filename_without_metadata() {
+    for (image, title) in [("Mixed.CaSe.EXE", "Mixed.CaSe"), ("System", "System"), ("Memory Compression", "Memory Compression"), ("工具", "工具")] {
+        let program = Process { name: image.into(), ..Default::default() };
+        assert_eq!(program.display_name(), title);
+        assert_eq!(program.executable_name(), image);
+    }
+}
+
 /// 一个本地固定磁盘分区的容量。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Volume {

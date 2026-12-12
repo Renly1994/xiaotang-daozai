@@ -139,6 +139,10 @@ impl Sampler {
             let mut programs: HashMap<String, Process> = HashMap::new();
             let mut biggest: HashMap<String, u64> = HashMap::new();
             let mut times = HashMap::with_capacity(table.len());
+            // 同一次快照内核对系统父进程，普通程序即使同名也沿用它自己的文件描述。
+            let system_parents: HashMap<_, _> = table.iter().filter_map(|entry| {
+                system_child(entry.name.as_str()).map(|child| (entry.pid, (entry.created, child)))
+            }).collect();
             for entry in table {
                 let (cpu, io) = match (&self.processes, elapsed) {
                     (Some((_, prev)), Some(secs)) if secs > 0. && secs <= 5. => match prev.get(&(entry.pid, entry.created)) {
@@ -151,16 +155,17 @@ impl Sampler {
                     _ => (0., 0.),
                 };
                 times.insert((entry.pid, entry.created), (entry.cpu, entry.io));
-                let program = programs.entry(entry.name.to_lowercase()).or_insert_with(|| Process {
-                    name: entry.name.clone(),
-                    ..Default::default()
-                });
+                let program = programs.entry(entry.name.to_lowercase()).or_default();
                 program.cpu += cpu;
                 program.io += io;
                 if program.pid == 0 || entry.memory > top_memory(&biggest, &entry.name) {
                     program.pid = entry.pid;
                     program.created = entry.created;
                     biggest.insert(entry.name.to_lowercase(), entry.memory);
+                    program.system_title = system_parents.get(&entry.parent_pid)
+                        .filter(|(created, (image, _))| *created <= entry.created && image.eq_ignore_ascii_case(&entry.name))
+                        .map(|(_, (_, title))| *title);
+                    program.name = entry.name;
                 }
                 program.memory += entry.memory;
             }
@@ -182,6 +187,9 @@ impl Sampler {
             for program in r.by_memory.iter_mut().chain(r.by_cpu.iter_mut()).chain(r.by_io.iter_mut()) {
                 program.presentation = self.presentations.entry((program.pid, program.created))
                     .or_insert_with(|| program_presentation(program.pid, program.created)).clone();
+                if program.system_title.is_some() && program.presentation.path.as_deref().is_some_and(|path| !in_system_directory(path)) {
+                    program.system_title = None;
+                }
             }
         }
         if self.volumes.as_ref().is_none_or(|(at, _)| now.duration_since(*at) >= Duration::from_secs(15)) {
@@ -261,6 +269,29 @@ fn top_memory(biggest: &HashMap<String, u64>, name: &str) -> u64 {
     biggest.get(&name.to_lowercase()).copied().unwrap_or(0)
 }
 
+fn in_system_directory(path: &str) -> bool {
+    use ::windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    static DIRECTORY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let directory = DIRECTORY.get_or_init(|| {
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        (len > 0 && len < buf.len()).then(|| String::from_utf16_lossy(&buf[..len]))
+    });
+    std::path::Path::new(path).parent().and_then(|parent| parent.to_str())
+        .is_some_and(|parent| directory.as_ref().is_some_and(|dir| dir.eq_ignore_ascii_case(parent)))
+}
+
+fn system_child(parent: &str) -> Option<(&'static str, &'static str)> {
+    if parent.eq_ignore_ascii_case("winlogon.exe") {
+        Some(("dwm.exe", crate::tr!("桌面窗口管理器", "Desktop Window Manager")))
+    } else if parent.eq_ignore_ascii_case("services.exe") {
+        // 榜单合并所有同名映像，不能用某个服务实例的名称代表整个服务主机。
+        Some(("svchost.exe", crate::tr!("服务主机", "Service Host")))
+    } else {
+        None
+    }
+}
+
 fn program_presentation(pid: usize, created: i64) -> ProcessPresentation {
     let Some(path) = program_path(pid, created) else { return ProcessPresentation::default(); };
     ProcessPresentation {
@@ -294,6 +325,7 @@ fn program_path(pid: usize, created: i64) -> Option<String> {
 
 struct ProcessEntry {
     pid: usize,
+    parent_pid: usize,
     created: i64,
     cpu: i64,
     memory: u64,
@@ -352,12 +384,9 @@ fn process_table(buffer: &mut Vec<u64>) -> Option<Vec<ProcessEntry>> {
                 // 名称指针指向同一块缓冲区内部，上面已核对范围。
                 String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(pointer, chars) })
             };
-            let name = match name.len().checked_sub(4) {
-                Some(cut) if name.get(cut..).is_some_and(|ext| ext.eq_ignore_ascii_case(".exe")) => name[..cut].to_string(),
-                _ => name,
-            };
             entries.push(ProcessEntry {
                 pid,
+                parent_pid: read(at, 88, 8)? as usize,
                 created: read(at, 32, 8)? as i64,
                 cpu: read(at, 40, 8)? as i64 + read(at, 48, 8)? as i64,
                 memory: read(at, 8, 8)?,
@@ -975,6 +1004,19 @@ mod tests {
     }
     #[cfg(target_pointer_width = "64")]
     #[test]
+    fn performance_system_process_names_use_only_the_expected_images() {
+        let (dwm, desktop_title) = system_child("WinLogon.EXE").unwrap();
+        let (service_host, service_title) = system_child("SERVICES.exe").unwrap();
+        assert_eq!((dwm, desktop_title), ("dwm.exe", crate::tr!("桌面窗口管理器", "Desktop Window Manager")));
+        assert_eq!((service_host, service_title), ("svchost.exe", crate::tr!("服务主机", "Service Host")));
+        assert!(system_child("explorer.exe").is_none());
+        let system = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("System32");
+        assert!(in_system_directory(system.join("dwm.exe").to_str().unwrap()));
+        assert!(!in_system_directory(r"C:\Other\System32\svchost.exe"));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
     fn performance_program_name_uses_windows_file_description() {
         use std::{os::windows::process::CommandExt, process::{Command, Stdio}};
         use ::windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -995,7 +1037,7 @@ mod tests {
         child.wait().unwrap();
 
         let mut row = Process { name: entry.name, presentation, ..Default::default() };
-        assert!(row.name.eq_ignore_ascii_case("cmd"));
+        assert!(row.executable_name().eq_ignore_ascii_case("cmd.exe"));
         assert_eq!(row.display_name(), description);
         row.presentation = reused;
         assert!(row.display_name().eq_ignore_ascii_case("cmd"));
