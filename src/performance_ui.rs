@@ -531,15 +531,33 @@ fn program_icon_texture(ctx: &egui::Context, name: &str, image: &egui::ColorImag
 
 /// 程序图标：有系统图标就画图标，没有就画一个带首字母的小方块。
 fn program_icon(c: &Card, x: f32, y: f32, size: f32, program: &Process, color: Color32) {
-    if let Some(image) = &program.icon {
-        let texture = program_icon_texture(c.ui.ctx(), &program.name, image);
+    if let Some(image) = &program.presentation.icon {
+        let key = program.presentation.path.as_deref().unwrap_or(&program.name);
+        let texture = program_icon_texture(c.ui.ctx(), key, image);
         let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
         c.painter.image(texture, c.rect(x, y, size, size), uv, Color32::WHITE);
         return;
     }
     c.fill(x, y, size, size, 3., alpha(color, 0.22));
-    let letter: String = program.name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
+    let letter: String = program.display_name().chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
     c.centered_text(x + size / 2., y + size / 2., &letter, size * 0.62, W::Bold, color, H::Center);
+}
+
+fn program_name(c: &Card, (x, base): (f32, f32), width: f32, size: f32, program: &Process, id: impl std::hash::Hash) {
+    let title = program.display_name();
+    let label = c.fit(title, size, W::Regular, width);
+    c.text(x, base, &label, size, W::Regular, INK, H::Left);
+    if c.live {
+        let rect = c.rect(x - 18., base - 13., width + 18., 17.).intersect(c.painter.clip_rect());
+        c.ui.interact(rect, c.ui.id().with(("performance-program-name", id)), egui::Sense::hover())
+            .on_hover_ui(|ui| {
+                ui.label(title);
+                let executable = program.executable_name();
+                if title != executable {
+                    ui.label(executable);
+                }
+            });
+    }
 }
 
 /// 霓虹折线：宽而淡的光、中等的光、亮芯三层叠出来。
@@ -1046,9 +1064,9 @@ impl App {
             (crate::tr!("CPU 最高", "Top CPU"), View::Cpu, &r.by_cpu, Box::new(|p: &Process| (p.cpu, format!("{:.1}%", p.cpu)))),
             (crate::tr!("内存最多", "Top memory"), View::Memory, &r.by_memory, Box::new(|p: &Process| (p.memory as f32, bytes(p.memory)))),
         ];
-        for (k, (title, view, list, value)) in columns.into_iter().enumerate() {
+        for (column, (title, view, list, value)) in columns.into_iter().enumerate() {
             let color = view_color(view);
-            let left = x + k as f32 * (half + 1.) + 10.;
+            let left = x + column as f32 * (half + 1.) + 10.;
             let right = left + half - 20.;
             c.circle(left + 2.5, y + 13., 2.4, color);
             c.centered_text(left + 9., y + 13., title, 9., W::Regular, MUTED, H::Left);
@@ -1069,7 +1087,7 @@ impl App {
                 let base = row_y + 13.;
                 program_icon(c, left, base - 10.5, 13., program, color);
                 let tw = c.text_w(&text, 9.5, W::Bold);
-                c.text(left + 18., base, &c.fit(&program.name, 9.5, W::Regular, right - left - 24. - tw), 9.5, W::Regular, INK, H::Left);
+                program_name(c, (left + 18., base), right - left - 24. - tw, 9.5, program, (column, i));
                 c.text(right, base, &text, 9.5, W::Bold, INK, H::Right);
             }
         }
@@ -1222,7 +1240,7 @@ impl App {
             let (amount, text) = value(program);
             let tint = mix(color, SURFACE, (i as f32 * 0.14).min(0.56));
             program_icon(c, COL_X, base - 10.5, 13., program, color);
-            c.text(COL_X + 19., base, &c.fit(&program.name, 10., W::Regular, 94.), 10., W::Regular, INK, H::Left);
+            program_name(c, (COL_X + 19., base), 94., 10., program, ("detail", i));
             let bar_x = COL_X + 118.;
             let len = (50. * amount / top).clamp(2., 50.);
             c.fill(bar_x, base - 5., 50., 3., 1.5, alpha(color, 0.12));
@@ -1394,7 +1412,7 @@ impl App {
             (ease("from", from), ease("to", to))
         });
         let note = match (hovered, focus) {
-            (Some(i), _) => format!("{} {}", programs[i].name, bytes(programs[i].memory)),
+            (Some(i), _) => format!("{} {}", programs[i].display_name(), bytes(programs[i].memory)),
             (None, _) if available_hover => crate::tr!("可用 {}", "{} available"; bytes(available)),
             (None, Some(i)) => format!("{} {}", parts[i].0, bytes(parts[i].1)),
             (None, None) => crate::tr!("可用 {}", "{} available"; bytes(available)),
@@ -1758,6 +1776,32 @@ fn paint_metric_chip(painter: &egui::Painter, dark: bool, rect: egui::Rect, metr
 mod tests {
     use super::*;
 
+    #[test]
+    fn performance_hover_shows_original_filename_without_metadata() {
+        let ctx = egui::Context::default();
+        let program = Process { name: "Tiny.EXE".into(), ..Default::default() };
+        let mut texts = Vec::new();
+        for frame in 0..12 {
+            let input = egui::RawInput {
+                time: Some(frame as f64 * 0.2),
+                events: vec![egui::Event::PointerMoved(egui::pos2(50., 46.))],
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let card = Card::new(ui, Pos2::ZERO, ui.max_rect());
+                    program_name(&card, (40., 52.), 120., 10., &program, "sample");
+                });
+            });
+            texts = output.shapes.into_iter().filter_map(|item| match item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+        }
+        assert!(texts.iter().filter(|text| text.as_str() == "Tiny").count() >= 2, "榜单和悬停都应显示短名称：{texts:?}");
+        assert!(texts.iter().any(|text| text == "Tiny.EXE"), "悬停应保留采样的文件名及后缀大小写：{texts:?}");
+    }
+
     fn draw_program_icons(ctx: &egui::Context, names: &[usize]) -> egui::FullOutput {
         let image = std::sync::Arc::new(egui::ColorImage::new([1, 1], Color32::WHITE));
         ctx.run(egui::RawInput::default(), |ctx| {
@@ -1766,7 +1810,7 @@ mod tests {
                 for name in names {
                     let process = Process {
                         name: format!("App-{name}"),
-                        icon: Some(image.clone()),
+                        presentation: crate::performance::ProcessPresentation { icon: Some(image.clone()), ..Default::default() },
                         ..Default::default()
                     };
                     program_icon(&card, 0., 0., 13., &process, INK);
