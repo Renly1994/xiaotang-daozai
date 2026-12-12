@@ -22,6 +22,7 @@ mod plugin_notice_ui;
 mod codex_live_ui;
 pub mod poll_clock;
 pub mod resources;
+pub mod brief_card;
 pub mod anim;
 pub mod oled_shift;
 pub mod app;
