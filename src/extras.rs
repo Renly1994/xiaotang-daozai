@@ -2417,18 +2417,15 @@ impl App {
                     ui.add(egui::Image::new(icon).fit_to_exact_size(egui::vec2(36.0,36.0)));
                 }
                 ui.add_space(4.0);
-                ui.vertical(|ui|{
-                    if crate::locale::is_english() {
-                        ui.set_max_width((ui.available_width()-108.0).max(112.0));
-                    }
-                    ui.spacing_mut().item_spacing.y=2.0;
-                    ui.label(egui::RichText::new(self.navigation_page_name(page)).size(15.0).strong().color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
-                    ui.label(egui::RichText::new(description).size(11.5).color(settings_color(ctx,Color32::from_gray(175),Color32::from_gray(90))));
-                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     // 每个功能卡片同一个位置：开着时「打开」跳到岛上对应页面，关着时「开启」。
                     if on {open=ui.button(crate::tr!("打开", "Open")).on_hover_text(crate::tr!("在岛上打开「{}」", "Open {} on the island"; self.navigation_page_name(page))).clicked();extra(self,ui);} else {enable=ui.button(crate::tr!("开启", "Enable")).clicked();}
                     settings_state_chip(ui,on);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{
+                        ui.spacing_mut().item_spacing.y=2.0;
+                        ui.label(egui::RichText::new(self.navigation_page_name(page)).size(15.0).strong().color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
+                        ui.add(egui::Label::new(egui::RichText::new(description).size(11.5).color(settings_color(ctx,Color32::from_gray(175),Color32::from_gray(90)))).wrap());
+                    });
                 });
             });
             if !on {
