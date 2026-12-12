@@ -2606,6 +2606,7 @@ impl LocalPlugins {
         let record = &self.records[id];
         let package = record.package.as_ref().unwrap();
         let manifest = &package.manifest;
+        let settings = manifest.settings.clone();
         let has_settings = manifest.has_settings();
         let supports_pinned = self.pinned_name(id).is_some();
         #[cfg(windows)]
@@ -2791,7 +2792,7 @@ impl LocalPlugins {
         }
         if has_settings {
             ui.add_space(4.0);
-            let notice_id = ui.make_persistent_id("plugin-save-result");
+            let notice_id = ui.make_persistent_id(("plugin-save-result", id));
             let save = ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let save = ui.add(egui::Button::new(egui::RichText::new(crate::tr!("保存设置", "Save settings")).color(Color32::WHITE))
@@ -2804,6 +2805,8 @@ impl LocalPlugins {
             }).inner;
             if save || submit {
                 let values = self.drafts[id].clone();
+                let invalid = script_settings::invalid_setting(&settings, &values)
+                    .map(|(field, _)| field.key.clone());
                 let notice = match self.save(id, values) {
                     Ok(()) => {
                         ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
@@ -2811,6 +2814,10 @@ impl LocalPlugins {
                     }
                     Err(error) => error.to_string(),
                 };
+                if let Some(key) = invalid {
+                    ui.data_mut(|data| data.insert_temp(
+                        egui::Id::new(("plugin-setting-scroll", id, key.as_str())), true));
+                }
                 ui.data_mut(|data| data.insert_temp(notice_id, notice));
             }
         }

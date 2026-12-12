@@ -2134,16 +2134,8 @@ impl LocalPlugins {
             }
             values
         };
-        if !r
-            .package
-            .as_ref()
-            .unwrap()
-            .manifest
-            .settings
-            .iter()
-            .all(|f| v.get(&f.key).is_some_and(|s| valid_field(f, s)))
-        {
-            return Err(fail("请检查设置格式和取值范围"));
+        if let Some((field, reason)) = script_settings::invalid_setting(&r.package.as_ref().unwrap().manifest.settings, &v) {
+            return Err(fail(&format!("「{}」{reason}", field.label)));
         }
         #[cfg(windows)]
         let keep_sources = matches!(r.source_grant(), Some(SourceGrant::HttpsSources { .. }))

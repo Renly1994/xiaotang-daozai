@@ -6,7 +6,10 @@ use crate::{
 use chrono::{Datelike, Local, Months, NaiveDate, Timelike};
 
 pub(super) fn field_row(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String) -> bool {
-    ui.push_id(&field.key, |ui| {
+    let problem = super::super::script_settings::invalid_reason(field, value);
+    let scroll_id = egui::Id::new(("plugin-setting-scroll", plugin, field.key.as_str()));
+    let scroll = ui.data_mut(|data| data.remove_temp::<bool>(scroll_id)).unwrap_or_default();
+    let result = ui.push_id(&field.key, |ui| {
         if field.kind == "list" {
             list_field(ui, plugin, field, value)
         } else {
@@ -30,7 +33,17 @@ pub(super) fn field_row(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &
             }
             submit
         }
-    }).inner
+    });
+    if scroll {
+        result.response.scroll_to_me(Some(egui::Align::Center));
+        ui.ctx().request_repaint();
+    }
+    if let Some(problem) = problem {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {problem}"));
+        });
+    }
+    result.inner
 }
 
 fn field_label<'a>(plugin: &str, field: &'a Field) -> &'a str {
@@ -401,6 +414,19 @@ fn list_item_summary(plugin: &str, row: &Values) -> (String, String) {
     }
 }
 
+fn row_title(row: &Values) -> String {
+    row.values()
+        .map(|value| value.trim())
+        .find(|value| {
+            !value.is_empty()
+                && !matches!(*value, "true" | "false")
+                && !value.starts_with("http")
+                && NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err()
+        })
+        .map(|value| format!(" · {value}"))
+        .unwrap_or_default()
+}
+
 fn list_field(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String) -> bool {
     struct CityDrag(egui::Id, usize);
 
@@ -533,6 +559,8 @@ fn list_field(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String
         ui.push_id(("editor", i), |ui| ui.group(|ui| {
                 if add_label.is_some() {
                     ui.strong(format!("编辑 {}", list_item_summary(plugin, row).0));
+                } else {
+                    ui.strong(format!("第 {} 行{}", i + 1, row_title(row)));
                 }
                 for child in children {
                     let repeats = day_list && child.key == "yearly"
