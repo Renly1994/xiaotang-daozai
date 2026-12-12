@@ -61,6 +61,7 @@ internal struct DesktopAttachment
 
 internal sealed class LayerPixels : IDisposable
 {
+    internal Rectangle Bounds { get; private set; }
     internal readonly IntPtr Dc, Pixels;
     internal readonly Graphics Canvas;
     private readonly IntPtr dib, previous;
@@ -68,6 +69,7 @@ internal sealed class LayerPixels : IDisposable
 
     internal LayerPixels(Rectangle bounds)
     {
+        Bounds = bounds;
         try
         {
             Dc = Native.CreateCompatibleDC(IntPtr.Zero);
@@ -92,12 +94,19 @@ internal sealed class LayerPixels : IDisposable
         }
     }
 
-    internal bool Present(IntPtr window, Rectangle bounds)
+    internal void MoveTo(int x, int y)
+    {
+        if (Bounds.X == x && Bounds.Y == y) return;
+        Canvas.TranslateTransform(Bounds.X - x, Bounds.Y - y);
+        Bounds = new Rectangle(x, y, Bounds.Width, Bounds.Height);
+    }
+
+    internal bool Present(IntPtr window)
     {
         Canvas.Flush(FlushIntention.Sync);
         // 显式提交覆盖层的位置和大小，避免系统接受绘制却不显示窗沿积雪。
-        var at = new Native.Point(bounds.X, bounds.Y);
-        var size = new Native.Point(bounds.Width, bounds.Height);
+        var at = new Native.Point(Bounds.X, Bounds.Y);
+        var size = new Native.Point(Bounds.Width, Bounds.Height);
         var origin = new Native.Point(0, 0);
         var alpha = new Native.Blend { Opacity = 255, Format = 1 };
         return Native.UpdateLayeredWindow(window, IntPtr.Zero, ref at, ref size, Dc, ref origin, 0, ref alpha, 2);
@@ -115,6 +124,8 @@ internal sealed class LayerPixels : IDisposable
 
 internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
 {
+    private readonly ScreenLayer layer;
+    private Snowfall pending;
     private readonly DesktopAttachment desktop;
     private readonly Rectangle bounds, sceneryBounds;
     private readonly LayerPixels surface, scenery;
@@ -124,6 +135,7 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
 
     internal DesktopSnowLayer(DesktopAttachment desktop, ScreenLayer layer, Native.Point position)
     {
+        this.layer = layer;
         this.desktop = desktop;
         bounds = layer.Bounds;
         sceneryBounds = Decorations.SceneryBounds(layer);
@@ -138,7 +150,7 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
         {
             // Explorer 的壁纸窗口可能接收逐像素透明提交却不显示，桌面子窗口使用色键。
             if (!Native.SetLayeredWindowAttributes(Handle, DesktopDamage.ColorKey, 255, 3)) throw new Win32Exception();
-            surface = new LayerPixels(bounds);
+            surface = new LayerPixels(new Rectangle(bounds.X, bounds.Y, bounds.Width, Math.Min(512, bounds.Height)));
             scenery = new LayerPixels(sceneryBounds);
             damage = new DesktopDamage(bounds, sceneryBounds);
         }
@@ -160,30 +172,30 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
             || Native.FindWindowEx(other.Parent, Handle, "WorkerW", null) == other.WallpaperWindow;
     }
 
-    internal bool TryDraw(Snowfall snow, ScreenLayer layer, bool interacting)
+    internal bool TryDraw(Snowfall snow, bool interacting)
     {
         if (Handle == IntPtr.Zero || !Native.IsWindowVisible(visible ? Handle : desktop.Parent)) return false;
         long now = Stopwatch.GetTimestamp();
-        if (interacting || !visible) DrawScenery(snow, layer, now);
-        snow.MarkDesktopDamage(layer, damage);
-        damage.Restore(surface, scenery);
-        snow.DrawSnowflakes(surface.Canvas, layer, surface);
-        snow.DrawDesktopFragments(surface.Canvas, layer, surface);
-        surface.Canvas.Flush(FlushIntention.Sync);
-        damage.ApplyColorKey(surface);
+        if (interacting || !visible) DrawScenery(snow, now);
         bool showing = !visible;
         if (showing)
         {
             visible = Native.SetWindowPos(Handle, desktop.IconWindow, 0, 0, 0, 0, 0x253) && Native.IsWindowVisible(Handle);
             if (!visible || !Matches(desktop)) return false;
         }
-        if ((showing || damage.HasChanges) && !Present(showing)) return false;
+        Native.Rect exposed;
+        if (Native.GetUpdateRect(Handle, out exposed, false))
+            damage.Mark(new Rectangle(bounds.X + exposed.Left, bounds.Y + exposed.Top,
+                exposed.Right - exposed.Left, exposed.Bottom - exposed.Top), false);
+        snow.MarkDesktopDamage(layer, damage);
+        damage.Prepare();
+        if ((showing || damage.HasChanges) && !Present(snow, showing)) return false;
         // 慢速变化的灯串和地面积雪在提交后准备，飘雪不用等这一轮绘制。
-        if (now >= nextScenery) DrawScenery(snow, layer, now);
+        if (now >= nextScenery) DrawScenery(snow, now);
         return true;
     }
 
-    private void DrawScenery(Snowfall snow, ScreenLayer layer, long now)
+    private void DrawScenery(Snowfall snow, long now)
     {
         scenery.Canvas.Clear(Color.Transparent);
         snow.DrawDesktopScenery(scenery.Canvas, layer);
@@ -192,20 +204,35 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
         nextScenery = now + Stopwatch.Frequency / 30;
     }
 
-    private bool Present(bool showing)
+    private bool Present(Snowfall snow, bool showing)
     {
         IntPtr region = showing ? IntPtr.Zero : damage.CreatePaintRegion();
+        if (!showing && region == IntPtr.Zero) return false;
         painted = false;
         bool invalidated = Native.InvalidateRgn(Handle, region, false);
         if (region != IntPtr.Zero) Native.DeleteObject(region);
-        return invalidated && Native.UpdateWindow(Handle) && painted && Native.GdiFlush();
+        pending = snow;
+        try { return invalidated && Native.UpdateWindow(Handle) && painted; }
+        finally { pending = null; }
     }
 
-    internal void Hide()
+    private bool PaintBands(IntPtr target, Native.Rect area)
     {
-        if (!visible) return;
-        Native.ShowWindow(Handle, 0);
-        visible = false;
+        if (area.Right <= area.Left || area.Bottom <= area.Top) return false;
+        int height = surface.Bounds.Height;
+        for (int top = area.Top / height * height; top < area.Bottom; top += height)
+        {
+            surface.MoveTo(bounds.X, bounds.Y + top);
+            damage.Restore(surface, scenery);
+            pending.DrawSnowflakes(surface.Canvas, layer, surface);
+            pending.DrawDesktopFragments(surface.Canvas, layer, surface);
+            surface.Canvas.Flush(FlushIntention.Sync);
+            damage.ApplyColorKey(surface);
+            // BeginPaint 的裁剪区只接收脏块。复用同一块像素内存前先完成本次复制。
+            if (!Native.BitBlt(target, area.Left, top, area.Right - area.Left, Math.Min(height, area.Bottom - top),
+                surface.Dc, area.Left, 0, 0x00cc0020) || !Native.GdiFlush()) return false;
+        }
+        return true;
     }
 
     protected override void WndProc(ref Message message)
@@ -216,11 +243,12 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
             IntPtr target = Native.BeginPaint(Handle, out paint);
             if (target != IntPtr.Zero)
             {
-                var area = paint.Area;
-                painted = area.Right > area.Left && area.Bottom > area.Top
-                    && Native.BitBlt(target, area.Left, area.Top, area.Right - area.Left, area.Bottom - area.Top,
-                        surface.Dc, area.Left, area.Top, 0x00cc0020);
-                Native.EndPaint(Handle, ref paint);
+                try
+                {
+                    if (pending != null) painted = PaintBands(target, paint.Area);
+                    else damage.Mark(bounds, false);
+                }
+                finally { Native.EndPaint(Handle, ref paint); }
             }
             message.Result = IntPtr.Zero;
             return;

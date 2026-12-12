@@ -9,7 +9,8 @@ internal sealed class DesktopDamage
     private readonly Rectangle bounds, scenery;
     private readonly int columns, rows;
     private readonly byte[] tiles;
-    private readonly int[] blankRow, regionData;
+    private readonly int[] blankRow;
+    private int[] regionData;
     private readonly List<Rectangle> spans = new List<Rectangle>();
 
     internal DesktopDamage(Rectangle bounds, Rectangle scenery)
@@ -20,7 +21,6 @@ internal sealed class DesktopDamage
         rows = (bounds.Height + TileHeight - 1) / TileHeight;
         tiles = new byte[columns * rows];
         blankRow = new int[bounds.Width];
-        regionData = new int[8 + tiles.Length * 4];
         Mark(bounds, false);
     }
 
@@ -36,32 +36,42 @@ internal sealed class DesktopDamage
             for (int x = left; x <= right; x++) tiles[y * columns + x] |= flag;
     }
 
-    internal unsafe void Restore(LayerPixels surface, LayerPixels background)
+    internal void Prepare()
     {
         spans.Clear();
-        int width = bounds.Width;
+        for (int row = 0; row < rows; row++)
+        {
+            int top = row * TileHeight, bottom = Math.Min(bounds.Height, top + TileHeight);
+            int index = row * columns;
+            for (int col = 0; col < columns;)
+            {
+                if (tiles[index + col] == 0) { col++; continue; }
+                int left = col * TileWidth;
+                do { tiles[index + col] >>= 1; col++; }
+                while (col < columns && tiles[index + col] != 0);
+                int right = Math.Min(bounds.Width, col * TileWidth);
+                spans.Add(Rectangle.FromLTRB(left, top, right, bottom));
+            }
+        }
+    }
+
+    internal unsafe void Restore(LayerPixels surface, LayerPixels background)
+    {
+        int width = bounds.Width, offset = surface.Bounds.Top - bounds.Top;
         int* target = (int*)surface.Pixels.ToPointer(), source = (int*)background.Pixels.ToPointer();
         int sceneTop = scenery.Top - bounds.Top, sceneBottom = scenery.Bottom - bounds.Top;
         fixed (int* blank = blankRow)
         {
-            for (int row = 0; row < rows; row++)
+            foreach (var span in spans)
             {
-                int top = row * TileHeight, bottom = Math.Min(bounds.Height, top + TileHeight);
-                int index = row * columns;
-                for (int col = 0; col < columns;)
+                if (span.Top >= offset + surface.Bounds.Height) break;
+                if (span.Bottom <= offset) continue;
+                int bytes = span.Width * sizeof(int);
+                int bottom = Math.Min(span.Bottom, offset + surface.Bounds.Height);
+                for (int y = Math.Max(span.Top, offset); y < bottom; y++)
                 {
-                    if (tiles[index + col] == 0) { col++; continue; }
-                    int left = col * TileWidth;
-                    do { tiles[index + col] >>= 1; col++; }
-                    while (col < columns && tiles[index + col] != 0);
-                    int right = Math.Min(width, col * TileWidth);
-                    spans.Add(Rectangle.FromLTRB(left, top, right, bottom));
-                    int bytes = (right - left) * sizeof(int);
-                    for (int y = top; y < bottom; y++)
-                    {
-                        int* rowSource = y >= sceneTop && y < sceneBottom ? source + (y - sceneTop) * width + left : blank;
-                        Buffer.MemoryCopy(rowSource, target + y * width + left, bytes, bytes);
-                    }
+                    int* rowSource = y >= sceneTop && y < sceneBottom ? source + (y - sceneTop) * width + span.Left : blank;
+                    Buffer.MemoryCopy(rowSource, target + (y - offset) * width + span.Left, bytes, bytes);
                 }
             }
         }
@@ -72,10 +82,15 @@ internal sealed class DesktopDamage
         const ulong emptyPair = ((ulong)ColorKey << 32) | ColorKey;
         const ulong solid = 0xfc000000fc000000UL, rgb = 0x00ffffff00ffffffUL;
         int* pixels = (int*)surface.Pixels.ToPointer();
+        int offset = surface.Bounds.Top - bounds.Top;
         foreach (var span in spans)
-            for (int y = span.Top; y < span.Bottom; y++)
+        {
+            if (span.Top >= offset + surface.Bounds.Height) break;
+            if (span.Bottom <= offset) continue;
+            int bottom = Math.Min(span.Bottom, offset + surface.Bounds.Height);
+            for (int y = Math.Max(span.Top, offset); y < bottom; y++)
             {
-                int* pixel = pixels + y * bounds.Width + span.Left;
+                int* pixel = pixels + (y - offset) * bounds.Width + span.Left;
                 int i = 0;
                 for (; i + 3 < span.Width; i += 4)
                 {
@@ -92,6 +107,7 @@ internal sealed class DesktopDamage
                 }
                 for (; i < span.Width; i++) pixel[i] = ToColorKey(pixel[i]);
             }
+        }
     }
 
     private static int ToColorKey(int color)
@@ -108,6 +124,8 @@ internal sealed class DesktopDamage
     {
         // RGNDATAHEADER 后跟按行排列、不重叠的 RECT。
         int next = 8;
+        if (regionData == null || regionData.Length < 8 + spans.Count * 4)
+            regionData = new int[8 + spans.Capacity * 4];
         Rectangle area = spans[0];
         foreach (var span in spans)
         {
