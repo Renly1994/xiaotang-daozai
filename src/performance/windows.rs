@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 mod cpu_native;
 mod cpu_temperature;
+pub(super) use cpu_native::pause_probe;
 pub(crate) use cpu_native::{start_cpu_probe, NATIVE_CPU_AVAILABLE};
 mod gpu_power;
 

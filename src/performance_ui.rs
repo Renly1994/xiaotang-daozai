@@ -1650,7 +1650,13 @@ impl App {
             #[cfg(windows)]
             if native_available {
                 let sampling = self.performance.latest.native_sensor_active || self.performance.latest.cpu_package_temp;
-                let power_requested = self.settings.performance_metrics & Metric::POWER_MASK != 0;
+                // 正式版的显卡功耗不依赖需要管理员权限的 CPU 采集器。
+                let probe_power = if option_env!("DAOZAI_TEST_BUILD").is_some() {
+                    Metric::POWER_MASK
+                } else {
+                    Metric::CpuPower.bit()
+                };
+                let power_requested = self.settings.performance_metrics & probe_power != 0;
                 let label = if power_requested {
                     if sampling { crate::tr!("硬件采集已启动", "Hardware monitor running") }
                     else { crate::tr!("启动硬件采集", "Start hardware monitoring") }

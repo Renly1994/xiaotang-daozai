@@ -24,6 +24,7 @@ pub(crate) struct State {
     pub(crate) backdrop: Option<Backdrop>,
     pub(crate) demo: bool,
     step: usize,
+    step_origin: i64,
     list_page: Option<usize>,
     pub(crate) repaint_after: Option<std::time::Duration>,
     motion: motion::Motion,
@@ -118,7 +119,7 @@ impl App {
 
     pub(crate) fn page_time_island(&mut self, c: &Card, header: &Card, env: &Env, cmds: &mut Vec<Cmd>) {
         let now = weather_now(env);
-        let demo = crate::app::test_scenes_enabled() && self.time_island.demo;
+        let demo = self.time_island.demo;
         let weather_on = self.module_on(WEATHER_PAGE);
         let tasks = self.module_on(TODO_PAGE);
         let calendar = self.module_on(CALENDAR_PAGE);
@@ -153,25 +154,37 @@ impl App {
         let list_open = state.list_page.is_some();
         let muted = c.ghost();
         let c = if list_open { &muted } else { c };
-        let switch = crate::app::test_scenes_enabled().then(|| {
-            c.hit(318., 39., 63., 23., "island-example")
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-        });
+        let switch = c.hit(318., 39., 63., 23., "island-example")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let from = crate::skin_paint::shape_count(c.ui.ctx(), c.painter.layer_id());
         let mut jump = None;
 
         let max = (hours.len() - 1) * 4;
+        // 跨整点后时间轴起点前移，预览和带伞提醒仍指向原来的时刻。
+        let first = hours[0].at;
+        if !demo && state.step > 0 && state.step_origin != first {
+            let offset = state.step_origin + state.step as i64 * 900 - first;
+            state.step = if (0..=max as i64 * 900).contains(&offset) && offset % 900 == 0 {
+                (offset / 900) as usize
+            } else {
+                0
+            };
+        }
+        state.step_origin = first;
         let drag = c.hit_drag(LEFT - 4., Y - 7., SPAN + 8., 14., "island-timeline");
         let (pointer, origin) = c.ui.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin()));
         let held = drag.is_pointer_button_down_on() && origin.is_some_and(|pos| drag.rect.contains(pos));
         let on_track = pointer.filter(|&pos| {
             visible && c.live && drag.rect.contains(pos) && (drag.hovered() || held || drag.clicked())
         });
-        let next = on_track
+        let mut next = on_track
             .filter(|_| held || drag.clicked())
             .map_or(state.step, |pos| {
                 (((c.to_local(pos).x - LEFT) / SPAN * max as f32).round() as usize).min(max)
             });
+        if !demo && first + next as i64 * 900 <= now {
+            next = 0;
+        }
         if state.step != next {
             state.failed = false;
             state.step = next;
@@ -382,33 +395,31 @@ impl App {
         c.glow(x, Y, 15., paint::alpha(tint, 0.6));
         c.circle(x, Y, 6., Color32::WHITE);
 
-        if let Some(switch) = &switch {
-            c.fill(
-                319.,
-                41.,
-                61.,
-                19.,
-                9.5,
-                if light {
-                    Color32::from_white_alpha(if switch.hovered() { 225 } else { 156 })
-                } else {
-                    Color32::from_black_alpha(if switch.hovered() { 185 } else { 115 })
-                },
-            );
-            c.centered_text(
-                349.5,
-                50.5,
-                if demo {
-                    crate::tr!("退出演示", "End demo")
-                } else {
-                    crate::tr!("漫游", "Demo")
-                },
-                10.,
-                W::Semibold,
-                fg,
-                H::Center,
-            );
-        }
+        c.fill(
+            319.,
+            41.,
+            61.,
+            19.,
+            9.5,
+            if light {
+                Color32::from_white_alpha(if switch.hovered() { 225 } else { 156 })
+            } else {
+                Color32::from_black_alpha(if switch.hovered() { 185 } else { 115 })
+            },
+        );
+        c.centered_text(
+            349.5,
+            50.5,
+            if demo {
+                crate::tr!("退出演示", "End demo")
+            } else {
+                crate::tr!("漫游", "Demo")
+            },
+            10.,
+            W::Semibold,
+            fg,
+            H::Center,
+        );
         let reminder = wet && !demo && tasks && at - 600 > now + 59;
         if let Some(pos) = on_track {
             scrub_cursor(c, pos, held, view.night);
@@ -519,7 +530,7 @@ impl App {
         if let Some(page) = jump {
             self.show_page(page);
         }
-        if switch.is_some_and(|r| r.clicked()) {
+        if switch.clicked() {
             self.time_island = State {
                 demo: !demo,
                 step: if demo { 0 } else { 12 },

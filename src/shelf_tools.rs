@@ -148,6 +148,68 @@ fn write_image(op: Operation, files: &[PathBuf], out: &mut BufWriter<File>) -> i
     .map_err(io::Error::other)
 }
 
+struct PendingExport {
+    tmp: Option<PathBuf>,
+    name: String,
+}
+
+impl Drop for PendingExport {
+    fn drop(&mut self) {
+        if let Some(tmp) = &self.tmp {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+impl PendingExport {
+    // MoveFileW 不替换已有文件，重名时无需重新编码。
+    fn publish(mut self) -> io::Result<PathBuf> {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::MoveFileW;
+
+        let tmp = self.tmp.as_ref().unwrap();
+        let source = HSTRING::from(tmp.as_os_str());
+        let collision = [ERROR_ALREADY_EXISTS.to_hresult(), ERROR_FILE_EXISTS.to_hresult()];
+        for n in 1.. {
+            let dest = tmp.with_file_name(numbered(&self.name, n));
+            match unsafe { MoveFileW(&source, &HSTRING::from(dest.as_os_str())) } {
+                Ok(()) => {
+                    self.tmp = None;
+                    return Ok(dest);
+                }
+                Err(err) if collision.contains(&err.code()) => continue,
+                Err(err) => return Err(io::Error::other(err)),
+            }
+        }
+        unreachable!()
+    }
+}
+
+fn export(
+    dir: &Path,
+    name: &str,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<PendingExport> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    loop {
+        let i = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".daozai-{}-{i}.part", std::process::id()));
+        let file = match File::create_new(&tmp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let pending = PendingExport { tmp: Some(tmp), name: name.to_owned() };
+        let mut out = BufWriter::with_capacity(128 * 1024, file);
+        write(&mut out)?;
+        out.flush()?;
+        return Ok(pending);
+    }
+}
+
 fn process(op: Operation, files: &[PathBuf], dir: &Path) -> io::Result<Vec<PathBuf>> {
     if files.is_empty() || files.iter().any(|p| !p.is_file()) {
         return Err(io::Error::other("请选择可访问的文件，暂不处理文件夹"));
@@ -158,41 +220,22 @@ fn process(op: Operation, files: &[PathBuf], dir: &Path) -> io::Result<Vec<PathB
         Operation::Half => "缩小.png",
         Operation::Join => "长图.png",
     };
-    let mut outputs = Vec::new();
+    let mut pending = Vec::new();
     fs::create_dir_all(dir)?;
     let per_file = matches!(op, Operation::Compress | Operation::Half);
     for (i, path) in files.iter().enumerate() {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let name = format!("{}-{suffix}", stem.chars().take(80).collect::<String>());
-        let result = (|| -> io::Result<()> {
-            for n in 1.. {
-                let dest = dir.join(numbered(&name, n));
-                let file = match File::create_new(&dest) {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => return Err(err),
-                };
-                outputs.push(dest);
-                let mut out = BufWriter::with_capacity(128 * 1024, file);
-                match op {
-                    Operation::Zip => archive(files, &mut out)?,
-                    _ => write_image(op, &files[i..], &mut out)?,
-                }
-                return out.flush();
-            }
-            unreachable!()
-        })();
-        if let Err(err) = result {
-            for dest in outputs {
-                let _ = fs::remove_file(dest);
-            }
-            return Err(err);
-        }
+        pending.push(export(dir, &name, |out| match op {
+            Operation::Zip => archive(files, out),
+            _ => write_image(op, &files[i..], out),
+        })?);
         if !per_file {
             break;
         }
     }
-    Ok(outputs)
+    // 整批编码成功后才发布；后续改名失败也不按正式路径回删，避免误删被替换的文件。
+    pending.into_iter().map(PendingExport::publish).collect()
 }
 
 pub(crate) fn smart_label(p: &Path) -> Option<&'static str> {
@@ -411,6 +454,70 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shelf_tools_failed_batch_keeps_other_files_at_the_final_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "daozai-batch-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join("甲.png");
+        let first = export(&dir, "甲.png", |out| out.write_all(b"first")).unwrap();
+        let second = export(&dir, "乙.png", |_| {
+            assert!(!dest.exists(), "整批编码结束前不应出现正式文件");
+            fs::write(&dest, b"other")?;
+            Err(io::Error::other("后续图片编码失败"))
+        });
+        assert!(second.is_err());
+        drop(first);
+        assert_eq!(fs::read(&dest).unwrap(), b"other");
+        let ready = export(&dir, "甲.png", |out| out.write_all(b"ready")).unwrap();
+        let missing = export(&dir, "乙.png", |out| out.write_all(b"missing")).unwrap();
+        let published = ready.publish().unwrap();
+        fs::write(&published, b"replacement").unwrap();
+        fs::remove_file(missing.tmp.as_ref().unwrap()).unwrap();
+        assert!(missing.publish().is_err());
+        assert_eq!(fs::read(&published).unwrap(), b"replacement");
+        assert_eq!(fs::read(&dest).unwrap(), b"other");
+        fs::remove_file(published).unwrap();
+        fs::remove_file(dest).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn shelf_tools_publish_only_finished_files_and_keep_concurrent_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "daozai-export-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let name = "素材-打包.zip";
+        let dest = dir.join(name);
+        let failed = export(&dir, name, |out| {
+            out.write_all(b"partial")?;
+            out.flush()?;
+            assert!(!dest.exists());
+            Err(io::Error::other("写入中断"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let saved = export(&dir, name, |out| {
+            out.write_all(b"complete")?;
+            fs::write(&dest, b"other")
+        })
+        .unwrap()
+        .publish()
+        .unwrap();
+        assert_eq!(saved, dir.join("素材-打包 (2).zip"));
+        assert_eq!(fs::read(&dest).unwrap(), b"other");
+        assert_eq!(fs::read(&saved).unwrap(), b"complete");
+        fs::remove_file(dest).unwrap();
+        fs::remove_file(saved).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn shelf_tools_images_preserve_sources_and_rollback_bad_batch() {

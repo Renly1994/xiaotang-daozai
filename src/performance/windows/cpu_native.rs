@@ -23,11 +23,12 @@ struct Sample {
 }
 
 impl Sample {
+    fn active(&self, now: u64) -> bool {
+        self.version == 1 && self.tick != 0 && now.checked_sub(self.tick).is_some_and(|age| age <= 4_000)
+    }
+
     fn values(&self, now: u64) -> (Option<f32>, Option<f32>) {
-        if self.version != 1
-            || self.tick == 0
-            || now.checked_sub(self.tick).is_none_or(|age| age > 4_000)
-        {
+        if !self.active(now) {
             return (None, None);
         }
         let temperature = (self.celsius > 0. && self.celsius <= 150.).then_some(self.celsius);
@@ -63,9 +64,7 @@ pub(super) fn read() -> (Option<f32>, Option<f32>, bool) {
         if before == after && before == values.sequence && before & 1 == 0 {
             let now = GetTickCount64();
             let (temperature, watts) = values.values(now);
-            let active = values.version == 1 && values.tick != 0
-                && now.checked_sub(values.tick).is_some_and(|age| age <= 4_000);
-            (temperature, watts, active)
+            (temperature, watts, values.active(now))
         } else {
             (None, None, false)
         }
@@ -108,6 +107,10 @@ pub(crate) fn start_cpu_probe() -> Result<(), &'static str> {
     if !NATIVE_CPU_AVAILABLE {
         return Err(failed);
     }
+    // 模块重新开启后，首帧读数可能还没回到界面。
+    if read().2 {
+        return Ok(());
+    }
     if !pawnio_installed() {
         return Err(crate::tr!("请先安装 PawnIO 驱动", "Install the PawnIO driver first"));
     }
@@ -139,6 +142,16 @@ pub(crate) fn start_cpu_probe() -> Result<(), &'static str> {
         )
     };
     if result.0 as isize > 32 { Ok(()) } else { Err(failed) }
+}
+
+pub(in crate::performance) fn pause_probe() -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::System::Threading::CreateEventW;
+    let name = windows::core::HSTRING::from(format!(r"Local\Daozai.SensorPaused.{}", std::process::id()));
+    unsafe {
+        let handle = CreateEventW(None, true, true, &name).ok()?;
+        Some(OwnedHandle::from_raw_handle(handle.0))
+    }
 }
 
 #[derive(Default)]
@@ -262,7 +275,12 @@ mod tests {
         assert_eq!(sample.values(9_999), (None, None));
         sample.celsius = f32::NAN;
         assert_eq!(sample.values(10_020), (None, Some(24.)));
+        sample.watts = f32::NAN;
+        assert_eq!(sample.values(10_020), (None, None));
+        assert!(sample.active(10_020));
+        assert!(!sample.active(14_001));
         sample.version = 2;
+        assert!(!sample.active(10_020));
         assert_eq!(sample.values(10_020), (None, None));
     }
 }

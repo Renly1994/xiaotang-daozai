@@ -370,6 +370,8 @@ pub(crate) struct Monitor {
     #[cfg(windows)]
     worker: Option<Worker>,
     #[cfg(windows)]
+    probe_pause: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(windows)]
     temperature_since: Option<Instant>,
     #[cfg(windows)]
     cpu_power_hold: CpuPowerHold,
@@ -445,6 +447,8 @@ impl Monitor {
         {
             if !enabled {
                 if self.worker.take().is_some() {
+                    // 只暂停采集，不结束已授权的助手，重新开启后无需再次授权。
+                    self.probe_pause = windows::pause_probe();
                     self.latest = Reading::default();
                     self.history.clear();
                 }
@@ -453,6 +457,7 @@ impl Monitor {
                 self.latest.cpu_watts = None;
                 return;
             }
+            self.probe_pause = None;
             if temperature {
                 self.temperature_since.get_or_insert_with(Instant::now);
             } else if self.temperature_since.take().is_some() {
@@ -566,6 +571,11 @@ mod tests {
         queue.lock().unwrap().push_back((Instant::now(), reading));
         monitor.tick(true, false, false, true, &ctx);
         assert_eq!((monitor.latest.cpu_temp, monitor.latest.gpu_temp), (Some(55.), Some(65.)));
+        assert!(monitor.probe_pause.is_none());
+        monitor.tick(false, false, false, true, &ctx);
+        assert!(monitor.probe_pause.is_some());
+        monitor.tick(true, false, false, true, &ctx);
+        assert!(monitor.probe_pause.is_none());
     }
 
     #[test]

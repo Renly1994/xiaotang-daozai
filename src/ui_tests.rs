@@ -377,6 +377,52 @@ fn time_island_preview_is_isolated_and_preserves_hourly() {
 }
 
 #[test]
+fn time_island_keeps_preview_time_across_the_hour_then_returns_to_now() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h = H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    let shown = |h:&H,label:&str| h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label));
+    h.click(H::local(50.,182.));
+    h.frame(vec![]);
+    assert!(!shown(&h,"回到现在"),"已过去的刻度应归到现在");
+    h.click(H::local(111.,182.));
+    for clock in ["09:59:59","10:00:00","11:00:00"] {
+        h.frame_at_clock(vec![],60.,clock);
+        assert!(shown(&h,"11:15") && shown(&h,"回到现在"),"{clock} 时仍应预览 11:15");
+    }
+    h.frame_at_clock(vec![],60.,"11:16:00");
+    assert!(shown(&h,"11:16") && !shown(&h,"回到现在"));
+}
+
+#[test]
+fn time_island_reopens_at_now_from_hotkey_unread_and_same_page() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h = H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    for route in 0..3 {
+        h.click_text("漫游");
+        h.frame(vec![]);
+        h.click(H::local(80.,133.));
+        h.frame(vec![]);
+        assert!(h.app.time_island.demo && h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="返回")));
+        h.island_hotkey_pressed=true;
+        h.frame(vec![]);
+        h.hover(Pos2::new(2.,WIN_H-2.),0.5);
+        assert!(!h.app.open);
+        match route {
+            0=>h.island_hotkey_pressed=true,
+            1=>h.app.reveal_unread(),
+            _=>h.app.show_page(crate::app::TIME_ISLAND_PAGE),
+        }
+        h.hover(H::local(180.,70.),1.);
+        assert!(h.app.open && !h.app.time_island.demo);
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="09:41")));
+    }
+}
+
+#[test]
 fn time_island_real_forecast_matches_agenda_and_saves_one_reminder() {
     use chrono::TimeZone;
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
@@ -1805,6 +1851,7 @@ struct H {
     screen_locked: bool,
     fullscreen: bool,
     fullscreen_game: bool,
+    calendar_date: (&'static str, &'static str),
     island_hotkey_pressed: bool,
     browser_at_top: Option<bool>,
     file_drop_zone:Option<Rect>,
@@ -1826,12 +1873,15 @@ impl H {
         std::env::set_var("DAOZAI_DATA_DIR", &dir);
         let ctx = egui::Context::default();
         let app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 1e9 });
-        Self { ctx, app, t: 0.0, cursor_icon:Default::default(),cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,island_hotkey_pressed:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
+        Self { ctx, app, t: 0.0, cursor_icon:Default::default(),cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,calendar_date:("2026-10-28","10月28日 周三"),island_hotkey_pressed:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
         self.frame_at_refresh(events, 60.0);
     }
     fn frame_at_refresh(&mut self, events: Vec<egui::Event>, hz: f64) -> std::time::Duration {
+        self.frame_at_clock(events, hz, "09:41:00")
+    }
+    fn frame_at_clock(&mut self, events: Vec<egui::Event>, hz: f64, clock: &str) -> std::time::Duration {
         self.t += 1.0 / hz;
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::app::CANVAS_W, WIN_H))),
@@ -1848,9 +1898,9 @@ impl H {
         let env = Env {
             t: self.t,
             interaction_interval: std::time::Duration::from_secs_f64(1.0 / hz),
-            clock: "09:41:00".into(),
-            today: "2026-10-28".into(),
-            date: "10月28日 周三".into(),
+            clock: clock.into(),
+            today: self.calendar_date.0.into(),
+            date: self.calendar_date.1.into(),
             cursor: self.cursor,
             bt: self.bt.clone(),
             bt_ready: true,
@@ -8201,6 +8251,31 @@ fn smart_shelf_receipt_alert_requires_one_matching_task_and_click() {
 
 #[test]
 #[cfg(windows)]
+fn smart_shelf_errors_clear_when_changing_tabs() {
+    use crate::shelf_smart::SmartShelf;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.clipboard_history=true;
+    h.app.show_page(crate::app::SHELF_PAGE);
+    for tab in [0usize,1] {
+        let (sender,result)=std::sync::mpsc::channel();
+        drop(sender);
+        h.app.shelf_tab=tab;
+        h.app.smart_shelf=SmartShelf::Working{
+            result,_active:std::sync::Arc::new(()),start:std::time::Instant::now(),tab,action:None,
+        };
+        h.hover(H::local(300.,60.),0.8);
+        assert!(matches!(h.app.smart_shelf,SmartShelf::Error(..)));
+        let target=h.ctx.read_response(egui::Id::new(("card",true,("shelf-tab",1-tab)))).unwrap().rect;
+        h.click(target.center());
+        h.frame(vec![]);
+        assert_eq!(h.app.shelf_tab,1-tab);
+        assert!(matches!(h.app.smart_shelf,SmartShelf::Idle));
+    }
+}
+
+#[test]
+#[cfg(windows)]
 fn smart_shelf_asks_before_sending_and_returns_the_full_result() {
     use crate::shelf_smart::SmartShelf;
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
@@ -10675,6 +10750,8 @@ fn time_island_gallery(){
     let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_FEATURE_PREVIEW_DIR").unwrap());
     std::fs::create_dir_all(&dest).unwrap();
     let mut h=H::new();
+    // 点击刻度和导出画面必须使用同一天。
+    h.calendar_date=("2026-11-04","11月4日 周三");
     let start=chrono::Local.with_ymd_and_hms(2026,11,4,9,0,0).single().unwrap().timestamp();
     let hours=(0..12).map(|i|crate::weather::Hour{at:start+3600*i,hour:9+i as u32,code:Some(if i<9 {2}else{80}),temp:Some(24.-i as f32/2.),rain:Some(if i<9 {10}else{80}),day:i<9,..Default::default()}).collect();
     h.app.weather.snapshot=Some(crate::weather::Snapshot{hourly:hours,place:"杭州".into(),..Default::default()});

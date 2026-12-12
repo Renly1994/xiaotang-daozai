@@ -11,4 +11,3 @@ dotnet publish $project -c Release --no-restore @options -o $OutputDirectory `
 if ($LASTEXITCODE) { throw '无法构建 CPU 采集器' }
 & (Join-Path $OutputDirectory 'CpuTemperatureProbe.exe') --self-test
 if ($LASTEXITCODE) { throw 'CPU 采集器自检失败' }
-

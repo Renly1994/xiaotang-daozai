@@ -56,14 +56,19 @@ pub(crate) enum SmartShelf {
         lines: Vec<String>,
         pages: u32,
     },
-    Error(&'static str),
+    Error(usize, &'static str),
 }
 
 fn appointment(text: &str, now: NaiveDateTime) -> (String, Option<String>) {
     // 截图里常有手机状态栏的时间，优先取带日期、开场或相对时间的一行。
-    let time = Regex::new(r"(?:^|[^0-9])([0-9]{1,2})(?:[:：]([0-9]{2})|[点时](半|[0-9]{1,2})?)").unwrap();
+    // OCR 合并空格后，「12-20 时间」中的「20时」不是时刻。
+    let time = Regex::new(r"(?:^|[^0-9])([0-9]{1,2})(?:[:：]([0-9]{2})|[点时](半|[0-9]{1,2})|点|时(?:$|[^间]))").unwrap();
     // Windows 中文 OCR 可能把日期分隔符「-」读成「一」，也会拆开时分两位数。
-    let date = Regex::new(r"(?:(20[0-9]{2})[年./一-])?([0-9]{1,2})[月./一-]([0-9]{1,2})").unwrap();
+    // 保留「日期：12-20」，不把 14:05-15:00 中间的 05-15 当成月日。
+    let date = Regex::new(
+        r"(?:^|[^0-9:：点时])[:：]?(?:(20[0-9]{2})[年./一-])?([0-9]{1,2})[月./一-]([0-9]{1,2})(?:$|[^0-9:：])",
+    )
+    .unwrap();
     let lines: Vec<_> = text
         .lines()
         .map(|s| {
@@ -208,13 +213,16 @@ enum Reading {
     Pdf(Vec<String>, u32),
     MissingLanguage,
     NoText,
+    TooLarge,
     Invalid,
     Failed,
 }
 
 fn read_file(path: &Path) -> WinResult<Reading> {
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024) {
-        return Ok(Reading::Invalid);
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() > 64 * 1024 * 1024 => return Ok(Reading::TooLarge),
+        Ok(m) if m.is_file() => {}
+        _ => return Ok(Reading::Invalid),
     }
     unsafe {
         RoInitialize(RO_INIT_MULTITHREADED)?;
@@ -339,18 +347,22 @@ fn recognize(path: &Path, active: &Weak<()>) -> SmartShelf {
             SmartShelf::Review { text, title, due, path: Some(path.to_owned()) }
         }
         Reading::Pdf(lines, pages) => SmartShelf::Summary { lines, pages },
-        Reading::MissingLanguage => SmartShelf::Error(tr!(
+        Reading::MissingLanguage => SmartShelf::Error(0, tr!(
             "请在 Windows 语言设置中安装文字识别组件",
             "Install OCR in Windows language settings."
         )),
-        Reading::NoText => SmartShelf::Error(tr!(
+        Reading::NoText => SmartShelf::Error(0, tr!(
             "没有识别出足够的文字，请检查清晰度和系统语言",
             "No readable text. Check image quality and language."
         )),
+        Reading::TooLarge => SmartShelf::Error(0, tr!(
+            "文件超过 64 MB，请先缩小或拆分",
+            "Reduce the file to 64 MB or less."
+        )),
         Reading::Invalid => {
-            SmartShelf::Error(tr!("文件过大或格式不支持，请缩小文件后再试", "Try a smaller file or PNG."))
+            SmartShelf::Error(0, tr!("文件过大或格式不支持，请缩小文件后再试", "Try a smaller file or PNG."))
         }
-        Reading::Failed => SmartShelf::Error(tr!(
+        Reading::Failed => SmartShelf::Error(0, tr!(
             "无法读取，请检查原件位置、格式或是否加密",
             "Check the file location, format and encryption."
         )),
@@ -376,14 +388,14 @@ impl SmartShelf {
             let output = if let Ok(_guard) = busy.try_lock() {
                 job(&weak)
             } else {
-                Self::Error(tr!("上一项正在收尾，请稍后再试", "Another item is finishing. Try again shortly."))
+                Self::Error(tab, tr!("上一项正在收尾，请稍后再试", "Another item is finishing. Try again shortly."))
             };
             if sender.send(output).is_ok() {
                 ctx.request_repaint();
             }
         });
         if spawn.is_err() {
-            return Self::Error(tr!("无法启动处理，请稍后重试", "Could not start. Try again later."));
+            return Self::Error(tab, tr!("无法启动处理，请稍后重试", "Could not start. Try again later."));
         }
         Self::Working { result, _active: active, start: Instant::now(), tab, action }
     }
@@ -391,15 +403,7 @@ impl SmartShelf {
 
 impl App {
     pub(crate) fn smart_shelf_file(&mut self, path: PathBuf, ctx: &eframe::egui::Context) {
-        self.smart_shelf = SmartShelf::start(ctx, 0, None, move |active| {
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024 * 1024) {
-                return SmartShelf::Error(tr!(
-                    "文件超过 64 MB，请先缩小或拆分",
-                    "Reduce the file to 64 MB or less."
-                ));
-            }
-            recognize(&path, active)
-        });
+        self.smart_shelf = SmartShelf::start(ctx, 0, None, move |active| recognize(&path, active));
     }
     pub(crate) fn smart_shelf_text(&mut self, text: String, ctx: &eframe::egui::Context) {
         self.smart_shelf = SmartShelf::start(ctx, 1, None, move |_| {
@@ -412,13 +416,11 @@ impl App {
         use SmartShelf::*;
         let tab = match &self.smart_shelf {
             Idle => return false,
-            Working { tab, .. } => *tab,
+            Working { tab, .. } | Error(tab, _) => *tab,
             Review { path: None, .. } | Confirm { .. } | Output { .. } => 1,
             _ => 0,
         };
-        if !matches!(self.smart_shelf, Error(_)) && tab != self.shelf_tab
-            || tab == 1 && !self.clipboard_active()
-        {
+        if tab != self.shelf_tab || tab == 1 && !self.clipboard_active() {
             self.smart_shelf = Idle;
             return false;
         }
@@ -430,10 +432,10 @@ impl App {
                 }
                 Err(_) if action.is_some() => {
                     self.smart_shelf =
-                        Error(tr!("API 请求超时或中断，请稍后重试", "API request timed out or stopped."))
+                        Error(tab, tr!("API 请求超时或中断，请稍后重试", "API request timed out or stopped."))
                 }
                 Err(_) => {
-                    self.smart_shelf = Error(tr!(
+                    self.smart_shelf = Error(tab, tr!(
                         "识别超时或中断，请缩小文件后重试",
                         "Recognition stopped. Try a smaller file."
                     ))
@@ -509,7 +511,7 @@ impl App {
                     false,
                 );
             }
-            Error(msg) => {
+            Error(_, msg) => {
                 line(71.0, msg, false);
                 if self.shelf_tab == 1 && button(262.0, 103.0, tr!("API 设置", "API settings"), true) {
                     setup(self);
@@ -655,6 +657,22 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn smart_shelf_time_ranges_do_not_turn_into_dates() {
+        let now = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        let due = |s| appointment(s, now).1;
+        assert_eq!(due("明天 14:05-15:00 开会").as_deref(), Some("2026-12-13 14:05"));
+        assert_eq!(due("明天 14：00 - 15：00 集合").as_deref(), Some("2026-12-13 14:00"));
+        assert_eq!(due("明天14点05-15点00开会").as_deref(), Some("2026-12-13 14:05"));
+        assert_eq!(due("后天14时05-15时00开会").as_deref(), Some("2026-12-14 14:05"));
+        assert_eq!(due("日期：12-20 时间 14点05-15点00").as_deref(), Some("2026-12-20 14:05"));
+        assert_eq!(due("14:05-15:00 开会\n2027-01-03").as_deref(), Some("2027-01-03 14:05"));
+        assert_eq!(due("12-20 14:05-15:00 开会").as_deref(), Some("2026-12-20 14:05"));
+        assert_eq!(due("日期：12-20 14:00").as_deref(), Some("2026-12-20 14:00"));
+        assert_eq!(due("日期：2027-01-03 14:00").as_deref(), Some("2027-01-03 14:00"));
+        assert_eq!(due("日期:2028-01-03 14:00").as_deref(), Some("2028-01-03 14:00"));
+    }
+
+    #[test]
     fn smart_shelf_appointment_requires_valid_time() {
         let now = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap().and_hms_opt(10, 0, 0).unwrap();
         let due = |s| appointment(s, now).1;
@@ -699,7 +717,7 @@ mod tests {
             SmartShelf::Review { text, due, .. } => {
                 assert_eq!(due.as_deref(), Some("2029-01-25 19:30"), "{text}")
             }
-            SmartShelf::Error(msg) => panic!("{msg}"),
+            SmartShelf::Error(_, msg) => panic!("{msg}"),
             _ => panic!("缺少待办预览"),
         }
         match read("report.pdf") {
@@ -707,7 +725,7 @@ mod tests {
                 assert_eq!(pages, 1);
                 assert_eq!(lines.len(), 3, "{lines:?}");
             }
-            SmartShelf::Error(msg) => panic!("{msg}"),
+            SmartShelf::Error(_, msg) => panic!("{msg}"),
             _ => panic!("缺少本机摘句"),
         }
     }

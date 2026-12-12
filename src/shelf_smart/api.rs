@@ -240,13 +240,11 @@ impl App {
             if response.changed() {
                 api.notice = None;
             }
-            if secret {
-                response.on_hover_text(tr!(
-                    "直接输入或使用密码管理器，避免密钥留在剪贴板历史中",
-                    "Type the key or use a password manager to avoid clipboard history."
-                ));
-            }
         }
+        settings_hint(ui, tr!(
+            "建议直接输入密钥或使用密码管理器，避免密钥留在剪贴板历史中。",
+            "Type your key or use a password manager to keep it out of clipboard history."
+        ));
         let entered = !api.key.is_empty();
         ui.horizontal(|ui| {
             if ui.button(tr!("保存 API", "Save API")).clicked() {
@@ -287,7 +285,7 @@ pub(super) fn run(target: Target, action: Action, text: String, active: &Weak<()
     };
     match task() {
         Ok(text) => SmartShelf::Output { action, text, offsets: vec![0] },
-        Err(message) => SmartShelf::Error(message),
+        Err(message) => SmartShelf::Error(1, message),
     }
 }
 
