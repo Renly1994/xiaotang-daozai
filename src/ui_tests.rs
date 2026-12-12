@@ -250,7 +250,7 @@ fn time_island_weather_strip_previews_all_scenes_without_changing_real_data() {
     let mut h=H::new();
     h.app.show_page(crate::app::TIME_ISLAND_PAGE);
     h.hover(H::local(180.,70.),1.);
-    h.click_text("漫游时光岛");
+    h.click_text("漫游");
     h.hover(H::local(180.,70.),0.2);
     let has=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains(label)));
     for (i,(clock,label)) in [
@@ -278,7 +278,7 @@ fn time_island_scrubs_and_hides_the_pointer_only_on_the_track() {
     let mut h=H::new();
     h.app.show_page(crate::app::TIME_ISLAND_PAGE);
     h.hover(H::local(180.,70.),1.);
-    h.click_text("漫游时光岛");
+    h.click_text("漫游");
     let is_time=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label));
     let button=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
     for y in [95.,155.,172.,192.,201.] {
@@ -312,7 +312,7 @@ fn time_island_animates_only_when_open_and_visible() {
     h.hover(H::local(180.,70.),1.);
     let moving=crate::bar_layout::animations_enabled() && h.ctx.style().animation_time>0.;
     assert_eq!(h.app.time_island.repaint_after.is_some(),moving);
-    h.click_text("漫游时光岛");
+    h.click_text("漫游");
     h.hover(H::local(75.,133.),0.8);
     h.click(H::local(75.,133.));
     h.frame(vec![]);
@@ -341,7 +341,7 @@ fn time_island_rain_keeps_moving_after_entry() {
     let mut h=H::new();
     h.app.show_page(crate::app::TIME_ISLAND_PAGE);
     h.hover(H::local(180.,70.),1.);
-    h.click_text("漫游时光岛");
+    h.click_text("漫游");
     h.frame(vec![]);
     h.click(H::local(209.5,182.));
     h.hover(H::local(180.,70.),2.);
@@ -363,7 +363,7 @@ fn time_island_preview_is_isolated_and_preserves_hourly() {
     h.app.show_page(crate::app::TIME_ISLAND_PAGE);
     h.hover(H::local(180.,70.),1.);
     h.frame(vec![]);
-    h.click_text("漫游时光岛");
+    h.click_text("漫游");
     h.frame(vec![]);
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="17:00")));
     h.click(H::local(209.5,182.));

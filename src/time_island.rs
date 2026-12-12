@@ -401,7 +401,7 @@ impl App {
                 if demo {
                     crate::tr!("退出演示", "End demo")
                 } else {
-                    crate::tr!("漫游时光岛", "Demo")
+                    crate::tr!("漫游", "Demo")
                 },
                 10.,
                 W::Semibold,
