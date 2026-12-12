@@ -65,7 +65,7 @@ pub const FLARE_H: f32 = 16.0; // 外翻收敛高度
 pub const RAD: f32 = 33.0; // 底部圆角
 pub const WIN_W: f32 = 640.0; // 窗口（透明画布）
 pub const CANVAS_W: f32 = WIN_W + 320.0; // 保留右侧通知及阴影的完整空间，原岛仍按 WIN_W 定位。
-pub const WIN_H: f32 = 378.0 + PAGE_SHORTCUT_ROW_H; // 性能页展开 360 高，再留出投影
+pub const WIN_H: f32 = if cfg!(all(windows, feature="wry")) { 840.0 + PAGE_SHORTCUT_ROW_H } else { 378.0 + PAGE_SHORTCUT_ROW_H }; // 性能页展开 360 高，再留出投影
 /// 胶囊皮肤与屏幕顶边的间隙。
 pub const PILL_GAP: f32 = 6.0;
 
@@ -489,6 +489,7 @@ mod blur_piece_tests {
 pub struct FrameOut {
     /// 原生窗口应保留的可见区域（相对 `win` 左上角）。
     pub region: Rect,
+    pub island_body: Rect,
     /// 毛玻璃 + 系统模糊时，替代 `region` 的贴合轮廓；其余情况为 None。
     pub glass: Option<Vec<GlassShape>>,
     /// 是否在 glass 轮廓下方显示系统模糊；兼容渲染只借轮廓裁剪时为 false。
@@ -1069,6 +1070,7 @@ pub struct App {
     pub(crate) media: NowPlaying,
     pub(crate) music_artwork: Option<(std::sync::Arc<egui::ColorImage>,egui::TextureHandle)>,
 
+    pub calendar_content_height:f32,
     forced_open_until:f64,
     pub(crate) mouse_passthrough_enabled: bool,
     #[cfg(windows)]
@@ -1349,7 +1351,7 @@ impl App {
             mouse_passthrough_enabled: false,
             #[cfg(windows)]
             island_hotkey_error: false,
-            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            calendar_content_height:480.0, forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -2130,6 +2132,20 @@ impl App {
     pub fn page(&self) -> usize {
         self.page
     }
+    #[cfg(feature="sdk-js")]
+    pub fn has_calendar_journal_page(&self) -> bool {
+        self.status_pages.iter().any(|(id, _)| id == "xugcc.calendar-notes")
+    }
+
+    #[cfg(feature="sdk-js")]
+    pub fn active_status_plugin(&self) -> Option<&str> {
+        self.page.checked_sub(PAGE_NAMES.len()).and_then(|index| self.status_pages.get(index)).map(|(id,_)| id.as_str())
+    }
+
+    pub fn keep_surface_open(&mut self) {
+        if self.open { self.forced_open_until = self.t + 0.4; }
+    }
+
     pub fn is_plugin_status_page(&self) -> bool {
         self.page >= PAGE_NAMES.len()
     }
@@ -2329,7 +2345,7 @@ impl App {
     }
 
     #[cfg(feature="sdk-js")]
-    pub(crate) fn show_status_page(&mut self, id: &str) {
+    pub fn show_status_page(&mut self, id: &str) {
         if self.plugins.is_pinned_component(id) {
             self.open_plugin_settings(id);
             return;
@@ -2378,7 +2394,7 @@ impl App {
         self.expand_page();
     }
 
-    fn navigate_page(&mut self,next:bool) {
+    pub fn navigate_page(&mut self,next:bool) {
         let pages:Vec<_>=self.navigation_pages().collect();
         let Some(position)=pages.iter().position(|&page|page==self.page) else {return;};
         let offset=if next {1} else {pages.len()-1};
@@ -2712,6 +2728,8 @@ impl App {
         {
             if let Some(index)=self.page.checked_sub(PAGE_NAMES.len()) {
                 let page=self.status_pages.get(index);
+                #[cfg(all(windows,feature="wry"))]
+                if page.is_some_and(|(id,_)|id=="xugcc.calendar-notes"){return self.calendar_content_height+60.0;}
                 #[cfg(windows)]
                 if page.is_some_and(|(id, _)| id == crate::christmas_desktop::PLUGIN_ID) {
                     return christmas_ui::PAGE_HEIGHT;
@@ -3622,6 +3640,7 @@ impl App {
         #[cfg(not(all(windows, feature="sdk-js")))]
         let file_drop_zone = shelf_drop_zone();
         FrameOut {
+            island_body: rel(panel),
             geometry_transitioning,
             region: rel(floating_toast.into_iter().chain(self.shelf_menu_rect.map(|r|r.union(r + ctx.style().visuals.popup_shadow.margin()).expand(1.0 / ctx.pixels_per_point()))).fold(region,Rect::union).intersect(ui.max_rect())),
             glass: glass_region,
@@ -5135,6 +5154,8 @@ impl App {
         }
         #[cfg(feature="sdk-js")]
         if let Some((id,_))=page.checked_sub(PAGE_NAMES.len()).and_then(|index|self.status_pages.get(index)) {
+            #[cfg(all(windows,feature="wry"))]
+            if id=="xugcc.calendar-notes" { return; }
             let backdrop=crate::plugin_status_ui::StatusBackdrop{
                 palette:self.island_palette(),island:self.island_overlay_fill(),
             };

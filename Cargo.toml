@@ -27,7 +27,7 @@ required-features = ["record"]
 
 [features]
 record = []
-sdk-js = ["dep:ab_glyph"]
+sdk-js = ["dep:ab_glyph", "wry"]
 sdk-material = [
   "dep:bytemuck", "dep:pollster",
   "eframe/direct-composition",
@@ -37,6 +37,7 @@ sdk-material = [
   "windows/Win32_System_WinRT_Direct3D11", "windows/Win32_System_WinRT_Graphics_Capture",
 ]
 sdk-wasm = ["dep:wasmi"]
+wry = ["dep:wry"]
 
 [patch.crates-io]
 imap = { path = "vendor/imap" }
@@ -147,6 +148,7 @@ imap = "2.4"
 imap-proto = "0.10.2"
 native-tls = "0.2"
 keyring = { version = "3", features = ["windows-native"] }
+wry = { version = "0.55", default-features = false, features = ["protocol"], optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 egui-wgpu = { version = "0.31", default-features = false, features = ["surface-test"] }
