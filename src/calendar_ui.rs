@@ -330,6 +330,13 @@ impl App {
         merge_entries(self.calendar_sources(calendar::month_start(day)).filter(|(event,_)|occurs_on(event,day)))
     }
 
+    pub(crate) fn timed_entries(&self, day:NaiveDate, start:i64, end:i64)->Vec<Entry<'_>> {
+        let month=calendar::month_start(day);
+        let next=day.succ_opt().map(calendar::month_start).filter(|&m|m!=month);
+        let entries=self.calendar_sources(month).chain(next.into_iter().flat_map(|m|self.calendar_sources(m)));
+        merge_entries(entries.filter(|(e,_)| !e.all_day && e.start<=end && (e.start>=start || e.end.is_some_and(|t|t>start))))
+    }
+
     fn calendar_upcoming_entries(&self, day:NaiveDate, today:NaiveDate, now:i64)->Vec<(NaiveDate, Entry<'_>)> {
         let month=calendar::month_start(day);
         // 月末也可以用已有的日常同步结果补上次月日程。
