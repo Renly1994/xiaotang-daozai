@@ -40,9 +40,11 @@ fn phone_records_stay_out_of_wireless_devices_and_battery_targets() {
         endpoint("xiaomi-classic", "AABBCCDDEE01", None),
         endpoint("xiaomi-ble", "AABBCCDDEE02", None),
         endpoint("xiaomi-history", "AABBCCDDEE03", None),
+        endpoint("oneplus-ble", "AABBCCDDEE08", None),
     ];
-    for device in &mut phones {
-        device.name = "Xiaomi 15".into();
+    for (idx, device) in phones.iter_mut().enumerate() {
+        device.name = if idx == 3 { "一加 Ace 6T".into() } else { "Xiaomi 15".into() };
+        device.ble = idx == 1 || idx == 3;
         device.kind = super::super::device_kind(&device.name, false, None);
     }
     let mut phone = endpoint("system-phone", "AABBCCDDEE04", Some("phone"));

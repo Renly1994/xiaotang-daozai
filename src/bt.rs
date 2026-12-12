@@ -95,11 +95,24 @@ fn device_kind(name: &str, classic: bool, class: Option<u32>) -> DeviceKind {
         }
     }
     if any(&["headphone", "headset", "耳机"]) { return Headphones; }
-    // 手机互联端点可能没有蓝牙类别，例如 Windows 只上报「Xiaomi 15」。
+    // 手机互联端点可能没有蓝牙类别，例如 Windows 只上报「Xiaomi 15」或「一加 Ace 6T」。
     let xiaomi_phone = matches!(words.as_slice(),
         ["xiaomi" | "小米", model] | ["xiaomi" | "小米", model, "pro" | "ultra" | "lite"]
             if model.len() == 2 && model.bytes().all(|byte| byte.is_ascii_digit()));
-    if xiaomi_phone || name.contains("iphone") || name.contains("手机") || word("smartphone") {
+    let is_oneplus_model = |s: &str| {
+        let digits = s.trim_end_matches(|c: char| matches!(c, 't' | 'r' | 's' | 'v'));
+        matches!(digits.len(), 1..=2) && digits.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let oneplus_phone = match words.as_slice() {
+        ["oneplus" | "一加", "ace", model, ..] => is_oneplus_model(model),
+        ["oneplus" | "一加", model] | ["oneplus" | "一加", model, "pro" | "ultra" | "turbo"] => is_oneplus_model(model),
+        [first, rest @ ..] if first.starts_with("一加") => {
+            let tail = &first["一加".len()..];
+            (tail == "ace" && rest.first().is_some_and(|model| is_oneplus_model(model))) || is_oneplus_model(tail)
+        }
+        _ => false,
+    };
+    if xiaomi_phone || oneplus_phone || name.contains("iphone") || name.contains("手机") || word("smartphone") {
         Phone
     } else {
         Other
@@ -162,11 +175,20 @@ mod tests {
 
     #[test]
     fn identifies_phones_without_misclassifying_peripherals_from_the_same_brand() {
-        for name in ["Xiaomi 15", "Xiaomi 15 Ultra", "小米 15", "我的iPhone", "我的手机"] {
+        for name in [
+            "Xiaomi 15", "Xiaomi 15 Ultra", "小米 15",
+            "一加 Ace 6T", "一加Ace 6T", "一加 Ace 5 Pro", "一加 13", "OnePlus Ace 6T", "OnePlus 13R",
+            "我的iPhone", "我的手机",
+        ] {
             assert_eq!(device_kind(name, false, None), DeviceKind::Phone, "{name}");
         }
         assert_eq!(device_kind("Xiaomi Buds 5", false, None), DeviceKind::Earbuds);
         assert_eq!(device_kind("Xiaomi Wireless Mouse", false, None), DeviceKind::Mouse);
+        assert_eq!(device_kind("OnePlus Buds Pro 3", false, None), DeviceKind::Earbuds);
+        assert_eq!(device_kind("OnePlus Watch 2", false, None), DeviceKind::Watch);
+        assert_eq!(device_kind("一加平板 Pro", false, None), DeviceKind::Tablet);
+        assert_eq!(device_kind("OnePlus Pad 2", false, None), DeviceKind::Other);
+        assert_eq!(device_kind("OnePlus Stylo 2", false, None), DeviceKind::Other);
         assert_eq!(device_kind("已改名的鼠标", true, Some(2 << 8)), DeviceKind::Phone);
         assert_eq!(device_kind("已改名的键盘", false, Some(1 << 6)), DeviceKind::Phone);
     }
