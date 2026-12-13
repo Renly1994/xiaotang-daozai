@@ -1,4 +1,5 @@
 //! 自动避让设置与正在运行的应用选择。
+use crate::settings_search_focus::{self, Target};
 use eframe::egui::{self,Color32,Rect,Vec2};
 use crate::{extras::{settings_card,settings_label,setting_row},model::Settings};
 use std::sync::mpsc::{self,Receiver};
@@ -93,7 +94,7 @@ impl Picker {
     pub(crate) fn settings(&mut self,ui:&mut egui::Ui,settings:&mut Settings) {
         settings_label(ui,crate::tr!("自动避让", "Auto-avoid apps"));
         settings_card(ui,|ui|{
-            setting_row(ui,crate::tr!("自动避让", "Auto-avoid apps"),crate::tr!("下列应用遮住岛时，岛会收成细线", "Shrink to a thin line when an app listed below covers the island"),&mut settings.browser_minimal);
+            settings_search_focus::row(ui, Target::AutoAvoid, |ui| setting_row(ui,crate::tr!("自动避让", "Auto-avoid apps"),crate::tr!("下列应用遮住岛时，岛会收成细线", "Shrink to a thin line when an app listed below covers the island"),&mut settings.browser_minimal));
             ui.add_enabled_ui(settings.browser_minimal,|ui|{
                 ui.separator();
                 setting_row(ui,crate::tr!("常用浏览器", "Popular browsers"),crate::tr!("前台浏览器窗口遮住岛时避让", "Shrink when the active browser window covers the island"),&mut settings.avoid_browsers);

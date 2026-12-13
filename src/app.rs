@@ -1088,6 +1088,9 @@ pub struct App {
     horizontal_width: f32,
     pub(crate) settings_focus_requested:bool,
     pub(crate) settings_tab:usize,
+    pub(crate) settings_search: String,
+    pub(crate) settings_search_selection: Option<egui::Id>,
+    pub(crate) settings_search_focus: Option<crate::settings_search_focus::Focus>,
     #[cfg(feature="sdk-js")]
     pub(crate) settings_plugin:Option<String>,
     pub(crate) settings_category:usize,
@@ -1344,6 +1347,9 @@ impl App {
             media_anchor: (String::new(), 0.0, 0.0, false),
             media: NowPlaying::default(),
             music_artwork: None,
+            settings_search: String::new(),
+            settings_search_selection: None,
+            settings_search_focus: None,
             #[cfg(feature="sdk-js")]
             settings_plugin:None,
             mouse_passthrough_enabled: false,
