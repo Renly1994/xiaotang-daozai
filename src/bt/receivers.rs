@@ -88,7 +88,10 @@ fn receiver_snapshot_with_metadata(
             }
             // 只匹配完整 USB 设备的硬件 ID，复合设备的 MI_* 子接口不会单独出现。
             let is_haute_4ds = hardware == "VID_054C&PID_0CE6";
-            let name = if is_haute_4ds {
+            let is_wob_wired = hardware == "VID_36B0&PID_3075";
+            let name = if is_wob_wired {
+                "WOB 雨75 V2 USB 键盘"
+            } else if is_haute_4ds {
                 if !super::usb_battery_protocols::haute_4ds_present(&instance) {
                     return None;
                 }
@@ -190,7 +193,7 @@ fn receiver_snapshot_with_metadata(
             Some(Device {
                 id: format!("usb:{instance}"),
                 name: name.into(),
-                kind: if is_haute_4ds { DeviceKind::Gamepad } else { DeviceKind::Receiver24G },
+                kind: if is_wob_wired { DeviceKind::Keyboard } else if is_haute_4ds { DeviceKind::Gamepad } else { DeviceKind::Receiver24G },
                 receiver_icon_kind,
                 ..Default::default()
             })
@@ -587,6 +590,10 @@ fn match_candidates(
         if !halo_worker::valid_receiver(&receiver) {
             continue;
         }
+        // 雨75有线实例仍在设备列表展示，不参与 2.4G 接收器适配。
+        if (receiver.vid, receiver.pid) == (0x36b0, 0x3075) {
+            continue;
+        }
         let known = devices.iter().find(|device| device.id == id);
         let usages = usb_hid::interface_usages(instance);
         if known.is_none() && !usages.iter().any(|&(_, page, usage)| {
@@ -745,6 +752,25 @@ fn run_scans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_keyboards_and_mouse_keep_physical_instances_and_connection_kinds() {
+        let ids = [r"USB\VID_35BB&PID_D00E\MOUSE", r"USB\VID_36B0&PID_3071\DONGLE",
+            r"USB\VID_36B0&PID_3075\CABLE", r"USB\VID_36B0&PID_3075\CABLE",
+            r"USB\VID_36B0&PID_3079\UPDATE"];
+        let devices = receiver_snapshot_with_metadata(None, ids, |_| None, |id| {
+            id.contains("VID_35BB").then_some(DeviceKind::Mouse)
+        });
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].icon_kind(), DeviceKind::Mouse);
+        assert_eq!(devices[1].kind, DeviceKind::Receiver24G);
+        assert_eq!(devices[1].icon_kind(), DeviceKind::Keyboard);
+        assert_eq!(devices[2].kind, DeviceKind::Keyboard);
+        assert!(devices[2].name.contains("USB"));
+        assert!(!devices[2].name.contains("2.4G"));
+        assert_eq!(devices.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ids[..3].iter().map(|id| format!("usb:{id}")).collect::<Vec<_>>());
+    }
     use crate::bt::compat::builtin_data;
     use serde_json::json;
 
@@ -1020,6 +1046,41 @@ mod tests {
         assert!(matches!(second.recv_timeout(Duration::from_secs(4)),Err(mpsc::RecvTimeoutError::Disconnected)));
         drop(service);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn smart_match_excludes_wired_rainy75_but_keeps_both_wireless_receivers() {
+        let devices = [
+            usb_battery::native_receiver_fixture("VID_35BB&PID_D00E", 70),
+            usb_battery::native_receiver_fixture("VID_36B0&PID_3071", 37),
+            usb_battery::native_receiver_fixture("VID_36B0&PID_3075", 38),
+        ];
+        let instances = devices.iter().map(|d| d.id.strip_prefix("usb:").unwrap().to_owned()).collect::<Vec<_>>();
+        let mut battery = usb_battery::Poller::new();
+        battery.sync(&devices, None, Instant::now(), false);
+        let rows = match_candidates(&instances, &devices, &battery, &Enhancement::default());
+        assert_eq!(rows.iter().map(|row| row.usb.as_str()).collect::<Vec<_>>(), ["35BB:D00E", "36B0:3071"]);
+        assert!(rows.iter().all(|row| row.known && row.route != "None"));
+        assert_eq!(devices[2].kind, DeviceKind::Keyboard);
+        assert_eq!(devices[2].battery, Some(38));
+        assert_eq!(devices[2].reading.as_ref().unwrap().source, BatterySource::UsbWired);
+    }
+
+    #[test]
+    fn smart_match_with_only_wired_rainy75_has_no_receiver_even_before_a_reading() {
+        let mut wired = usb_battery::native_receiver_fixture("VID_36B0&PID_3075", 38);
+        let instances = [wired.id.strip_prefix("usb:").unwrap().to_owned()];
+        for sampled in [true, false] {
+            if !sampled {
+                wired.battery = None;
+                wired.reading = None;
+            }
+            let devices = [wired.clone()];
+            let mut battery = usb_battery::Poller::new();
+            battery.sync(&devices, None, Instant::now(), false);
+            assert_eq!(battery.protocol(&wired.id), Some(super::super::compat::BatteryProtocol::WobRainy75V2));
+            assert!(match_candidates(&instances, &devices, &battery, &Enhancement::default()).is_empty());
+        }
     }
 
     #[test]

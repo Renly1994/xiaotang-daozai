@@ -67,7 +67,7 @@ fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option
         BatteryProtocol::MchoseM7Ultra => mchose::read_m7_ultra(instance),
         BatteryProtocol::MchoseA5ProMax => mchose::read_a5_pro_max(instance),
         BatteryProtocol::AlienwareAw610m => aw610m::read(instance),
-        BatteryProtocol::HecateEx7Ultra => None, // 持久会话由原生轮询器负责。
+        BatteryProtocol::HecateEx7Ultra | BatteryProtocol::WobRainy75V2 => None, // 持久会话由原生轮询器负责。
         BatteryProtocol::Haute4ds => {
             let mut handle = haute_4ds_collection(instance)?.open_read_only()?;
             let reply = handle.get_feature(0xf9, Instant::now() + Duration::from_millis(350))?;

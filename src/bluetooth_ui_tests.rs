@@ -388,6 +388,8 @@ fn wireless_native_receiver_readings_reach_list_detail_and_resident() {
         ("VID_373B&PID_11D9", 95, DeviceKind::Mouse),
         ("VID_0461&PID_4EC0", 66, DeviceKind::Mouse),
         ("VID_35BB&PID_D00E", 70, DeviceKind::Mouse),
+        ("VID_36B0&PID_3071", 37, DeviceKind::Keyboard),
+        ("VID_36B0&PID_3075", 38, DeviceKind::Keyboard),
     ] {
         let mut h=H::new();
         h.app.settings.bluetooth_battery_notifications=false;
@@ -407,6 +409,11 @@ fn wireless_native_receiver_readings_reach_list_detail_and_resident() {
         assert!(texts(&h).contains(&label));
         assert!(!texts(&h).iter().any(|s|s=="2.4G"));
         assert_eq!(h.app.wireless_resident().iter().find(|d|d.id==receiver.id).unwrap().icon_kind(),icon);
+        if id=="VID_36B0&PID_3075" {
+            assert_eq!(receiver.kind,DeviceKind::Keyboard);
+            assert_eq!(receiver.reading.as_ref().unwrap().source,BatterySource::UsbWired);
+            assert!(texts(&h).iter().any(|s|s.contains("USB 有线电量")));
+        }
     }
 }
 

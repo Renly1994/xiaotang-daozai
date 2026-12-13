@@ -41,7 +41,10 @@ impl Drop for Owner {
 }
 
 pub(super) fn persistent(protocol: BatteryProtocol) -> bool {
-    matches!(protocol, BatteryProtocol::HecateEx7Ultra)
+    matches!(
+        protocol,
+        BatteryProtocol::HecateEx7Ultra | BatteryProtocol::WobRainy75V2
+    )
 }
 
 trait Io {
@@ -53,16 +56,34 @@ trait Io {
 }
 impl Io for usb_hid::Handle {
     fn write(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), TransferError> {
-        self.write_status(bytes, deadline)
+        let result = self.write_status(bytes, deadline);
+        #[cfg(test)]
+        if std::env::var_os("DAOZAI_HID_TRACE").is_some() {
+            eprintln!("HID write {:02x?}: {:?}", bytes, result);
+        }
+        result
     }
     fn read(&mut self, deadline: Instant) -> Result<Vec<u8>, TransferError> {
-        self.read_status(deadline)
+        let result = self.read_status(deadline);
+        #[cfg(test)]
+        if std::env::var_os("DAOZAI_HID_TRACE").is_some() {
+            match &result {
+                Ok(frame) => eprintln!(
+                    "HID read len={} prefix={:02x?}",
+                    frame.len(),
+                    &frame[..frame.len().min(12)]
+                ),
+                Err(error) => eprintln!("HID read {:?}", error),
+            }
+        }
+        result
     }
 }
 
 struct Session {
     io: Box<dyn Io>,
     protocol: BatteryProtocol,
+    wired: bool,
 }
 impl Session {
     fn open(id: &str, protocol: BatteryProtocol) -> Option<Self> {
@@ -71,6 +92,7 @@ impl Session {
         Some(Self {
             io: Box::new(usb_hid::open_persistent(id, page, usage, input, output)?),
             protocol,
+            wired: hardware == "VID_36B0&PID_3075",
         })
     }
 
@@ -87,16 +109,33 @@ impl Session {
                 )?;
                 self.reply(deadline, stop, parse_hecate)
             }
+            BatteryProtocol::WobRainy75V2 => {
+                if !self.wired {
+                    self.io.write(
+                        &[0, 0xbe, 0x93, 5, 1, 0xed],
+                        self.io.now() + Duration::from_millis(500),
+                    )?;
+                    self.reply(self.io.now() + Duration::from_millis(1500), stop, wob_echo)?;
+                }
+                if stop.load(Ordering::Acquire) {
+                    return Err(TransferError::Failed);
+                }
+                self.io.write(
+                    &[0, 0xbe, 0xbb, 4, 0xed],
+                    self.io.now() + Duration::from_millis(500),
+                )?;
+                self.reply(self.io.now() + Duration::from_secs(2), stop, parse_wob)
+            }
             _ => Err(TransferError::Failed),
         }
     }
 
-    fn reply(
+    fn reply<T>(
         &mut self,
         deadline: Instant,
         stop: &AtomicBool,
-        parse: fn(&[u8]) -> Option<(u8, Option<bool>)>,
-    ) -> Result<(u8, Option<bool>), TransferError> {
+        parse: fn(&[u8]) -> Option<T>,
+    ) -> Result<T, TransferError> {
         while self.io.now() < deadline && !stop.load(Ordering::Acquire) {
             let slice = deadline.min(self.io.now() + Duration::from_millis(100));
             match self.io.read(slice) {
@@ -116,6 +155,9 @@ impl Session {
 fn descriptor(protocol: BatteryProtocol, hardware: &str) -> Option<(u16, u16, usize, usize)> {
     match (protocol, hardware) {
         (BatteryProtocol::HecateEx7Ultra, "VID_35BB&PID_D00E") => Some((0xff1c, 0x92, 64, 64)),
+        (BatteryProtocol::WobRainy75V2, "VID_36B0&PID_3071" | "VID_36B0&PID_3075") => {
+            Some((0xff60, 0x61, 257, 257))
+        }
         _ => None,
     }
 }
@@ -123,6 +165,43 @@ fn descriptor(protocol: BatteryProtocol, hardware: &str) -> Option<(u16, u16, us
 fn parse_hecate(frame: &[u8]) -> Option<(u8, Option<bool>)> {
     (frame.len() >= 10 && frame.starts_with(&[4, 0, 0, 0x1a]) && frame[8] <= 100)
         .then(|| (frame[8], Some(frame[9] & 1 != 0)))
+}
+
+fn wob_frame(frame: &[u8]) -> &[u8] {
+    if frame.starts_with(&[0, 0xbe]) {
+        &frame[1..]
+    } else {
+        frame
+    }
+}
+
+fn wob_echo(frame: &[u8]) -> Option<()> {
+    wob_frame(frame)
+        .starts_with(&[0xbe, 0x93, 5, 1, 0xed])
+        .then_some(())
+}
+
+fn parse_wob(frame: &[u8]) -> Option<(u8, Option<bool>)> {
+    let frame = wob_frame(frame);
+    if frame.len() < 6 || !frame.starts_with(&[0xbe, 0xbb]) {
+        return None;
+    }
+    // 实机无线固件还会返回 10 字节帧；电量和充电字段的位置相同。
+    let length = match frame[2] {
+        0 | 6 => 6,
+        10 => 10,
+        _ => return None,
+    };
+    (frame.len() >= length && frame[3] <= 100 && frame[length - 1] == 0xed)
+        .then(|| (frame[3], Some(frame[4] != 0)))
+}
+
+fn source(protocol: BatteryProtocol, id: &str) -> BatterySource {
+    if protocol == BatteryProtocol::WobRainy75V2 && id.starts_with("usb:USB\\VID_36B0&PID_3075\\") {
+        BatterySource::UsbWired
+    } else {
+        BatterySource::UsbReceiver
+    }
 }
 
 struct Query {
@@ -162,11 +241,14 @@ impl Worker {
                     if session.is_none() {
                         session = open();
                     }
+                    let source = session
+                        .as_ref()
+                        .map_or(BatterySource::UsbReceiver, |s| source(s.protocol, &owner.0));
                     let result = session.as_mut().map(|s| s.sample(&stopped));
                     let reading = match result {
                         Some(Ok((percent, charging))) => Some(BatteryReading::new(
                             percent,
-                            BatterySource::UsbReceiver,
+                            source,
                             Instant::now(),
                             charging,
                         )),

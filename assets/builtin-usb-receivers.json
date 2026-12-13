@@ -1,4 +1,5 @@
 [
+  { "vid": "36B0", "pid": "3071", "name": "WOB 雨75 V2 键盘 2.4G 接收器", "battery_protocol": "wob-rainy75-v2" },
   { "vid": "35BB", "pid": "D00E", "name": "HECATE EX7 Ultra 2.4G 接收器", "battery_protocol": "hecate-ex7-ultra" },
   { "vid": "2717", "pid": "5055", "name": "小米无线键鼠套装 2" },
   { "vid": "045E", "pid": "07A5", "name": "微软无线接收器" },
