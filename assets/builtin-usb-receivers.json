@@ -1,4 +1,5 @@
 [
+  { "vid": "35BB", "pid": "D00E", "name": "HECATE EX7 Ultra 2.4G 接收器", "battery_protocol": "hecate-ex7-ultra" },
   { "vid": "2717", "pid": "5055", "name": "小米无线键鼠套装 2" },
   { "vid": "045E", "pid": "07A5", "name": "微软无线接收器" },
   { "vid": "045E", "pid": "07B2", "name": "微软无线接收器" },

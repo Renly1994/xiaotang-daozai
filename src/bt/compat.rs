@@ -28,6 +28,7 @@ pub(super) enum BatteryProtocol {
     MchoseA5ProMax,
     Haute4ds,
     AlienwareAw610m,
+    HecateEx7Ultra,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +144,7 @@ impl ReceiverTable {
                 Some("mchose-m7-ultra") => Some(BatteryProtocol::MchoseM7Ultra),
                 Some("mchose-a5-pro-max") => Some(BatteryProtocol::MchoseA5ProMax),
                 Some("alienware-aw610m") => Some(BatteryProtocol::AlienwareAw610m),
+                Some("hecate-ex7-ultra") => Some(BatteryProtocol::HecateEx7Ultra),
                 Some(id)
                     if id.is_empty()
                         || id.len() > 32

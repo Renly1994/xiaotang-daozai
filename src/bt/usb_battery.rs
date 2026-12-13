@@ -15,6 +15,9 @@ const MAX_READS: usize = 4;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(20);
 
+#[path = "usb_battery_session.rs"]
+mod session;
+
 type Read = fn(&str, BatteryProtocol) -> usb_battery_protocols::NativeRead;
 
 #[derive(Default)]
@@ -27,10 +30,11 @@ struct TargetUpdate {
 static ACTIVE_READS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub(super) fn is_reading(id: &str) -> bool {
-    ACTIVE_READS
+    let reading = ACTIVE_READS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .contains(id)
+        .contains(id);
+    reading || session::owns(id)
 }
 
 struct ReadSlot(String);
@@ -64,7 +68,7 @@ fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
         CompXKeyboard => Some(DeviceKind::Keyboard),
         Haute4ds => Some(DeviceKind::Gamepad),
         InphicIn10 | InphicOm6239 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax
-        | AlienwareAw610m => {
+        | AlienwareAw610m | HecateEx7Ultra => {
             Some(DeviceKind::Mouse)
         }
         HyperXCloudIiCore | HyperXCloudIiiS | HyperXCloudAlpha2 | SteelSeriesNova7 | SteelSeriesNovaElite => {
@@ -84,6 +88,7 @@ struct Target {
     task: Option<Receiver<TargetUpdate>>,
     reading: Option<BatteryReading>,
     device_name: Option<&'static str>,
+    session: Option<session::Worker>,
 }
 
 impl Target {
@@ -94,6 +99,7 @@ impl Target {
             task: None,
             reading: None,
             device_name: None,
+            session: None,
         }
     }
 
@@ -211,6 +217,17 @@ impl Poller {
                     .receiver_icon_kind
                     .or_else(|| native_icon_kind(target.protocol, &device.id));
                 if target.task.is_none() && now >= target.next_read && !blocked(&device.id) {
+                    if session::persistent(target.protocol) {
+                        if target.session.is_none() {
+                            target.session = session::Worker::start(&device.id, target.protocol);
+                            if target.session.is_none() {
+                                target.next_read = now + RETRY_INTERVAL;
+                                continue;
+                            }
+                        }
+                        target.task = target.session.as_ref().and_then(session::Worker::request);
+                        continue;
+                    }
                     let Some(slot) = ReadSlot::acquire(&device.id) else {
                         continue;
                     };

@@ -387,6 +387,7 @@ fn wireless_native_receiver_readings_reach_list_detail_and_resident() {
         ("VID_258A&PID_01BB", 50, DeviceKind::Keyboard),
         ("VID_373B&PID_11D9", 95, DeviceKind::Mouse),
         ("VID_0461&PID_4EC0", 66, DeviceKind::Mouse),
+        ("VID_35BB&PID_D00E", 70, DeviceKind::Mouse),
     ] {
         let mut h=H::new();
         h.app.settings.bluetooth_battery_notifications=false;
