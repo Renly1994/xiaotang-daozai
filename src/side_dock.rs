@@ -166,7 +166,7 @@ impl App {
             let mid = y + h / 2.0;
             match item {
                 SideItem::Clock => {
-                    let text=self.settings.clock_text(&env.clock);
+                    let text=self.settings.clock_text(crate::app::shown_time(env).0);
                     let (hour, minute) = side_clock(&text);
                     let top=mid-if self.settings.clock_seconds {8.0}else{1.0};
                     c.text(cx, top, &hour, 13.5, W::Bold, theme::WHITE, H::Center);
