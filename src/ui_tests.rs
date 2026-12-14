@@ -8564,8 +8564,9 @@ fn mail_html_headings_scale_with_the_body_font(){
     }
 }
 
+#[cfg(windows)]
 #[test]
-fn mail_microsoft_settings_only_explains_unsupported_access(){
+fn mail_microsoft_settings_offers_browser_login_without_password(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.open_mail_settings();h.ctx.set_embed_viewports(false);
     h.app.mail.accounts.clear();h.app.mail.form.provider=crate::mail::Provider::Microsoft;
@@ -8578,9 +8579,10 @@ fn mail_microsoft_settings_only_explains_unsupported_access(){
     for _ in 0..3{let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
     let child=output.lock().unwrap().take().unwrap();
     let texts=child.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text()),_=>None}).collect::<Vec<_>>();
-    assert!(texts.iter().any(|t|t.contains("OAuth")&&t.contains("暂不支持")),"应明确说明微软邮箱的支持状态");
-    for absent in ["使用 Microsoft 登录","可留空，在浏览器选择账号","输入邮箱授权码","测试连接","保存并开始监控","应用 ID"]{
-        assert!(!texts.iter().any(|t|t.contains(absent)),"暂不支持时不应出现误导入口：{absent}");
+    assert!(texts.iter().any(|t|*t=="使用 Microsoft 登录"));
+    assert!(texts.iter().any(|t|t.contains("客户端 ID")));
+    for absent in ["输入邮箱授权码","测试连接","保存并开始监控","暂不支持"]{
+        assert!(!texts.iter().any(|t|t.contains(absent)),"微软登录不应出现密码入口：{absent}");
     }
     assert!(h.app.mail.accounts.is_empty());
     assert!(!h.app.pending.iter().any(|cmd|matches!(cmd,crate::app::Cmd::MailTest(..)|crate::app::Cmd::OpenUrl(_))));
@@ -8604,7 +8606,7 @@ fn mail_microsoft_custom_host_and_address_disable_password_actions(){
         h.app.mail.form.password.clear();h.app.mail.note.clear();
         for _ in 0..3{let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
         let child=output.lock().unwrap().take().unwrap();
-        assert!(child.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==crate::mail::MICROSOFT_UNSUPPORTED)));
+        assert!(child.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==crate::mail::MICROSOFT_LOGIN_HINT)));
         for label in ["测试连接","保存并开始监控"]{
             let point=child.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==label=>Some(t.visual_bounding_rect().center()),_=>None}).unwrap();
             for pressed in [true,false]{
@@ -8619,7 +8621,7 @@ fn mail_microsoft_custom_host_and_address_disable_password_actions(){
 }
 
 #[test]
-#[ignore="按需导出微软邮箱暂不支持提示的实际画面"]
+#[ignore="按需导出微软邮箱登录入口的实际画面"]
 fn mail_microsoft_settings_gallery(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_MAIL_GALLERY_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
@@ -8630,17 +8632,17 @@ fn mail_microsoft_settings_gallery(){
         h.app.mail.form.email="student@example.edu".into();h.app.mail.form.custom.host="outlook.office365.com".into();
         let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
         egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
-            let id=viewport.ids.this;let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,1300.0))),
+            let id=viewport.ids.this;let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,560.0))),
                 viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.5),..Default::default()})).collect(),..Default::default()};
             *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
         });
-        let mut raster=crate::preview_raster::Raster::new(1035,1950);
+        let mut raster=crate::preview_raster::Raster::new(1035,840);
         for frame in 0..4{
             let root=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));raster.update_textures(&root.textures_delta);
             let child=output.lock().unwrap().take().unwrap();raster.update_textures(&child.textures_delta);
             if frame==3{
                 raster.buf.fill([0.08,0.08,0.09,1.0]);raster.draw(&h.ctx.tessellate(child.shapes,child.pixels_per_point),child.pixels_per_point);
-                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);image::save_buffer(dest.join(if custom{"microsoft-custom-unsupported.png"}else{"microsoft-unsupported.png"}),&rgba,1035,1950,image::ColorType::Rgba8).unwrap();
+                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);image::save_buffer(dest.join(if custom{"microsoft-custom.png"}else{"microsoft-login.png"}),&rgba,1035,840,image::ColorType::Rgba8).unwrap();
             }raster.free_textures(&child.textures_delta);
         }
     }
@@ -9196,12 +9198,12 @@ fn mailbox_readability_gallery(){
         for account in h.app.mail.accounts.clone(){
             h.app.mail.manage.identities.insert(account.email.clone(),account.clone());
             let entries=h.app.mail.recent.iter().filter(|m|m.account==account.email).map(|m|(m.uid,m.uid%2==0)).collect();
-            h.app.mail.manage.data.insert((account.email,crate::mail_manage::Folder::Inbox),crate::mail_manage::Snapshot{validity:7,entries,items:vec![]});
+            h.app.mail.manage.data.insert((account.email,crate::mail_manage::Folder::Inbox),crate::mail_manage::Snapshot{graph_ids:Default::default(),validity:7,entries,items:vec![]});
         }
         if variant==3{
             h.app.mail.manage.trash=h.app.mail.recent.iter().take(2).cloned().map(|mut m|{m.code=None;m}).collect();
             h.app.mail.manage.trash_open=true;
-            h.app.mail.manage.data.insert(("work@qq.com".into(),crate::mail_manage::Folder::Trash),crate::mail_manage::Snapshot{validity:9,entries:vec![(1,true),(2,true)],items:vec![]});
+            h.app.mail.manage.data.insert(("work@qq.com".into(),crate::mail_manage::Folder::Trash),crate::mail_manage::Snapshot{graph_ids:Default::default(),validity:9,entries:vec![(1,true),(2,true)],items:vec![]});
         }
         h.app.show_page(5);
         let ppp=1.5;let mut raster=crate::preview_raster::Raster::new((crate::app::CANVAS_W*ppp)as usize,(WIN_H*ppp)as usize);
@@ -9616,7 +9618,8 @@ fn mail_report_save_and_failure_paths() {
     }
     fn click(h:&mut H,label:&str){
         frame(h,vec![]);frame(h,vec![]);
-        let point=h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==label=>Some(t.visual_bounding_rect().center()),_=>None}).unwrap();
+        // 代理选择器同时出现在账号列表和上层弹窗，点击最上层的同名选项。
+        let point=h.shapes.iter().rev().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==label=>Some(t.visual_bounding_rect().center()),_=>None}).unwrap_or_else(||panic!("未找到邮箱控件：{label}"));
         frame(h,vec![egui::Event::PointerMoved(point)]);
         for pressed in [true,false]{frame(h,vec![egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
     }
@@ -11959,7 +11962,7 @@ fn reader_actions_remain_bound_to_the_opened_mailbox() {
     let mut fresh=old.clone();fresh.subject="重建文件夹后的邮件".into();
     h.app.mail_event(crate::mail::Event::Status{account:old.account.clone(),status:crate::mail::Status::Ready});
     assert!(!h.app.mail_reader_ready(&old,Folder::Inbox));
-    h.app.mail_managed(Completed{request:Request{account:h.app.mail.accounts[0].clone(),folder:Folder::Inbox,validity:None,known:vec![],extra:vec![],action:Action::Load},result:Ok(Snapshot{validity:8,entries:vec![(old.uid,false)],items:vec![fresh]})});
+    h.app.mail_managed(Completed{request:Request{graph_ids:Default::default(),account:h.app.mail.accounts[0].clone(),folder:Folder::Inbox,validity:None,known:vec![],extra:vec![],action:Action::Load},result:Ok(Snapshot{graph_ids:Default::default(),validity:8,entries:vec![(old.uid,false)],items:vec![fresh]})});
     assert!(h.app.mail.reading.is_none());assert!(!h.app.mail_reader_ready(&old,Folder::Inbox));
 }
 
@@ -11994,7 +11997,7 @@ fn managed_mail_fixture()->H{
     h.app.mail.accounts=vec![account.clone()];
     h.app.mail.recent=(1..=3).map(|uid|crate::mail::Item{html:String::new().into(),received_unix:None,account:account.email.clone(),from:format!("发件人 {uid}"),subject:format!("测试邮件 {uid}"),time:format!("09:4{uid}"),code:None,summary:"完整的测试邮件正文。".repeat(10).into(),links:vec![],meeting:None,uid}).collect();
     h.app.mail.manage.identities.insert(account.email.clone(),account.clone());
-    h.app.mail.manage.data.insert((account.email,Folder::Inbox),Snapshot{validity:7,entries:vec![(1,false),(2,true),(3,true)],items:vec![]});
+    h.app.mail.manage.data.insert((account.email,Folder::Inbox),Snapshot{graph_ids:Default::default(),validity:7,entries:vec![(1,false),(2,true),(3,true)],items:vec![]});
     h.app.show_page(5);h.hover(H::local(220.0,80.0),1.0);h
 }
 
@@ -12068,12 +12071,12 @@ fn managed_mail_trash_icon_and_restore_keep_inbox_uid_separate(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=managed_mail_fixture();
     assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().starts_with("回收站"))),"回收站入口只显示图标");
     let item=h.app.mail.recent[0].clone();h.app.mail.manage.trash=vec![item];
-    h.app.mail.manage.data.insert(("manage@example.com".into(),Folder::Trash),Snapshot{validity:9,entries:vec![(1,true)],items:vec![]});
+    h.app.mail.manage.data.insert(("manage@example.com".into(),Folder::Trash),Snapshot{graph_ids:Default::default(),validity:9,entries:vec![(1,true)],items:vec![]});
     h.click(H::local(370.0,130.0));assert!(h.app.mail.manage.trash_open);
     h.hover(H::local(350.0,64.0),0.2);h.cmds.clear();h.click(H::local(350.0,64.0));
     let request=h.cmds.iter().find_map(|c|match c{crate::app::Cmd::MailManage(r)if r.action==(Action::Move{uid:1})=>Some(r.clone()),_=>None}).expect("回收站恢复按钮应提交移动操作");
     assert_eq!(request.folder,Folder::Trash);assert_eq!(request.validity,Some(9));
-    h.app.mail_managed(Completed{request,result:Ok(Snapshot{validity:9,entries:vec![],items:vec![]})});
+    h.app.mail_managed(Completed{request,result:Ok(Snapshot{graph_ids:Default::default(),validity:9,entries:vec![],items:vec![]})});
     assert!(h.app.mail.manage.trash.is_empty());assert_eq!(h.app.mail.recent.len(),3,"同 UID 的收件箱邮件不能被回收站恢复操作移除");
     assert!(h.app.mail.manage.data.contains_key(&("manage@example.com".into(),Folder::Inbox)),"恢复时应保留收件箱正文缓存的有效性，切回后只补读新增邮件");
     h.frame(vec![]);h.click(H::local(350.0,43.0));assert!(!h.app.mail.manage.trash_open);
@@ -12106,7 +12109,7 @@ fn mail_local_mode_persists_without_writing_to_the_server(){
     let path=crate::model::config_dir().join("mail-local-state.json");let saved=std::fs::read_to_string(&path).unwrap();
     assert!(!saved.contains("manage@example.com")&&!saved.contains("测试邮件"),"本机状态仅保存标识和操作标记");
     h.app.mail.manage=Default::default();h.app.mail.recent=original.clone();h.app.mail_reload_local();
-    h.app.mail_managed(Completed{request:Request{account,folder:Folder::Inbox,validity:Some(7),known:vec![],extra:vec![],action:Action::Load},result:Ok(snapshot)});
+    h.app.mail_managed(Completed{request:Request{graph_ids:Default::default(),account,folder:Folder::Inbox,validity:Some(7),known:vec![],extra:vec![],action:Action::Load},result:Ok(snapshot)});
     assert_eq!(h.app.mail.recent.len(),2,"重新读取服务器后，本机移除的邮件不能重新出现");assert_eq!(h.app.mail.manage.trash.len(),1);
     assert_eq!(h.app.mail_seen(&original[1],Folder::Inbox),Some(false),"本机已读状态必须跨重启保留");
     h.app.mail.manage.trash_open=true;h.app.mail_manage_request(Some("manage@example.com"),Folder::Trash,Action::Move{uid:1});

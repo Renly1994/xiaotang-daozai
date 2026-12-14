@@ -1981,6 +1981,59 @@ fn shortcut_control(ui: &mut egui::Ui, value: &mut String, example: &str, clear_
     });
 }
 
+#[cfg(windows)]
+impl crate::app::App {
+    fn microsoft_mail_login(&mut self, ui:&mut egui::Ui) {
+        let write=self.settings.mail_sync_operations;
+        if let Some(email)=&self.mail.form.microsoft_email{ui.label(email);}
+        settings_hint(ui,crate::tr!("在 Microsoft Entra 注册桌面应用，选择组织和个人账号，重定向 URI 填 http://localhost。仅填写公开 ID。","Register a desktop app in Entra for organizational and personal accounts with http://localhost as the redirect URI. Enter only the public ID."));
+        let busy=self.mail.form.microsoft_login.is_some();
+        ui.add_enabled_ui(!busy,|ui|{
+            settings_control_row(ui,crate::tr!("客户端 ID","Client ID"),80.0,|ui|{
+                ui.add(egui::TextEdit::singleline(&mut self.mail.form.microsoft_id).desired_width(310.0).hint_text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"))
+            });
+        });
+        settings_hint(ui,if write{
+            crate::tr!("同步已开启，将申请读取和整理邮件权限。授权凭据保存在 Windows 凭据管理器中。","Sync is on. Microsoft will ask for read and write access. Credentials stay in Windows Credential Manager.")
+        }else{
+            crate::tr!("只读邮件，在本机提取验证码。授权凭据保存在 Windows 凭据管理器中。","Read-only access. Codes are extracted locally. Credentials stay in Windows Credential Manager.")
+        });
+        if let Some(login)=&self.mail.form.microsoft_login{
+            use std::sync::mpsc::TryRecvError;
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            let result=match login.rx.try_recv(){
+                Ok(result)=>result,
+                Err(TryRecvError::Disconnected)=>Err("登录已中断，请重试".into()),
+                Err(TryRecvError::Empty)=>{
+                    if ui.button(crate::tr!("取消登录","Cancel sign-in")).clicked(){
+                        self.mail.form.microsoft_login=None;self.mail.note.clear();
+                    }
+                    return;
+                }
+            };
+            self.mail.form.microsoft_login=None;
+            match result.and_then(|login|login.bind(&mut self.mail.accounts)){
+                Ok(email)=>{
+                    self.mail_accounts_changed();
+                    self.mail.note=crate::tr!("{email}：已授权，收件箱连接成功","{email}: Authorized and connected";);
+                    self.mail.form.microsoft_email=None;
+                    self.mail.form.open=false;
+                }
+                Err(e)=>self.mail.note=e,
+            }
+        }else if ui.button(crate::tr!("使用 Microsoft 登录","Sign in with Microsoft")).clicked(){
+            match crate::mail::microsoft::Login::start(&self.mail.form.microsoft_id,write,self.mail.form.microsoft_email.clone()){
+                Ok((login,url))=>{
+                    self.mail.form.microsoft_login=Some(login);
+                    self.mail.note=crate::tr!("请在浏览器中完成授权，5 分钟内返回岛仔。","Authorize in your browser and return within five minutes.").into();
+                    self.pending.push(Cmd::OpenUrl(url));
+                }
+                Err(e)=>self.mail.note=e,
+            }
+        }
+    }
+}
+
 fn mail_connection_choice(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, use_windows_proxy: &mut bool) -> bool {
     let before = *use_windows_proxy;
     let direct = crate::tr!("直连（默认）", "Direct (default)");
@@ -2492,6 +2545,10 @@ impl App {
         let autostart=autostart.into();
         // 设置弹窗独立于页面的灰显区域。模块关掉后撤下弹窗，避免继续操作。
         if !self.module_on(crate::app::MAIL_PAGE) {self.mail.form.open=false;}
+        #[cfg(windows)]
+        if (!self.settings_open||self.settings_tab!=7||!self.mail.form.open)&&self.mail.form.microsoft_login.take().is_some(){
+            self.mail.note.clear();
+        }
         if !self.module_on(crate::app::CALENDAR_PAGE) {self.calendar.form.dismiss_add_dialog();}
         if self.task_calendar.form.open && (!self.settings_open || self.settings_tab != 4 || !self.module_on(crate::app::TODO_PAGE)) {
             self.close_task_calendar_form();
@@ -3509,6 +3566,9 @@ impl App {
                                 setting_row(ui,crate::tr!("同步邮件操作到邮箱", "Sync Mail Changes"),crate::tr!("已读、删除和恢复同步到邮箱；关闭时只整理岛仔里的记录，切换不会补交之前的操作", "Sync read, delete, and restore actions to your mail server. Changes made while this setting is off stay in Daozai."),&mut self.settings.mail_sync_operations);
                             });
                             if sync_before!=self.settings.mail_sync_operations{self.mail_manage_mode_changed();}
+                            if self.settings.mail_sync_operations&&self.mail.accounts.iter().any(|a|a.provider==crate::mail::Provider::Microsoft){
+                                settings_hint(ui,crate::tr!("只读授权的微软邮箱需点「重新授权」，允许读写后才能同步操作。","For read-only Microsoft accounts, authorize again to sync mail changes."));
+                            }
                             ui.separator();
                             ui.horizontal(|ui|{
                                 ui.vertical(|ui|{
@@ -3540,7 +3600,7 @@ impl App {
                                 if i>0{ui.separator();}
                                 ui.label(egui::RichText::new(&email).size(13.0).color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
                                 ui.label(egui::RichText::new(format!("{} · {}",provider.label(),status)).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
-                                if provider == crate::mail::Provider::Gmail
+                                if provider != crate::mail::Provider::Microsoft
                                     && mail_connection_choice(ui, ("mail-account-connection", email.as_str()), &mut self.mail.accounts[i].use_windows_proxy)
                                 {
                                     changed = true;
@@ -3548,6 +3608,11 @@ impl App {
                                 }
                                 ui.horizontal(|ui|{
                                     if ui.add_sized([66.0,30.0],egui::Button::new(crate::tr!("测试", "Test"))).clicked(){test=Some(i);}
+                                    #[cfg(windows)]
+                                    if provider==crate::mail::Provider::Microsoft && ui.button(crate::tr!("重新授权","Authorize again")).clicked(){
+                                        self.mail.form=crate::app::MailForm{provider,microsoft_id:crate::mail::microsoft::client_id(&self.mail.accounts[i]),microsoft_email:Some(email.clone()),open:true,..Default::default()};
+                                        self.mail.note.clear();
+                                    }
                                     if ui.add_sized([66.0,30.0],egui::Button::new(crate::tr!("删除", "Remove"))).clicked(){remove=Some(i);}
                                     ui.add_space(8.0);
                                     ui.label(egui::RichText::new(crate::tr!("启用", "Enabled")).size(12.0).color(settings_color(ctx,Color32::from_gray(190),Color32::from_gray(65))));
@@ -3558,15 +3623,22 @@ impl App {
                             if let Some(i)=remove{
                                 let email=self.mail.accounts[i].email.clone();
                                 let credential=self.mail.accounts[i].credential_key();
+                                if self.mail.accounts[i].provider==crate::mail::Provider::Microsoft{
+                                    #[cfg(windows)]
+                                    if let Err(e)=crate::mail::microsoft::forget(&self.mail.accounts[i]){self.mail.note=e;return;}
+                                }else{crate::mail::secrets::delete(&credential);}
                                 self.mail.accounts.remove(i);
-                                crate::mail::secrets::delete(&credential);
                                 self.mail.status.remove(&email.to_ascii_lowercase());
                                 self.mail.note=crate::tr!("{email}：已移除，凭据已从系统凭据管理器删除", "{email}: Account and stored credentials removed";);
                                 self.mail_accounts_changed();
                             }
                             if let Some(i)=test{
                                 let account=self.mail.accounts[i].clone();
-                                if let Err(error)=account.endpoint(){
+                                if account.provider==crate::mail::Provider::Microsoft{
+                                    self.mail.testing=Some(account.email.clone());
+                                    self.mail.note=crate::tr!("{}：正在测试连接…", "{}: Testing connection…";account.email);
+                                    self.pending.push(Cmd::MailTest(account,String::new()));
+                                }else if let Err(error)=account.endpoint(){
                                     self.mail.note=error;
                                 }else{
                                 match crate::mail::secrets::load(&account.credential_key()){
@@ -3582,23 +3654,34 @@ impl App {
                         self.plugins.settings(ui,"mail",on);
                         // 添加邮箱：一次性的长表单放进弹窗，页面上只保留账号列表。
                         let form_id=egui::Id::new("settings-mail-add");
-                        if add_mail {self.mail.form.open=true;}
+                        if add_mail {self.mail.form.open=true;self.mail.form.microsoft_email=None;self.mail.note.clear();}
                         if self.mail.form.open {
                             let mut close=false;
                             let modal=egui::Modal::new(form_id).frame(settings_modal_frame(ctx)).backdrop_color(Color32::from_black_alpha(110)).show(ctx,|ui|{
                             ui.set_width(440.0);
+                            ui.set_max_height((ui.ctx().screen_rect().height()-60.0).max(300.0));
                             settings_apply_style(ui);if settings_modal_title(ui,crate::tr!("添加邮箱", "Add Mail Account")){close=true;}
                             ui.spacing_mut().item_spacing.y=8.0;
+                            egui::ScrollArea::vertical().id_salt("mail-form-scroll").max_height((ctx.screen_rect().height()-120.0).max(200.0)).auto_shrink([false,true]).show(ui,|ui|{
                             settings_control_row(ui,crate::tr!("邮箱服务", "Provider"),56.0,|ui|{
                                 let width=if crate::locale::is_english(){188.0}else{160.0};
                                 egui::ComboBox::from_id_salt("mail-provider").width(width).selected_text(self.mail.form.provider.label()).show_ui(ui,|ui|{
-                                    for p in crate::mail::Provider::ALL{if ui.selectable_label(self.mail.form.provider==p,p.label()).clicked(){self.mail.form.provider=p;}}
+                                    for p in crate::mail::Provider::ALL{if ui.selectable_label(self.mail.form.provider==p,p.label()).clicked() && self.mail.form.provider!=p{
+                                        self.mail.form.provider=p;
+                                        self.mail.form.password.clear();
+                                        self.mail.form.use_windows_proxy=false;
+                                        self.mail.form.microsoft_email=None;
+                                        #[cfg(windows)]
+                                        {self.mail.form.microsoft_login=None;}
+                                        self.mail.note.clear();
+                                    }}
                                 }).response
                             });
                             ui.add_space(5.0);
                             let microsoft=self.mail.form.provider==crate::mail::Provider::Microsoft;
                             ui.label(egui::RichText::new(if microsoft{crate::tr!("连接微软邮箱", "Connect a Microsoft Account")}else{crate::tr!("获取授权码或专用密码", "Get an app password or authorization code")}).size(12.5).strong());
-                            ui.add(egui::Label::new(egui::RichText::new(self.mail.form.provider.hint()).size(12.0).color(settings_color(ctx,Color32::from_gray(200),Color32::from_gray(55)))).wrap());
+                            let hint=if microsoft{crate::tr!("支持 Outlook、Hotmail 和 Microsoft 365 云邮箱。使用 Windows 系统代理设置，按检查间隔收信。","Sign in to Outlook, Hotmail or Microsoft 365. Checks mail at the configured interval using Windows proxy settings.")}else{self.mail.form.provider.hint()};
+                            ui.add(egui::Label::new(egui::RichText::new(hint).size(12.0).color(settings_color(ctx,Color32::from_gray(200),Color32::from_gray(55)))).wrap());
                             let (label,url)=self.mail.form.provider.setup_link();
                             if !url.is_empty() && ui.link(label).clicked(){self.pending.push(Cmd::OpenUrl(url.into()));}
                             ui.add_space(8.0);
@@ -3607,21 +3690,28 @@ impl App {
                                 settings_control_row(ui,crate::tr!("TLS 端口", "TLS Port"),80.0,|ui|{ui.add(egui::DragValue::new(&mut self.mail.form.custom.port).range(1..=65535))});
                                 settings_control_row(ui,crate::tr!("登录用户名", "Username"),80.0,|ui|{ui.add(egui::TextEdit::singleline(&mut self.mail.form.custom.username).vertical_align(egui::Align::Center).hint_text(crate::tr!("留空使用邮箱地址", "Leave blank to use your email address")))});
                             }
-                            if !microsoft{
+                            if microsoft{
+                                #[cfg(windows)]
+                                self.microsoft_mail_login(ui);
+                                #[cfg(not(windows))]
+                                ui.label("微软邮箱登录仅支持 Windows。");
+                            }else{
                             let input_width=(ui.available_width()-56.0-48.0-2.0*ui.spacing().item_spacing.x).max(100.0);
                             settings_control_row(ui,crate::tr!("邮箱", "Email"),56.0,|ui|{
                                 ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.mail.form.email).vertical_align(egui::Align::Center).hint_text(crate::tr!("输入邮箱地址", "Enter email address")))
                             });
-                            let gmail = self.mail.form.provider == crate::mail::Provider::Gmail;
-                            if gmail {
-                                mail_connection_choice(ui, "mail-form-connection", &mut self.mail.form.use_windows_proxy);
-                            }
+                            mail_connection_choice(ui, "mail-form-connection", &mut self.mail.form.use_windows_proxy);
+                            settings_hint(ui,if self.mail.form.use_windows_proxy{
+                                crate::tr!("仅支持无需认证的手动 HTTP 代理。代理需允许连接 IMAP 端口，暂不支持 PAC 自动配置。","Requires a manual HTTP proxy that allows IMAP without authentication. PAC is unsupported.")
+                            }else{
+                                crate::tr!("收信需要 IMAP 加密连接（通常为 993 端口）。公司或校园网络可能限制访问。","Mail uses IMAP over TLS, usually on port 993. Your network may restrict IMAP.")
+                            });
                             let target = crate::mail::Account {
                                 custom: (self.mail.form.provider == crate::mail::Provider::Custom).then(|| self.mail.form.custom.clone()),
                                 email: self.mail.form.email.trim().to_owned(),
                                 provider: self.mail.form.provider,
                                 enabled: true,
-                                use_windows_proxy: gmail && self.mail.form.use_windows_proxy,
+                                use_windows_proxy: self.mail.form.use_windows_proxy,
                             };
                             let unsupported=target.requires_microsoft_oauth();
                             if unsupported{ui.add(egui::Label::new(crate::mail::Provider::Microsoft.hint()).wrap());}
@@ -3637,6 +3727,7 @@ impl App {
                                 if test || save {
                                     let email = target.email.clone();
                                     if !email.contains('@'){self.mail.note=crate::tr!("请先填邮箱地址", "Enter an email address.").into();}
+                                    else if self.mail.accounts.iter().any(|a|a.provider==crate::mail::Provider::Microsoft&&a.email.eq_ignore_ascii_case(&email)){self.mail.note="该地址已通过微软登录，请先移除原账号。".into();}
                                     else if let Err(error)=target.endpoint(){self.mail.note=error;}
                                     else if self.mail.form.password.is_empty(){self.mail.note=crate::tr!("请先填授权码（不是邮箱登录密码）", "Enter an app password or authorization code.").into();}
                                     else if test {
@@ -3661,10 +3752,14 @@ impl App {
                             }
                                                     if !self.mail.note.is_empty(){ui.add_space(3.0);ui.add(egui::Label::new(egui::RichText::new(&self.mail.note).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75)))).wrap());}
                             });
+                            });
                             // 保存后弹窗保持打开，结果和「测试连接」都在这里；用户自己关闭。
                             if close || modal.should_close() {
                                 self.mail.form.open = false;
                                 self.mail.form.use_windows_proxy = false;
+                                self.mail.form.microsoft_email=None;
+                                #[cfg(windows)]
+                                if self.mail.form.microsoft_login.take().is_some(){self.mail.note.clear();}
                             }
                         }
                     }
