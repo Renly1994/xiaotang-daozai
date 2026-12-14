@@ -18,6 +18,9 @@ struct Shell {
     desktop_snow: daozai::christmas_desktop::DesktopSnow,
     #[cfg(windows)]
     mcp: daozai::mcp::Host,
+    /// 「跟随鼠标」开启时，光标换屏就唤醒界面。
+    #[cfg(windows)]
+    cursor_wake: Option<daozai::follow_display::CursorWake>,
     t0: Instant,
     interaction_interval: Duration,
     #[cfg(windows)]
@@ -287,6 +290,8 @@ impl Shell {
         #[cfg(all(windows, feature = "sdk-material"))]
         let material_debug = daozai::material::debug_requested();
         app.render_compat_running=running_compat;
+        // 跟随鼠标时第一帧就按光标所在的屏幕定位，屏幕列表要在第一帧之前就绪。
+        #[cfg(windows)] {app.displays=daozai::display_layout::connected();}
         #[cfg(feature="record")] let quota_demo=std::env::var("DAOZAI_QUOTA_DEMO").is_ok();
         #[cfg(not(feature="record"))] let quota_demo=false;
         diagnostics::startup("迁移配置");
@@ -388,6 +393,8 @@ impl Shell {
             desktop_snow: Default::default(),
             #[cfg(windows)]
             mcp: Default::default(),
+            #[cfg(windows)]
+            cursor_wake: None,
             t0: Instant::now(),
             interaction_interval: daozai::display_layout::DEFAULT_INTERACTION_INTERVAL,
             #[cfg(windows)]
@@ -696,7 +703,7 @@ impl eframe::App for Shell {
         let guarded=daozai::resources::GUARD.tripped();
         #[cfg(windows)]
         if let Some(state)=_frame.wgpu_render_state() {
-            if let Some(reason)=self.renderer_watch.check(state,guarded) {
+            if let Some(reason)=self.renderer_watch.check(state,guarded,&self.app.settings.display_id) {
                 diagnostics::note_renderer_restart(&reason);
                 self.restart_app();
             }
@@ -736,7 +743,23 @@ impl eframe::App for Shell {
             self.placement_at=PollClock::default();
         }
         #[cfg(windows)]
-        let placement_key=(self.app.settings.display_id.clone(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
+        {
+            let follow=self.app.follows_cursor();
+            if follow!=self.cursor_wake.is_some() {
+                self.cursor_wake=follow.then(||{
+                    let ctx=ctx.clone();
+                    daozai::follow_display::CursorWake::start(move||ctx.request_repaint())
+                });
+            }
+            // 光标所在的屏幕，在定位窗口之前告知，刚启动时窗口直接放到这块屏幕。
+            // 被全屏程序占用的屏幕也接岛体，到了之后照常隐藏。
+            let cursor_display=follow.then(desktop_cursor).flatten()
+                .and_then(|(x,y)|self.app.displays.iter().find(|d|(d.bounds.left..d.bounds.right).contains(&x)&&(d.bounds.top..d.bounds.bottom).contains(&y)))
+                .map(|d|d.id.clone());
+            self.app.set_cursor_display(cursor_display);
+        }
+        #[cfg(windows)]
+        let placement_key=(self.app.island_display_id().to_owned(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
         #[cfg(windows)]
         let refresh=self.placement_at.ready(Duration::from_secs(1));
         #[cfg(windows)]
@@ -745,7 +768,7 @@ impl eframe::App for Shell {
             self.app.displays=daozai::display_layout::connected();
         }
         #[cfg(windows)]
-        let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
+        let display=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id());
         #[cfg(windows)]
         {
             let period=display.map_or(daozai::display_layout::DEFAULT_INTERACTION_INTERVAL,|d|d.interaction_interval());
@@ -823,7 +846,7 @@ impl eframe::App for Shell {
                 self.system_state=new;
                 self.system_ready=true;
             }
-            let island = daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id).map(|d|d.bounds);
+            let island = daozai::display_layout::selected(&self.app.displays,self.app.island_display_id()).map(|d|d.bounds);
             self.hidden = daozai::system::fullscreen(foreground_changed)
                 .is_some_and(|active| active.hides_island(&self.app.settings, island, self.app.dragging_position()));
             // 毛玻璃：在岛体左右两侧和画布底边（都在窗口区域之外）取样，估计岛背后的明暗。
@@ -1076,7 +1099,7 @@ impl eframe::App for Shell {
                 } else {self.oled_shift};
             if shift!=self.oled_shift {
                 self.oled_shift=shift;
-                let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
+                let display=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id());
                 if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()),self.app.placement_offset(),self.app.settings.dock,shift,self.horizontal_width))) {
                     self.placement_key.4=shift;
                 }
@@ -1153,15 +1176,17 @@ impl eframe::App for Shell {
             }
             let r = |r: egui::Rect| (r.left(), r.top(), r.width(), r.height());
             // 保留主窗口的事件循环，避免全屏隐藏后设置窗口无法关闭或重新打开。
-            let region=if self.hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
-            let interactive = !self.hidden;
+            // 换屏淡出时，没有可靠透明通道的画面按隐藏处理，和全屏隐藏走同一条路径。
+            let hidden=self.hidden || out.handoff_hidden;
+            let region=if hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
+            let interactive = !hidden;
             let hit=if !interactive || out.click_through && out.notice_hit.is_none() {(0.0,0.0,0.0,0.0)} else {r(out.hit)};
             let ppp=ctx.pixels_per_point();
-            let glass=if self.hidden {None}else{out.glass.as_deref()};
+            let glass=if hidden {None}else{out.glass.as_deref()};
             #[cfg(all(windows, feature = "sdk-material"))]
             let glass=glass.filter(|_| self.material.is_none());
             // 系统模糊要铺满整块轮廓，开着时不收紧窗口外框。
-            let tight=(!self.hidden && native.supports_compact_bounds() && !out.blur
+            let tight=(!hidden && native.supports_compact_bounds() && !out.blur
                 && !self.app.settings.minimal && !out.click_through).then(||{
                 let painted=ctx.paint_bounds();
                 if painted.is_positive() {
@@ -1175,7 +1200,7 @@ impl eframe::App for Shell {
                 out.notice_hit.filter(|_| interactive).map(r),
                 out.file_drop_zone.filter(|_| interactive).map(r),
                 glass, out.blur, ppp, out.editing && interactive, interactive && out.expanded,
-                out.resident_clip.as_deref().filter(|_| !self.hidden),
+                out.resident_clip.as_deref().filter(|_| !hidden),
             );
             let repaint_start=Instant::now();
             if let Some(wait)=wait {
@@ -1193,7 +1218,7 @@ impl eframe::App for Shell {
             native.set_page_scroll_area(out.page_scroll_area.filter(|_| interactive && out.expanded),ppp);
             if !self.hidden && self.app.settings.dock==daozai::model::Dock::Top {
                 let on_top=self.app.settings.avoid_top_bar && self.app.settings.top_bar_on_top;
-                if let Some(display)=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id)
+                if let Some(display)=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id())
                     .filter(|_|on_top || out.top_bar_notice.is_some()) {
                     let notice=out.top_bar_notice.filter(|_|!on_top).map(|rect|(rect,ppp));
                     native.keep_above_top_bar(display.bounds,notice);
@@ -1845,7 +1870,7 @@ struct RendererWatch {
 #[cfg(windows)]
 impl RendererWatch {
     fn new()->Self {
-        Self { startup_monitor: graphics::island_monitor(), ..Self::default() }
+        Self { startup_monitor: graphics::island_monitor(&daozai::model::Settings::load().display_id), ..Self::default() }
     }
 
     fn monitor_mismatch(&mut self,island:isize,owns_display:bool,other_adapter:bool)->bool {
@@ -1863,8 +1888,8 @@ impl RendererWatch {
         count>=2
     }
 
-    /// 返回需要重启的原因。每个进程最多触发一次。
-    fn check(&mut self,state:&eframe::egui_wgpu::RenderState,guarded:bool)->Option<String> {
+    /// 返回需要重启的原因。每个进程最多触发一次。`display_id` 是设置里选的屏幕。
+    fn check(&mut self,state:&eframe::egui_wgpu::RenderState,guarded:bool,display_id:&str)->Option<String> {
         if self.done || !daozai::renderer::compat_dx12() {return None;}
         // 资源保护已熔断且内存严重超标：DX12 在这台电脑上内存失控（#351），下次启动改用 Vulkan。
         if guarded {
@@ -1876,7 +1901,12 @@ impl RendererWatch {
         }
         if !self.checked.ready(Duration::from_secs(5)) {return None;}
         self.checked=PollClock::now();
-        let Some(island)=graphics::island_monitor() else {
+        // 跟随鼠标时岛体经常换屏，不为某一块屏幕重启换显卡，沿用启动时按光标所在屏幕选的显卡。
+        if display_id==daozai::follow_display::FOLLOW_CURSOR {
+            self.mismatch=None;
+            return None;
+        }
+        let Some(island)=graphics::island_monitor(display_id) else {
             self.mismatch=None;
             return None;
         };
