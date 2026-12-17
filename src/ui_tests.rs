@@ -2381,6 +2381,28 @@ fn shelf_drop_zone_leaves_normal_hover_and_text_selection_unchanged(){
 }
 
 #[test]
+fn side_docked_shelf_drop_zone_stays_near_the_collapsed_island(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for dock in [crate::model::Dock::Left,crate::model::Dock::Right] {
+        let mut h=H::new();
+        h.app.settings.dock=dock;
+        for _ in 0..90{h.frame(vec![]);}
+        let zone=h.file_drop_zone.unwrap();
+        let win=Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H));
+        let collapsed=h.app.island_rect(win,h.app.w.pos,h.app.h.pos);
+        assert!(zone.width()<PW,"{dock:?} 侧边停靠的置物架感应区不应覆盖整块展开面板");
+        assert!(zone.height()<h.app.expanded_height(),"{dock:?} 感应区高度应保持在收起态附近");
+        let far=if dock==crate::model::Dock::Left {
+            Pos2::new(PW-20.0,collapsed.center().y)
+        } else {
+            Pos2::new(WIN_W-PW+20.0,collapsed.center().y)
+        };
+        assert!(!zone.contains(far),"{dock:?} 距离岛仔较远的桌面区域不应触发置物架感应");
+        assert!(zone.contains(collapsed.center()),"{dock:?} 收起态岛体应在感应区内");
+    }
+}
+
+#[test]
 fn shelf_file_drag_opens_below_the_island_and_cancellation_restores_the_page(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();

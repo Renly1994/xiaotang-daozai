@@ -3616,7 +3616,7 @@ impl App {
         let editing = self.is_editing();
         #[cfg(feature="sdk-js")]
         let editing = editing || self.plugin_keyboard.is_some() && self.open;
-        let shelf_drop_zone = || self.settings.visible_pages[3].then(||rel(if side {self.island_rect(win,PW,self.expanded_height()).translate(offset)} else {orient(Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,96.0)))}));
+        let shelf_drop_zone = || self.settings.visible_pages[3].then(||rel(if side {self.side_hit_rect(win,self.progress(),self.page_height.pos).translate(offset)} else {orient(Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,96.0)))}));
         #[cfg(all(windows, feature="sdk-js"))]
         let file_drop_zone = self.active_file_drop(env).map(|_| rel(panel.intersect(win))).or_else(shelf_drop_zone);
         #[cfg(not(all(windows, feature="sdk-js")))]
