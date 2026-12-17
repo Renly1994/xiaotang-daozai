@@ -10,14 +10,14 @@
 //! - 原版没有可用的 Esc 收起入口（§2.5），这里也不注册键盘钩子。
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use crate::model::{KeyCombination, MousePassthroughKey};
 use crate::poll_clock::PollClock;
 use crate::window_bounds::{preserve_overlap, WindowBounds};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreatePolygonRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_OR, WINDING};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, CombineRgn, CreatePolygonRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_OR, WINDING};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, VK_CONTROL, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2};
@@ -60,9 +60,28 @@ impl std::fmt::Display for WindowUpdateTimings {
 
 /// 命中区（物理像素，窗口坐标，left/top/right/bottom）。
 static HIT: OnceLock<Mutex<Vec<(i32, i32, i32, i32)>>> = OnceLock::new();
+/// 全屏隐藏时窗口只保留一小块不可见的触摸唤醒区：只让触摸命中，鼠标仍返回 HTTRANSPARENT 透传。
+static TOUCH_WAKE_ONLY: AtomicBool = AtomicBool::new(false);
+/// 最近一帧的 egui 缩放因子，原生触摸识别用它把客户区物理像素换算成逻辑点。
+static TOUCH_PPP: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// 触摸/笔提升成鼠标消息时，`GetMessageExtraInfo` 的低 32 位带此签名（低 8 位是触点编号）。
+/// 64 位下返回值可能符号扩展，先截成 u32 再比较，避免高位把触摸误判成物理鼠标。
+fn touch_extra_signature(extra: usize) -> bool {
+    ((extra as u32) & 0xFF51_5700) == 0xFF51_5700
+}
+
+/// 这条命中测试消息是否来自触摸/笔（系统提升成鼠标消息时会在扩展信息里带签名）。
+fn message_from_touch() -> bool {
+    let extra = unsafe { GetMessageExtraInfo() };
+    touch_extra_signature(extra.0 as usize)
+}
 /// 前台窗口切到别的进程时置位，由主线程消费。
 static FG_CHANGED: AtomicBool = AtomicBool::new(false);
 static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+/// 空白点击监看的当前目标窗口；非零时后台轮询线程每 12ms 检查一次全局鼠标按键，兜底全屏应用里收不到低级钩子的情况。
+static TOUCH_BLANK_TARGET: AtomicUsize = AtomicUsize::new(0);
+static TOUCH_BLANK_POLLER: AtomicBool = AtomicBool::new(false);
 // 前台事件在安装钩子的 UI 线程上派发。
 thread_local! {
     static FG_CONTEXT: std::cell::RefCell<Option<eframe::egui::Context>> = const { std::cell::RefCell::new(None) };
@@ -71,6 +90,9 @@ thread_local! {
     static ISLAND_HOTKEY_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGE_WHEEL_TARGET: std::cell::Cell<Option<(HWND,RECT)>> = const { std::cell::Cell::new(None) };
     static RESIZING_CROP: std::cell::Cell<Option<(HWND,bool)>> = const { std::cell::Cell::new(None) };
+    /// 触摸展开会话期间临时安装的空白点击监看钩子（只在会话内安装，避免常驻全局鼠标钩子）。
+    static TOUCH_TAP_HOOK: std::cell::Cell<Option<HHOOK>> = const { std::cell::Cell::new(None) };
+    static TOUCH_TAP_HWND: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy, Default)]
@@ -186,6 +208,63 @@ unsafe extern "system" fn on_page_wheel(code:i32,wp:WPARAM,lp:LPARAM)->LRESULT {
         if route_page_wheel(msg,&*(lp.0 as *const MSLLHOOKSTRUCT),modified) {return LRESULT(1);}
     }
     CallNextHookEx(None,code,wp,lp)
+}
+
+// 仅在触摸展开会话期间监看窗口外的空白点击：命中区之外的鼠标/触摸按下立刻通知界面收起。
+// 触摸点在窗口外时触摸事件不会送进岛仔窗口，因此不能只靠窗口内的 Touch 事件。
+unsafe fn touch_blank_click_outside(hwnd:HWND,pt:POINT)->bool {
+    let mut window=RECT::default();
+    GetWindowRect(hwnd,&mut window).is_ok()
+        && !inside_hit(pt.x-window.left,pt.y-window.top)
+}
+
+unsafe extern "system" fn on_touch_blank_tap(code:i32,wp:WPARAM,lp:LPARAM)->LRESULT {
+    if code==HC_ACTION as i32 {
+        let msg=wp.0 as u32;
+        if msg==WM_LBUTTONDOWN || msg==WM_RBUTTONDOWN {
+            if let Some(hwnd)=TOUCH_TAP_HWND.get() {
+                let event=&*(lp.0 as *const MSLLHOOKSTRUCT);
+                // 会话期间（触摸展开后的停留期/全屏唤出期）空白处的任何按下都应立刻收起；
+                // 不再只认触摸签名：全屏应用/系统提升消息里扩展信息可能为空或变化，物理鼠标点空白同样应收起。
+                if touch_blank_click_outside(hwnd,event.pt) {
+                    crate::touch::note_blank_tap();
+                    FG_CONTEXT.with_borrow(|ctx|{if let Some(ctx)=ctx {ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);}});
+                }
+            }
+        }
+    }
+    CallNextHookEx(None,code,wp,lp)
+}
+
+/// 全局按键轮询兜底：某些全屏应用/触摸路径不会把触点提升成可被 WH_MOUSE_LL 看到的左键消息。
+/// 只在空白监看会话内以 12ms 间隔轮询，未激活时 40ms 空转，不常驻占用 CPU。
+fn ensure_touch_blank_poller(ctx:eframe::egui::Context) {
+    if TOUCH_BLANK_POLLER.swap(true,Ordering::AcqRel) { return; }
+    let spawned=std::thread::Builder::new().name("daozai-touch-blank".into()).spawn(move||{
+        let mut was_down=false;
+        let mut armed=false;
+        loop {
+            let active=TOUCH_BLANK_TARGET.load(Ordering::Acquire)!=0;
+            std::thread::sleep(Duration::from_millis(if active {12} else {40}));
+            let raw=TOUCH_BLANK_TARGET.load(Ordering::Acquire);
+            if raw==0 {armed=false;was_down=false;continue;}
+            unsafe {
+                let hwnd=HWND(raw as *mut _);
+                if !IsWindow(hwnd).as_bool() {TOUCH_BLANK_TARGET.store(0,Ordering::Release);armed=false;was_down=false;continue;}
+                let down=GetAsyncKeyState(VK_LBUTTON.0 as i32)<0 || GetAsyncKeyState(VK_RBUTTON.0 as i32)<0;
+                if !armed {armed=true;was_down=down;continue;}
+                if down && !was_down {
+                    let mut cursor=POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok() && touch_blank_click_outside(hwnd,cursor) {
+                        crate::touch::note_blank_tap();
+                        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                    }
+                }
+                was_down=down;
+            }
+        }
+    });
+    if spawned.is_err() {TOUCH_BLANK_POLLER.store(false,Ordering::Release);}
 }
 
 unsafe fn route_page_wheel(msg:u32,event:&MSLLHOOKSTRUCT,modified:bool)->bool {
@@ -456,6 +535,123 @@ fn apply_outline_with_feather(hwnd:HWND,key:&[i32],redraw:bool,feather:bool,[x,y
     }
 }
 
+/// Win32 `TOUCHINPUT` 的本机布局（windows crate 没启用 Touch feature，直接声明避免改依赖特性）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawTouchInput {
+    x: i32,
+    y: i32,
+    h_source: isize,
+    id: u32,
+    flags: u32,
+    mask: u32,
+    time: u32,
+    extra_info: usize,
+    cx_contact: u32,
+    cy_contact: u32,
+}
+const RAW_TOUCH_INPUT_ZERO: RawTouchInput = RawTouchInput {
+    x: 0,
+    y: 0,
+    h_source: 0,
+    id: 0,
+    flags: 0,
+    mask: 0,
+    time: 0,
+    extra_info: 0,
+    cx_contact: 0,
+    cy_contact: 0,
+};
+const TOUCHEVENTF_MOVE: u32 = 0x0001;
+const TOUCHEVENTF_DOWN: u32 = 0x0002;
+const TOUCHEVENTF_UP: u32 = 0x0004;
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetTouchInputInfo(
+        h: *mut core::ffi::c_void,
+        count: u32,
+        inputs: *mut RawTouchInput,
+        size: i32,
+    ) -> i32;
+}
+
+fn touch_scale() -> f32 {
+    let ppp = f32::from_bits(TOUCH_PPP.load(Ordering::Relaxed));
+    if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 }
+}
+
+fn repaint_for_touch() {
+    FG_CONTEXT.with_borrow(|ctx| {
+        if let Some(ctx) = ctx { ctx.request_repaint_of(eframe::egui::ViewportId::ROOT); }
+    });
+}
+
+/// 直接读 `WM_TOUCH` 里的原始触点（屏幕千分之一像素 -> 窗口局部逻辑点），不依赖 winit/egui 的坐标转换。
+unsafe fn observe_touch_message(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+    let count = (wp.0 & 0xffff) as usize;
+    if count == 0 || count > 64 { return; }
+    let mut inputs = vec![RAW_TOUCH_INPUT_ZERO; count];
+    if GetTouchInputInfo(
+        lp.0 as *mut core::ffi::c_void,
+        count as u32,
+        inputs.as_mut_ptr(),
+        std::mem::size_of::<RawTouchInput>() as i32,
+    ) == 0 {
+        return;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() { return; }
+    let ppp = touch_scale();
+    for input in &inputs {
+        let phase = if input.flags & TOUCHEVENTF_DOWN != 0 {
+            crate::touch::NativeTouchPhase::Start
+        } else if input.flags & TOUCHEVENTF_UP != 0 {
+            crate::touch::NativeTouchPhase::End
+        } else if input.flags & TOUCHEVENTF_MOVE != 0 {
+            crate::touch::NativeTouchPhase::Move
+        } else {
+            continue;
+        };
+        let local_x = input.x as f32 / 100.0 - rect.left as f32;
+        let local_y = input.y as f32 / 100.0 - rect.top as f32;
+        let inside = phase == crate::touch::NativeTouchPhase::Start
+            && inside_hit(local_x.round() as i32, local_y.round() as i32);
+        if crate::touch::native_touch(input.id as u64, phase, local_x / ppp, local_y / ppp, inside) {
+            repaint_for_touch();
+        }
+    }
+}
+
+/// 触摸被系统提升成鼠标消息时的兜底轨迹（同一根手指会同时有 WM_TOUCH 和这些消息）。
+unsafe fn observe_touch_mouse(hwnd: HWND, msg: u32, lp: LPARAM) {
+    let phase = match msg {
+        WM_LBUTTONDOWN => crate::touch::NativeTouchPhase::Start,
+        WM_MOUSEMOVE => crate::touch::NativeTouchPhase::Move,
+        WM_LBUTTONUP => crate::touch::NativeTouchPhase::End,
+        _ => return,
+    };
+    let x = (lp.0 & 0xffff) as u16 as i16 as i32;
+    let y = ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32;
+    let mut pt = POINT { x, y };
+    if !ClientToScreen(hwnd, &mut pt).as_bool() { return; }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() { return; }
+    let local_x = pt.x - rect.left;
+    let local_y = pt.y - rect.top;
+    let ppp = touch_scale();
+    let inside = phase == crate::touch::NativeTouchPhase::Start && inside_hit(local_x, local_y);
+    if crate::touch::native_touch(
+        crate::touch::NATIVE_MOUSE_ID,
+        phase,
+        local_x as f32 / ppp,
+        local_y as f32 / ppp,
+        inside,
+    ) {
+        repaint_for_touch();
+    }
+}
+
 /// 命中区外 `HTTRANSPARENT`（鼠标投给下层窗口），命中区内 `HTCLIENT`。
 unsafe extern "system" fn subclass(
     hwnd: HWND,
@@ -471,6 +667,12 @@ unsafe extern "system" fn subclass(
             if let Some(context) = context { context.request_repaint_of(eframe::egui::ViewportId::ROOT); }
         });
         return LRESULT(0);
+    }
+    // 先记录原始触摸轨迹，再把消息原样交还给 winit/eframe，不改变原有输入分发。
+    if msg == WM_TOUCH {
+        observe_touch_message(hwnd, wp, lp);
+    } else if matches!(msg, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) && message_from_touch() {
+        observe_touch_mouse(hwnd, msg, lp);
     }
     if msg==WM_NCCALCSIZE && wp.0!=0 && lp.0!=0
         && RESIZING_CROP.get().is_some_and(|(window,_)|window==hwnd)
@@ -506,6 +708,10 @@ unsafe extern "system" fn subclass(
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_NCHITTEST {
+        // 全屏隐藏的触摸唤醒区：只有触摸按命中区接收，鼠标一律透传给下层窗口/游戏。
+        if TOUCH_WAKE_ONLY.load(Ordering::Relaxed) && !message_from_touch() {
+            return LRESULT(HTTRANSPARENT as isize);
+        }
         let x = (lp.0 & 0xffff) as u16 as i16 as i32;
         let y = ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32;
         let mut rect = RECT::default();
@@ -1270,6 +1476,7 @@ impl Window {
     ) -> (Option<Duration>, WindowUpdateTimings) {
         let mut timings=WindowUpdateTimings::default();
         let mut stage_start=Instant::now();
+        TOUCH_PPP.store(ppp.to_bits(), Ordering::Relaxed);
         let mut stage_elapsed=||{
             let now=Instant::now();
             now-std::mem::replace(&mut stage_start,now)
@@ -1455,6 +1662,87 @@ impl Window {
         timings.style=stage_elapsed();
         (wait,timings)
     }
+
+    /// 极简模式收起时点击穿透：只把岛仔显示条作为触摸命中的目标，鼠标命中仍由 `HTTRANSPARENT` 透传。
+    /// `strip` 是画布逻辑坐标的 (left, top, width, height)，与 `FrameOut` 的矩形元组一致；None 时关闭触摸专用命中。
+    pub fn set_touch_strip_hit(&mut self, strip: Option<(f32, f32, f32, f32)>, ppp: f32) {
+        TOUCH_PPP.store(ppp.to_bits(), Ordering::Relaxed);
+        let Some((l, t, w, h)) = strip else {
+            TOUCH_WAKE_ONLY.store(false, Ordering::Relaxed);
+            return;
+        };
+        let px = |v: f32| (v * ppp).round() as i32;
+        let [ox, oy] = self.paint_offset().unwrap_or_default();
+        let strip = (px(l) - ox, px(t) - oy, px(l + w) - ox, px(t + h) - oy);
+        if strip.0 >= strip.2 || strip.1 >= strip.3 {
+            TOUCH_WAKE_ONLY.store(false, Ordering::Relaxed);
+            return;
+        }
+        *hit().lock().unwrap_or_else(|e| e.into_inner()) = vec![strip];
+        TOUCH_WAKE_ONLY.store(true, Ordering::Relaxed);
+        unsafe {
+            // update 因点击穿透加了 WS_EX_TRANSPARENT；触摸需要能进窗口，改为只对鼠标返回 HTTRANSPARENT。
+            let keep_layered = self.crop.bridge_visible || matches!(self.layering, Layering::Active(_));
+            set_mouse_passthrough_style(self.hwnd, false, keep_layered);
+        }
+    }
+
+    /// 只在触摸展开会话内安装空白点击钩子；其余时间不挂全局鼠标钩子。
+    pub fn set_touch_blank_watch(&mut self, active: bool) {
+        TOUCH_BLANK_TARGET.store(if active { self.hwnd.0 as usize } else { 0 }, Ordering::Release);
+        if active {
+            FG_CONTEXT.with_borrow(|ctx|{if let Some(ctx)=ctx {ensure_touch_blank_poller(ctx.clone());}});
+        }
+        unsafe {
+            if active {
+                if TOUCH_TAP_HOOK.get().is_some() {
+                    TOUCH_TAP_HWND.set(Some(self.hwnd));
+                    return;
+                }
+                use windows::Win32::Foundation::HINSTANCE;
+                use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+                if let Some(hook)=GetModuleHandleW(None).ok().and_then(|m|
+                    SetWindowsHookExW(WH_MOUSE_LL,Some(on_touch_blank_tap),HINSTANCE(m.0),0).ok()) {
+                    TOUCH_TAP_HOOK.set(Some(hook));
+                    TOUCH_TAP_HWND.set(Some(self.hwnd));
+                }
+            } else if let Some(hook)=TOUCH_TAP_HOOK.take() {
+                TOUCH_TAP_HWND.set(None);
+                let _=UnhookWindowsHookEx(hook);
+            }
+        }
+    }
+
+    /// 全屏隐藏期间保留的不可见触摸唤醒区（画布逻辑坐标 left/top/width/height）；None 恢复正常状态。
+    /// 正常帧的 `update` 已把区域、命中和样式恢复好，这里只在隐藏帧末尾覆盖成触摸专用的小区域。
+    pub fn set_hidden_touch_wake(&mut self, wake: Option<(f32, f32, f32, f32)>, ppp: f32) {
+        TOUCH_PPP.store(ppp.to_bits(), Ordering::Relaxed);
+        let Some((l, t, w, h)) = wake else {
+            TOUCH_WAKE_ONLY.store(false, Ordering::Relaxed);
+            return;
+        };
+        let px = |v: f32| (v * ppp).round() as i32;
+        let [ox, oy] = self.paint_offset().unwrap_or_default();
+        let wake = (px(l) - ox, px(t) - oy, px(l + w) - ox, px(t + h) - oy);
+        if wake.0 >= wake.2 || wake.1 >= wake.3 {
+            TOUCH_WAKE_ONLY.store(false, Ordering::Relaxed);
+            return;
+        }
+        *hit().lock().unwrap_or_else(|e| e.into_inner()) = vec![wake];
+        TOUCH_WAKE_ONLY.store(true, Ordering::Relaxed);
+        unsafe {
+            let rgn = CreateRectRgn(wake.0, wake.1, wake.2, wake.3);
+            if SetWindowRgn(self.hwnd, rgn, false) != 0 {
+                self.region = wake;
+                self.glass = None;
+            } else {
+                let _ = DeleteObject(rgn);
+            }
+            // 不能挂 WS_EX_TRANSPARENT（触摸也会被穿透出去），鼠标透传交给 WM_NCHITTEST 的 HTTRANSPARENT。
+            let keep_layered = self.crop.bridge_visible || matches!(self.layering, Layering::Active(_));
+            set_mouse_passthrough_style(self.hwnd, false, keep_layered);
+        }
+    }
 }
 
 fn set_island_hotkey(hwnd: HWND, shortcut: Option<KeyCombination>) -> bool {
@@ -1485,6 +1773,7 @@ impl Drop for Window {
     fn drop(&mut self) {
         set_island_hotkey(self.hwnd, None);
         self.set_page_scroll_area(None,1.0);
+        self.set_touch_blank_watch(false);
         if CLICK_THROUGH_HOLD.get().hwnd == self.hwnd {
             CLICK_THROUGH_HOLD.set(ClickThroughHold::default());
             FG_CONTEXT.set(None);
@@ -2324,5 +2613,14 @@ mod tests {
             SetWindowLongPtrW(window.0, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as isize));
             assert_eq!(SendMessageW(window.0, WM_MOUSEACTIVATE, WPARAM(0), click).0, MA_ACTIVATE as isize);
         }
+    }
+
+    #[test]
+    fn touch_extra_signature_handles_64_bit_sign_extension() {
+        // 触摸/笔提升成鼠标消息的签名（低 8 位是触点编号，高位在 64 位下可能被符号扩展）。
+        assert!(touch_extra_signature(0xFF51_5700));
+        assert!(touch_extra_signature(0xFFFF_FFFF_FF51_5723));
+        assert!(!touch_extra_signature(0xFF51_5A00), "笔的签名不等于触摸");
+        assert!(!touch_extra_signature(0), "物理鼠标没有触摸签名");
     }
 }

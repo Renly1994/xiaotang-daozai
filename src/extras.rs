@@ -792,6 +792,11 @@ impl App {
             }
         }
     }
+    fn notice_button_clicked(&mut self,c:&Card,x:f32,y:f32,w:f32,text:&str,id:&str)->bool {
+        let clicked=notice_button(c,x,y,w,text,id);
+        if clicked {self.touch_consume_notice_click();}
+        clicked
+    }
     pub(crate) fn draw_notice(&mut self, c:&Card,panel:Rect,a:&Alert,_cmds:&mut Vec<Cmd>){
         let nc=c.clipped(0.0,0.0,panel.width(),panel.height());
         #[cfg(windows)]
@@ -801,18 +806,17 @@ impl App {
         }
         if let AlertSource::MailCode(account,uid)=&a.source {
             if let Some(item)=self.mail.alert_code_item(account,*uid,self.t,self.settings.mail_code_hide_seconds) {
-                let code=item.code.as_deref().unwrap_or_default();
-                let width=nc.text_w(code,27.0,W::Bold);
+                let code=item.code.as_deref().unwrap_or_default().to_owned();
+                let width=nc.text_w(&code,27.0,W::Bold);
                 let size=27.0*(126.0/width).min(1.0);
                 crate::paint::bell(&nc,22.0,30.0,theme::GRAY,0.0);
                 nc.centered_text(135.0,16.0,&nc.fit(&item.from,11.0,W::Regular,126.0),11.0,W::Regular,theme::GRAY,H::Center);
-                nc.centered_text(135.0,39.0,code,size,W::Bold,theme::GREEN,H::Center);
+                nc.centered_text(135.0,39.0,&code,size,W::Bold,theme::GREEN,H::Center);
                 let copy_id=format!("mail-code-copy:{account}:{uid}");
-                if notice_button(&nc,204.0,20.0,52.0,crate::tr!("复制", "Copy"),&copy_id) {
-                    let code=code.to_owned();
+                if self.notice_button_clicked(&nc,204.0,20.0,52.0,crate::tr!("复制", "Copy"),&copy_id) {
                     self.notice=None;
                     self.code_copied(&code);
-                    _cmds.push(Cmd::Copy(code));
+                    _cmds.push(Cmd::Copy(code.clone()));
                 }
             }
             return;
@@ -822,8 +826,8 @@ impl App {
             nc.circle(31.0,14.0,2.6,Color32::from_rgb(255,72,72));
             nc.centered_text(44.0,14.0,a.display_title(),11.0,W::Semibold,theme::WHITE,H::Left);
             nc.centered_text(44.0,30.0,&nc.fit(&a.display_body(),10.5,W::Regular,154.0),10.5,W::Regular,theme::GRAY,H::Left);
-            if notice_button(&nc,206.0,12.0,52.0,crate::tr!("查看", "View"),"messenger-view"){_cmds.push(Cmd::ViewMessenger(a.unread.unwrap_or_else(||self.latest_unread(source))));}
-            if notice_button(&nc,265.0,12.0,52.0,crate::tr!("关闭", "Dismiss"),"messenger-dismiss"){
+            if self.notice_button_clicked(&nc,206.0,12.0,52.0,crate::tr!("查看", "View"),"messenger-view"){_cmds.push(Cmd::ViewMessenger(a.unread.unwrap_or_else(||self.latest_unread(source))));}
+            if self.notice_button_clicked(&nc,265.0,12.0,52.0,crate::tr!("关闭", "Dismiss"),"messenger-dismiss"){
                 if source.adapter().dismiss_unread{if let Some(unread)=a.unread{self.discard_unread(unread);}}
                 self.notice=None;self.notification_bell_until=0.0;
             }
@@ -834,7 +838,7 @@ impl App {
             nc.circle(314.0,17.5,2.0,Color32::from_rgb(255,72,72));
             nc.centered_text(16.0,14.0,&nc.fit(&a.title,11.0,W::Semibold,198.0),11.0,W::Semibold,theme::WHITE,H::Left);
             nc.centered_text(16.0,30.0,&nc.fit(&a.body,10.5,W::Regular,198.0),10.5,W::Regular,theme::GRAY,H::Left);
-            if notice_button(&nc,226.0,12.0,60.0,crate::tr!("关闭", "Dismiss"),"external-dismiss"){
+            if self.notice_button_clicked(&nc,226.0,12.0,60.0,crate::tr!("关闭", "Dismiss"),"external-dismiss"){
                 self.notice=None;
                 self.notification_bell_until=0.0;
             }
@@ -861,12 +865,14 @@ impl App {
             let (dismiss,dc)=crate::paint::capsule(&nc,188.0,98.0,72.0,24.0,"meeting-dismiss",Color32::from_gray(32),Color32::from_gray(48));
             dc.centered_text(224.0,110.0,crate::tr!("关闭", "Dismiss"),10.5,W::Semibold,theme::WHITE,H::Center);
             if dismiss.on_hover_text(crate::tr!("关闭本次提醒，日程仍保留", "Dismiss this alert and keep the event")).clicked(){
+                self.touch_consume_notice_click();
                 self.notice=None;
                 return;
             }
             let (button,bc)=crate::paint::capsule(&nc,272.0,98.0,72.0,24.0,"meeting-action",Color32::from_gray(42),Color32::from_gray(56));
             bc.centered_text(308.0,110.0,crate::tr!("查看", "View"),10.5,W::Semibold,theme::WHITE,H::Center);
             if button.clicked() {
+                self.touch_consume_notice_click();
                 self.notice=None;
                 self.open_calendar(Some(meeting.clone()));
             }
@@ -925,27 +931,27 @@ impl App {
             let image=if a.page==crate::app::TODO_PAGE && a.title=="待办到时间了" {
                 let mut same=self.todos.items.iter().filter(|task|task.text==a.body);
                 same.next().filter(|task|same.next().is_none() && (task.reminded || task.reminded_on.is_some()))
-                    .and_then(|task|task.source_image.as_ref())
+                    .and_then(|task|task.source_image.clone())
             }else{None};
             let max=if is_water||is_sit||image.is_some(){125.0}else{195.0};
             nc.centered_text(43.0,14.0,&nc.fit(a.display_title(),11.0,W::Semibold,max),11.0,W::Semibold,theme::WHITE,H::Left);
             nc.centered_text(43.0,30.0,&nc.fit(&a.display_body(),10.5,W::Regular,max),10.5,W::Regular,theme::GRAY,H::Left);
             if is_sit {
-                if notice_button(&nc,181.0,12.0,62.0,crate::tr!("知道了", "Got it"),"sit-confirm-read"){self.confirm_health_reminder(HealthReminder::Sit);}
-                if notice_button(&nc,250.0,12.0,68.0,crate::tr!("起身了", "Stood Up"),"sit-confirm"){self.notice=None;self.stood_up();}
+                if self.notice_button_clicked(&nc,181.0,12.0,62.0,crate::tr!("知道了", "Got it"),"sit-confirm-read"){self.confirm_health_reminder(HealthReminder::Sit);}
+                if self.notice_button_clicked(&nc,250.0,12.0,68.0,crate::tr!("起身了", "Stood Up"),"sit-confirm"){self.notice=None;self.stood_up();}
             }else if is_water {
-                if notice_button(&nc,181.0,12.0,62.0,crate::tr!("知道了", "Got it"),"water-confirm-read"){self.confirm_health_reminder(HealthReminder::Water);}
-                if notice_button(&nc,250.0,12.0,68.0,crate::tr!("喝一口", "Log Drink"),"water-confirm"){self.notice=None;self.drink_water();}
+                if self.notice_button_clicked(&nc,181.0,12.0,62.0,crate::tr!("知道了", "Got it"),"water-confirm-read"){self.confirm_health_reminder(HealthReminder::Water);}
+                if self.notice_button_clicked(&nc,250.0,12.0,68.0,crate::tr!("喝一口", "Log Drink"),"water-confirm"){self.notice=None;self.drink_water();}
             }else{
                 if let Some(path)=image {
-                    if notice_button(&nc,176.0,12.0,75.0,crate::tr!("定位原图", "Find image"),"todo-image"){
-                        _cmds.push(Cmd::Reveal(path.clone()));
+                    if self.notice_button_clicked(&nc,176.0,12.0,75.0,crate::tr!("定位原图", "Find image"),"todo-image"){
+                        _cmds.push(Cmd::Reveal(path));
                         self.notice=None;
                         return;
                     }
                 }
                 let label=if is_focus{crate::tr!("开始", "Start")}else if is_power{crate::tr!("知道了", "Got it")}else{crate::tr!("查看", "View")};
-                if notice_button(&nc,257.0,12.0,60.0,label,"notice-action"){
+                if self.notice_button_clicked(&nc,257.0,12.0,60.0,label,"notice-action"){
                     self.notice=None;if is_power{return;}if is_focus{
                         self.pomo.completion_pending=false;
                         self.pomo.running=true;
@@ -961,7 +967,10 @@ impl App {
                 }
             }
             if let Some(kind)=a.health() {
-                if nc.hit(0.0,0.0,175.0,44.0,"health-notice-confirm").clicked(){self.confirm_health_reminder(kind);}
+                if nc.hit(0.0,0.0,175.0,44.0,"health-notice-confirm").clicked(){
+                    self.touch_consume_notice_click();
+                    self.confirm_health_reminder(kind);
+                }
             }
         }
     }
