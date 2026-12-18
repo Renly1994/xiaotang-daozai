@@ -3183,6 +3183,12 @@ impl App {
                             let mut pet=self.settings.pet;
                             setting_row(ui,crate::tr!("岛仔吉祥物", "Daozai Mascot"),crate::tr!("收起时常驻，播放音乐时一起唱歌", "Show the mascot when collapsed and animate it during music playback"),&mut pet);
                             if pet!=self.settings.pet {self.set_pet(pet);}
+                            ui.separator();
+                            let mut collapse_delay=self.settings.collapse_delay_ms as f64/1000.0;
+                            if setting_number(ui,crate::tr!("移出后收起", "Collapse Delay"),&mut collapse_delay,0.0,crate::model::COLLAPSE_DELAY_MAX_MS as f64/1000.0,crate::tr!(" 秒", " sec"),0.05) {
+                                self.settings.collapse_delay_ms=(collapse_delay*1000.0).round().clamp(0.0,crate::model::COLLAPSE_DELAY_MAX_MS as f64) as u32;
+                            }
+                            settings_hint(ui,crate::tr!("鼠标移出岛体后等待多久再收起；0 秒为立即收起。", "How long to wait before collapsing after the pointer leaves. 0 seconds collapses immediately."));
                             if crate::app::test_scenes_enabled() {crate::pet::preview::settings(ui);}
                             #[cfg(feature="sdk-js")]
                             {
