@@ -1078,6 +1078,7 @@ pub struct App {
     pub displays:Vec<crate::display_layout::Display>,
     browser_at_top:bool,
     browser_minimal_active:bool,
+    plugin_minimal_active:bool,
     /// 毛玻璃着色量（平滑过渡，避免背景变化时闪烁）；0 表示尚未初始化。
     glass_tint:f32,
     pub(crate) fluid:crate::fluid::Fluid,
@@ -1349,7 +1350,7 @@ impl App {
             mouse_passthrough_enabled: false,
             #[cfg(windows)]
             island_hotkey_error: false,
-            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, plugin_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -2503,7 +2504,7 @@ impl App {
     fn island_lyrics_active(&self)->bool {
         if self.side() {return false;}
         self.settings.island_lyrics && self.settings.visible_pages[0] && self.media.is_music() && self.media.playing
-            && !self.browser_minimal_active
+            && !self.browser_minimal_active && !self.plugin_minimal_active
     }
     pub(crate) fn compact_notices(&self)->bool {
         #[cfg(windows)]
@@ -2606,7 +2607,7 @@ impl App {
         self.island_lyric_layout=Some(galley);
     }
 
-    pub(crate) fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active}
+    pub(crate) fn effective_minimal(&self)->bool {self.settings.minimal || self.browser_minimal_active || self.plugin_minimal_active}
     pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn lyric_focus_space(&self)->f32 {if self.pomo.running{crate::focus_bar::LYRIC_WIDTH+10.0}else{0.0}}
@@ -2621,6 +2622,31 @@ impl App {
     }
     pub fn set_minimal(&mut self,enabled:bool) {
         self.settings.minimal=enabled;if enabled {self.settings.pet=false;}self.settings.save();
+    }
+    /// 应用插件通过 shortcut.triggered 返回的临时极简请求。该状态不写入设置、不跨重启保留。
+    #[cfg(all(windows, feature="sdk-js"))]
+    fn apply_plugin_minimal_request(&mut self, ctx: &egui::Context) {
+        if let Some(want) = self.plugins.take_island_minimal_request() {
+            if want != self.plugin_minimal_active {
+                self.plugin_minimal_active = want;
+                self.open = false;
+                self.hold_open = false;
+                self.hover_lock = true;
+                self.hover_since = None;
+                self.leave_since = None;
+                self.hover_open_area = None;
+                self.forced_open_until = 0.0;
+                self.hotkey_waiting_for_mouse = false;
+                if self.plugin_keyboard.is_some() { self.plugin_keyboard = None; }
+                if self.plugin_notice_detail_open() { self.close_plugin_notice_detail(); }
+                ctx.request_repaint();
+            }
+        }
+        if self.plugin_minimal_active && !self.plugins.island_minimal_available() {
+            self.plugin_minimal_active = false;
+            self.plugins.set_island_minimal_state(false);
+            ctx.request_repaint();
+        }
     }
     pub(crate) fn notification_bell(&self)->Option<f64>{
         let mail=self.mail.bell_at.filter(|at|self.module_on(MAIL_PAGE)&&self.t<at+6.0);
@@ -2805,8 +2831,16 @@ impl App {
         let mut cmds = Vec::new();
 
         #[cfg(all(windows, feature="sdk-js"))]
-        self.plugins.poll_selection(&ctx, !env.recording && !env.screen_locked && !env.fullscreen_hidden);
+        {
+            let visible = !env.recording && !env.screen_locked && !env.fullscreen_hidden;
+            self.plugins.poll_selection(&ctx, visible);
+            let island_minimal = self.plugin_minimal_active;
+            self.plugins.set_island_minimal_state(island_minimal);
+            self.plugins.poll_shortcut(&ctx, visible, island_minimal);
+        }
         self.tick(env, dt, elapsed);
+        #[cfg(all(windows, feature="sdk-js"))]
+        self.apply_plugin_minimal_request(&ctx);
         #[cfg(all(windows, feature="sdk-js"))]
         self.tick_codex_live(&ctx, env);
         #[cfg(feature="sdk-js")]

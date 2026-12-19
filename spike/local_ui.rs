@@ -2614,6 +2614,8 @@ impl LocalPlugins {
         let codex_tasks = manifest.has_capability("codex.tasks").then(|| self.codex_tasks_granted(id));
         #[cfg(windows)]
         let selection = manifest.has_capability("selection.read").then_some(record.selection_shortcut);
+        #[cfg(windows)]
+        let global_shortcut = manifest.has_capability("shortcut.global").then(|| record.global_shortcut.clone());
         let standalone = standalone_settings_page(manifest);
         let quota_access = manifest.has_capability("quota.read").then(|| record.quota_accounts.clone());
         #[cfg(windows)]
@@ -2707,7 +2709,7 @@ impl LocalPlugins {
             self.open_source_dialog(ui, id);
         }
         #[cfg(windows)]
-        if device_use.is_some() || codex_tasks.is_some() || selection.is_some() {
+        if device_use.is_some() || codex_tasks.is_some() || selection.is_some() || global_shortcut.is_some() {
             settings_label(ui, crate::tr!("插件授权", "Plugin permissions"));
             settings_card(ui, |ui| {
                 if let Some(granted) = device_use {
@@ -2732,6 +2734,10 @@ impl LocalPlugins {
                 if let Some(shortcut) = selection {
                     if device_use.is_some() || codex_tasks.is_some() { ui.separator(); }
                     self.selection_permission(ui, id, shortcut);
+                }
+                if let Some(shortcut) = global_shortcut {
+                    if device_use.is_some() || codex_tasks.is_some() || selection.is_some() { ui.separator(); }
+                    self.global_shortcut_permission(ui, id, shortcut);
                 }
             });
         }
@@ -2849,6 +2855,47 @@ impl LocalPlugins {
             }
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+
+    #[cfg(windows)]
+    fn global_shortcut_permission(&mut self, ui: &mut egui::Ui, id: &str, shortcut: Option<String>) {
+        let draft_id = ui.id().with("plugin-global-shortcut-draft");
+        let granted = shortcut.is_some();
+        if plugin_setting_switch_row(ui, "shortcut-global-grant", crate::tr!("全局快捷键", "Global shortcut"),
+            crate::tr!("按下全局快捷键时向此插件发送 shortcut.triggered 事件。",
+                "Send a shortcut.triggered event to this plugin when the global shortcut is pressed."),
+            granted, true)
+        {
+            let next = (!granted).then(|| plugin_shortcut::DEFAULT.to_owned());
+            if let Err(error) = self.set_global_shortcut(id, next.clone()) {
+                self.notice = error.to_string();
+            } else if let Some(key) = next {
+                ui.data_mut(|data| data.insert_temp(draft_id, key));
+            } else {
+                ui.data_mut(|data| data.remove::<String>(draft_id));
+            }
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+        let Some(current) = shortcut else { return; };
+        let mut key = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| current.clone());
+        crate::extras::shortcut_control(ui, &mut key, plugin_shortcut::DEFAULT, None);
+        let key = key.trim().to_owned();
+        if !plugin_shortcut::valid(&key) {
+            if !key.is_empty() {
+                settings_hint(ui, crate::tr!("请输入有效的组合键，例如 Ctrl+Alt+H。", "Enter a valid shortcut such as Ctrl+Alt+H."));
+            }
+        } else if key != current {
+            if let Err(error) = self.set_global_shortcut(id, Some(key.clone())) {
+                self.notice = error.to_string();
+            }
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if self.shortcut.conflicts(id, &key) {
+            settings_hint(ui, crate::tr!("无法注册快捷键，请换一个组合，或释放占用后重新授权。",
+                "Couldn't register the shortcut. Choose a different combination or free it and enable access again."));
+        }
+        ui.data_mut(|data| data.insert_temp(draft_id, key));
     }
 
     fn pinned_toggle(&mut self, ui: &mut egui::Ui, id: &str, tagged: bool) {

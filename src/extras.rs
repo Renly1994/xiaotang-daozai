@@ -1887,7 +1887,7 @@ pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,c
         content
     }).inner
 }
-fn shortcut_control(ui: &mut egui::Ui, value: &mut String, example: &str, clear_label: Option<&str>) {
+pub(crate) fn shortcut_control(ui: &mut egui::Ui, value: &mut String, example: &str, clear_label: Option<&str>) {
     use crate::model::KeyCombination;
     ui.push_id(example, |ui| {
         let state_id = ui.id().with("recorder");

@@ -46,6 +46,7 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     Capability { name: "status.canvas", runtime: "js", role: Role::CanvasOutput },
     Capability { name: "appearance.christmas", runtime: "js", role: Role::Helper },
     Capability { name: "island.pinned", runtime: "js", role: Role::Output(Surface::IslandPinned) },
+    Capability { name: "island.minimal", runtime: "js", role: Role::Helper },
     Capability { name: "settings", runtime: "*", role: Role::Helper },
     Capability { name: "timer", runtime: "js", role: Role::Helper },
     Capability { name: "storage", runtime: "js", role: Role::Helper },
@@ -57,6 +58,7 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     Capability { name: "file.drop", runtime: "js", role: Role::Helper },
     Capability { name: "navigation.goto", runtime: "js", role: Role::Helper },
     Capability { name: "selection.read", runtime: "js", role: Role::Helper },
+    Capability { name: "shortcut.global", runtime: "js", role: Role::Helper },
     Capability { name: "codex.tasks", runtime: "js", role: Role::Helper },
     Capability { name: "input.state", runtime: "js", role: Role::Helper },
     Capability {

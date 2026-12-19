@@ -201,6 +201,7 @@ impl LocalPlugins {
             record.device_use_granted &= package.manifest.declares_device_use();
             record.codex_tasks_granted &= package.manifest.has_capability("codex.tasks");
             record.selection_shortcut = None;
+            record.global_shortcut = None;
         }
         record.package = Some(package);
         if !record.package.as_ref().unwrap().manifest.has_capability("quota.read") {

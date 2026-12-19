@@ -71,6 +71,8 @@ pub(super) enum EventName {
     KeyboardKey,
     #[serde(rename = "selection.triggered")]
     SelectionTriggered,
+    #[serde(rename = "shortcut.triggered")]
+    ShortcutTriggered,
 }
 
 #[derive(Clone, Serialize)]
@@ -644,6 +646,14 @@ impl LocalPlugins {
         if name == EventName::SelectionTriggered {
             return false;
         }
+        #[cfg(windows)]
+        if name == EventName::ShortcutTriggered && !self.shortcut_owner().is_some_and(|(owner, _)| owner == id) {
+            return false;
+        }
+        #[cfg(not(windows))]
+        if name == EventName::ShortcutTriggered {
+            return false;
+        }
         if !self.records.get(id).is_some_and(|record| record.enabled && record.subscribes_to(name)) {
             return false;
         }
@@ -656,6 +666,11 @@ impl LocalPlugins {
             return false;
         }
         let queue = self.interactions.calls.entry(id.to_owned()).or_default();
+        // 每次按键都保留；快捷事件在真正执行前按当时的极简状态重新填写 islandMinimal。
+        if name == EventName::ShortcutTriggered {
+            queue.push_back(Call::HostEvent(name, event));
+            return true;
+        }
         if let Some(Call::HostEvent(_, waiting)) = queue.iter_mut().find(|call| {
             matches!(call, Call::HostEvent(queued, _) if *queued == name)
         }) {
