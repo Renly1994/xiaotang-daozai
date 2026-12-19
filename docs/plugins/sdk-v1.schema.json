@@ -117,6 +117,8 @@
           "file.drop",
           "navigation.goto",
           "selection.read",
+          "shortcut.global",
+          "island.minimal",
           "codex.tasks",
           "input.state",
           "network",
@@ -319,7 +321,7 @@
     "events": {
       "description": "订阅宿主事件，声明 event 能力时必填。",
       "type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true,
-      "items": {"enum": ["focus.finished", "device.use", "keyboard.key", "selection.triggered"]}
+      "items": {"enum": ["focus.finished", "device.use", "keyboard.key", "selection.triggered", "shortcut.triggered"]}
     },
     "keyboardKeys": {
       "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
@@ -1255,6 +1257,15 @@
       "else": {"properties": {"capabilities": {"not": {"contains": {"const": "selection.read"}}}}}
     },
     {
+      "if": {"required": ["events"], "properties": {"events": {"contains": {"const": "shortcut.triggered"}}}},
+      "then": {"properties": {"owner": {"const": "status"}, "capabilities": {"contains": {"const": "shortcut.global"}}}},
+      "else": {"properties": {"capabilities": {"not": {"contains": {"const": "shortcut.global"}}}}}
+    },
+    {
+      "if": {"properties": {"capabilities": {"contains": {"const": "island.minimal"}}}},
+      "then": {"properties": {"capabilities": {"contains": {"const": "shortcut.global"}}}}
+    },
+    {
       "if": {"properties": {"capabilities": {"contains": {"enum": ["quota.read", "apps.launch"]}}}},
       "then": {"properties": {"owner": {"const": "status"}, "runtime": {"const": "js"}}}
     },
@@ -1465,7 +1476,7 @@
           "dataVersion": {"const": 1},
           "entry": {"pattern": "^(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\\.js$"},
           "capabilities": {
-            "items": {"enum": ["status.page", "status.canvas", "card", "calendar.marker", "quota.source", "quota.read", "settings", "timer", "storage", "action", "apps.launch", "browser.open", "event", "notice", "island.pinned", "file.drop", "navigation.goto", "selection.read", "codex.tasks", "input.state"]},
+            "items": {"enum": ["status.page", "status.canvas", "card", "calendar.marker", "quota.source", "quota.read", "settings", "timer", "storage", "action", "apps.launch", "browser.open", "event", "notice", "island.pinned", "file.drop", "navigation.goto", "selection.read", "shortcut.global", "island.minimal", "codex.tasks", "input.state"]},
             "contains": {"const": "status.page"}
           },
           "permissions": {

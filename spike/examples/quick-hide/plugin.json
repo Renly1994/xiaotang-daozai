@@ -1,0 +1,23 @@
+{
+  "id": "example.quick-hide",
+  "name": "快捷显隐",
+  "author": "岛仔示例",
+  "version": "1.0.0",
+  "api": 1,
+  "runtime": "js",
+  "entry": "main.js",
+  "cover": "cover.png",
+  "owner": "status",
+  "capabilities": [
+    "status.page",
+    "event",
+    "shortcut.global",
+    "island.minimal"
+  ],
+  "events": [
+    "shortcut.triggered"
+  ],
+  "dataVersion": 1,
+  "permissions": {},
+  "settings": []
+}

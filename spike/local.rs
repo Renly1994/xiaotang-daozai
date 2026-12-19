@@ -12,6 +12,9 @@ pub(crate) mod plugin_keyboard;
 #[cfg(windows)]
 #[path = "plugin_selection.rs"]
 mod plugin_selection;
+#[cfg(windows)]
+#[path = "plugin_shortcut.rs"]
+mod plugin_shortcut;
 #[path = "plugin_quota_read.rs"]
 mod plugin_quota_read;
 #[path = "plugin_apps.rs"]
@@ -316,6 +319,9 @@ struct Record {
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection_shortcut: Option<plugin_selection::Shortcut>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     quota_accounts: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -468,6 +474,8 @@ struct Output {
     next_refresh_at: Option<i64>,
     #[serde(default)]
     goto: Option<String>,
+    #[serde(default, rename = "islandMinimal")]
+    island_minimal: Option<bool>,
     #[cfg(windows)]
     #[serde(rename = "openCodexTask")]
     open_codex_task: Option<CodexTaskRequest>,
@@ -549,7 +557,7 @@ impl Manifest {
     fn has_settings_content(&self) -> bool {
         self.has_settings() || self.settings_info.is_some() || self.has_surface(Surface::IslandPinned)
             || self.has_capability("selection.read") || self.has_capability("quota.read")
-            || self.has_capability("apps.launch")
+            || self.has_capability("apps.launch") || self.has_capability("shortcut.global")
     }
 
     fn decode(contents: &str) -> Result<Self> {
@@ -758,6 +766,13 @@ impl Manifest {
             || selection && (!cfg!(windows) || m.owner != "status")
         {
             return Err(fail("划词读取需要 Windows 独立状态页，并同时声明 selection.read 和 selection.triggered"));
+        }
+        let shortcut = m.events.as_ref().is_some_and(|events| events.contains(&EventName::ShortcutTriggered));
+        if shortcut != m.has_capability("shortcut.global") || shortcut && (!cfg!(windows) || m.owner != "status") {
+            return Err(fail("全局快捷键需要 Windows 独立状态页，并同时声明 shortcut.global 和 shortcut.triggered"));
+        }
+        if m.has_capability("island.minimal") && !shortcut {
+            return Err(fail("临时极简需要同时声明 shortcut.global 和 shortcut.triggered"));
         }
         if (m.has_capability("codex.tasks") || m.has_capability("file.drop")) && (!cfg!(windows) || m.owner != "status") {
             return Err(fail("Codex 任务与文件拖放需要 Windows 独立状态页"));
@@ -1339,6 +1354,7 @@ impl Package {
             }
         }
         let keyboard_event = call.host_event_id(EventName::KeyboardKey).is_some();
+        let shortcut_event = matches!(&call, Call::HostEvent(EventName::ShortcutTriggered, _));
         let track_form = call.action().is_some_and(|(_, form)| !form.is_empty());
         let invocation = call.prepare(&mut input);
         let invocation = if track_form { interactions::ACTION_WITH_FORM_READS } else { invocation };
@@ -1360,6 +1376,9 @@ impl Package {
             !keyboard_event || !self.manifest.has_capability("navigation.goto") || !plugin_keyboard::valid_page(page)
         }) {
             return Err(fail("goto 需要键盘事件，目标须是内置页面键或 plugin: 加插件 ID"));
+        }
+        if output.island_minimal.is_some() && (!shortcut_event || !self.manifest.has_capability("island.minimal")) {
+            return Err(fail("islandMinimal 须声明 island.minimal，并只在 shortcut.triggered 事件中返回"));
         }
         #[cfg(windows)]
         if output.open_codex_task.as_ref().is_some_and(|task| {
@@ -1545,6 +1564,7 @@ struct Job {
     pinned_entry: Option<PinnedEntry>,
     settings_refresh: bool,
     keyboard_event: Option<String>,
+    shortcut_event: bool,
     #[cfg(windows)]
     fetch: std::sync::mpsc::Receiver<source_https::FetchState>,
     #[cfg(test)]
@@ -1612,8 +1632,12 @@ pub struct LocalPlugins {
     status: BTreeMap<String, std::result::Result<(u64, PluginStatus), StatusHealth>>,
     interactions: InteractionState,
     keyboard_jump: Option<(String, String)>,
+    island_minimal_request: Option<bool>,
+    island_minimal_state: bool,
     #[cfg(windows)]
     selection: plugin_selection::Session,
+    #[cfg(windows)]
+    shortcut: plugin_shortcut::Session,
     input_state: Option<crate::input::PluginInputState>,
     #[cfg(windows)]
     device_use: device_use::Monitor,
@@ -1674,8 +1698,12 @@ impl LocalPlugins {
             status: BTreeMap::new(),
             interactions: InteractionState::default(),
             keyboard_jump: None,
+            island_minimal_request: None,
+            island_minimal_state: false,
             #[cfg(windows)]
             selection: Default::default(),
+            #[cfg(windows)]
+            shortcut: Default::default(),
             input_state: None,
             #[cfg(windows)]
             device_use: Default::default(),
@@ -2021,6 +2049,8 @@ impl LocalPlugins {
             codex_tasks_granted: false,
             #[cfg(windows)]
             selection_shortcut: None,
+            #[cfg(windows)]
+            global_shortcut: None,
             quota_accounts: BTreeSet::new(),
             launch_apps: BTreeMap::new(),
             #[cfg(windows)]
@@ -2256,6 +2286,70 @@ impl LocalPlugins {
         }
     }
 
+    #[cfg(windows)]
+    fn set_global_shortcut(&mut self, id: &str, shortcut: Option<String>) -> Result<()> {
+        let mut record = self.installed(id)?;
+        if !record.package.as_ref().unwrap().manifest.has_capability("shortcut.global") {
+            return Err(fail("此插件未声明全局快捷键能力"));
+        }
+        let shortcut = shortcut.map(|value| value.trim().to_owned());
+        if let Some(key) = &shortcut {
+            if !plugin_shortcut::valid(key) {
+                return Err(fail("请输入有效的组合键，例如 Ctrl+Alt+H"));
+            }
+            if self.records.iter().any(|(owner, other)| owner != id && other.global_shortcut.is_some()) {
+                return Err(fail(crate::tr!("请先关闭另一个插件的全局快捷键", "Turn off the global shortcut for the other plugin first")));
+            }
+        }
+        if record.global_shortcut != shortcut {
+            record.global_shortcut = shortcut;
+            self.put(id, record)?;
+            self.forget_view(id);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn shortcut_owner(&self) -> Option<(String, String)> {
+        self.records.iter().find_map(|(id, record)| {
+            let shortcut = record.global_shortcut.clone()?;
+            let manifest = &record.package.as_ref()?.manifest;
+            (record.enabled && !record.market_revoked && record.owner_on(false, false, false)
+                && record.subscribes_to(EventName::ShortcutTriggered)
+                && manifest.has_capability("shortcut.global")).then(|| (id.clone(), shortcut))
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn poll_shortcut(&mut self, ctx: &eframe::egui::Context, visible: bool, island_minimal: bool) {
+        let desired = visible.then(|| self.shortcut_owner()).flatten();
+        if let Some((id, shortcut)) = self.shortcut.poll(ctx, desired) {
+            if self.shortcut_owner().is_some_and(|(owner, key)| owner == id && key == shortcut) {
+                static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let at = chrono::Utc::now().timestamp();
+                let event_id = format!("{at}-{}", SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1);
+                self.queue_host_event(&id, EventName::ShortcutTriggered, json!({
+                    "id": event_id, "at": at, "shortcut": shortcut, "islandMinimal": island_minimal,
+                }));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn island_minimal_available(&self) -> bool {
+        self.shortcut_owner().is_some_and(|(id, _)| self.records.get(&id)
+            .and_then(|record| record.package.as_ref())
+            .is_some_and(|package| package.manifest.has_capability("island.minimal")))
+    }
+
+    pub(crate) fn take_island_minimal_request(&mut self) -> Option<bool> {
+        self.island_minimal_request.take()
+    }
+
+    pub(crate) fn set_island_minimal_state(&mut self, state: bool) {
+        self.island_minimal_state = state;
+    }
+
     pub(crate) fn set_input_state(&mut self, state: crate::input::PluginInputState) {
         if self.input_state.as_ref() == Some(&state) {
             return;
@@ -2310,6 +2404,7 @@ impl LocalPlugins {
                 r.device_use_granted = false;
                 r.codex_tasks_granted = false;
                 r.selection_shortcut = None;
+                r.global_shortcut = None;
             }
             r.status_page_disabled = false;
             r.status_page_settings_hidden = false;
@@ -2528,9 +2623,15 @@ impl LocalPlugins {
                 Ok(Some(ref output)) if preserve_status && output.status.as_ref().is_none_or(|status| {
                     status.state == crate::plugin_status::StatusState::Offline
                 }) => {}
-                Ok(Some(Output { card, marker, quota, status, notice, next_refresh_at, pinned, goto, form_reads, .. })) => {
+                Ok(Some(Output { card, marker, quota, status, notice, next_refresh_at, pinned, goto, island_minimal, form_reads, .. })) => {
                     if let Some((event, page)) = job.keyboard_event.zip(goto) {
                         self.keyboard_jump = Some((event, page));
+                    }
+                    if job.shortcut_event {
+                        if let Some(minimal) = island_minimal {
+                            self.island_minimal_request = Some(minimal);
+                            self.island_minimal_state = minimal;
+                        }
                     }
                     #[cfg(windows)]
                     if let Some(notice) = notice {
@@ -2687,7 +2788,10 @@ impl LocalPlugins {
             #[cfg(not(windows))]
             let settings_refresh = false;
             let background_refresh = !settings_refresh && !self.interactions.has_call(&id);
-            let call = if settings_refresh { Call::Refresh } else { self.interactions.pop_call(&id) };
+            let mut call = if settings_refresh { Call::Refresh } else { self.interactions.pop_call(&id) };
+            if let Call::HostEvent(EventName::ShortcutTriggered, payload) = &mut call {
+                payload["islandMinimal"] = json!(self.island_minimal_state);
+            }
             #[cfg(windows)]
             if matches!(&call, Call::Selection { started, .. } if started.elapsed() >= plugin_selection::MAX_AGE) {
                 continue;
@@ -2704,6 +2808,7 @@ impl LocalPlugins {
             #[cfg(windows)]
             if requires_visible_action && !visible(&id) { continue; }
             let keyboard_event = call.host_event_id(EventName::KeyboardKey).map(str::to_owned);
+            let shortcut_event = matches!(&call, Call::HostEvent(EventName::ShortcutTriggered, _));
             let mut r = self.records[&id].clone();
             let today = today.to_owned();
             let interval = r.refresh_interval();
@@ -2874,6 +2979,7 @@ impl LocalPlugins {
                         pinned_entry,
                         settings_refresh,
                         keyboard_event,
+                        shortcut_event,
                         #[cfg(windows)]
                         fetch: fetch_report,
                         #[cfg(test)]

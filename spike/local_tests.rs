@@ -125,6 +125,180 @@ fn selection_event_requires_grant_and_only_reaches_the_active_plugin() -> Result
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn shortcut_event_requires_matching_capabilities() {
+    let mut valid = json!({
+        "id": "example.shortcut", "name": "快捷显隐", "author": "Example", "version": "1.0.0",
+        "api": 1, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+        "owner": "status", "capabilities": ["status.page", "event", "shortcut.global", "island.minimal"],
+        "events": ["shortcut.triggered"], "dataVersion": 1, "permissions": {}, "settings": [],
+    });
+    assert!(Manifest::decode(&valid.to_string()).is_ok());
+
+    let mut invalid = valid.clone();
+    invalid["capabilities"] = json!(["status.page", "event", "island.minimal"]);
+    assert!(Manifest::decode(&invalid.to_string()).is_err());
+
+    let mut invalid = valid.clone();
+    invalid["events"] = json!(["focus.finished"]);
+    assert!(Manifest::decode(&invalid.to_string()).is_err());
+
+    let mut invalid = valid.clone();
+    invalid["capabilities"] = json!(["status.page", "event", "shortcut.global", "island.minimal"]);
+    invalid["events"] = json!(["focus.finished"]);
+    assert!(Manifest::decode(&invalid.to_string()).is_err());
+
+    valid["capabilities"] = json!(["status.page", "event", "shortcut.global"]);
+    valid["events"] = json!(["shortcut.triggered"]);
+    assert!(Manifest::decode(&valid.to_string()).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn island_minimal_output_is_only_allowed_for_an_authorized_shortcut_event() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "daozai-island-minimal-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    ));
+    fs::create_dir_all(&root)?;
+    fs::write(root.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+    fs::write(root.join("main.js"), r#"
+        function refresh() { return {status:{state:"idle",label:"Minimal"}, islandMinimal:true}; }
+        function event() { return refresh(); }
+    "#)?;
+    let path = root.join("plugin.json");
+    let mut manifest = json!({
+        "id": "example.minimal", "name": "Minimal", "author": "Example", "version": "1.0.0",
+        "api": 1, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+        "owner": "status", "capabilities": ["status.page", "event", "shortcut.global"],
+        "events": ["shortcut.triggered"], "dataVersion": 1, "permissions": {}, "settings": [],
+    });
+    fs::write(&path, manifest.to_string())?;
+    let package = Package::read(&path)?;
+    let refresh = || package.render_input(&Values::new(), &Value::Null, "2026-12-04", SourceInput::Unconfigured, Call::Refresh);
+    assert!(refresh().is_err(), "refresh 不能返回 islandMinimal");
+    let shortcut = || package.render_input(
+        &Values::new(), &Value::Null, "2026-12-04", SourceInput::Unconfigured,
+        Call::HostEvent(EventName::ShortcutTriggered, json!({"id": "test", "at": 1})),
+    );
+    assert!(shortcut().is_err(), "未声明 island.minimal 时不能返回 islandMinimal");
+
+    manifest["capabilities"].as_array_mut().unwrap().push(json!("island.minimal"));
+    fs::write(&path, manifest.to_string())?;
+    let package = Package::read(&path)?;
+    assert!(package.render_input(&Values::new(), &Value::Null, "2026-12-04", SourceInput::Unconfigured, Call::Refresh).is_err());
+    let output = package.render_input(
+        &Values::new(), &Value::Null, "2026-12-04", SourceInput::Unconfigured,
+        Call::HostEvent(EventName::ShortcutTriggered, json!({"id": "test", "at": 1})),
+    )?;
+    assert_eq!(output.island_minimal, Some(true));
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn quick_hide_example_renders_shortcut_toggle() -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/quick-hide/plugin.json");
+    let package = Package::read(&path)?;
+    let run = |island_minimal| package.render_input(
+        &Values::new(), &Value::Null, "2026-12-04", SourceInput::Unconfigured,
+        Call::HostEvent(EventName::ShortcutTriggered, json!({
+            "id": "test", "at": 1, "shortcut": "Ctrl+Alt+H", "islandMinimal": island_minimal,
+        })),
+    );
+    let hidden = run(false)?;
+    assert_eq!(hidden.island_minimal, Some(true));
+    assert_eq!(hidden.status.and_then(|status| status.summary).as_deref(), Some("已收成极简细线"));
+    let shown = run(true)?;
+    assert_eq!(shown.island_minimal, Some(false));
+    assert_eq!(shown.status.and_then(|status| status.summary).as_deref(), Some("已恢复常规显示"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn global_shortcut_has_one_owner_and_only_its_event_can_toggle_minimal() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "daozai-shortcut-grant-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    ));
+    let installed = root.join("installed");
+    let mut host = LocalPlugins::open(installed.clone());
+    let id = "example.shortcut";
+    let other = "example.other";
+    let script = r#"
+        function refresh() { return {status: {state: "idle", label: "Shortcut"}}; }
+        function event(i) {
+            const result = refresh();
+            result.status.summary = i.event.shortcut + ":" + i.event.islandMinimal;
+            result.islandMinimal = !i.event.islandMinimal;
+            return result;
+        }
+    "#;
+    for id in [id, other] {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+        fs::write(dir.join("main.js"), script)?;
+        let path = dir.join("plugin.json");
+        let manifest = json!({
+            "id": id, "name": "Shortcut", "author": "Example", "version": "1.0.0",
+            "api": 1, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+            "owner": "status", "capabilities": ["status.page", "event", "shortcut.global", "island.minimal"],
+            "events": ["shortcut.triggered"], "dataVersion": 1, "permissions": {}, "settings": [],
+        });
+        fs::write(&path, manifest.to_string())?;
+        host.install(&path)?;
+        host.enable(id, true)?;
+    }
+
+    let event = |island_minimal| json!({
+        "id": "test", "at": 1, "shortcut": "Ctrl+Alt+H", "islandMinimal": island_minimal,
+    });
+    assert_eq!(host.shortcut_owner(), None);
+    assert!(!host.queue_host_event(id, EventName::ShortcutTriggered, event(false)));
+
+    host.set_global_shortcut(id, Some("Ctrl+Alt+H".into()))?;
+    assert_eq!(host.shortcut_owner(), Some((id.into(), "Ctrl+Alt+H".into())));
+    assert!(host.set_global_shortcut(other, Some("Ctrl+Alt+J".into())).is_err());
+    assert_eq!(LocalPlugins::open(installed.clone()).shortcut_owner(), Some((id.into(), "Ctrl+Alt+H".into())));
+
+    assert!(host.queue_host_event(id, EventName::ShortcutTriggered, event(false)));
+    assert!(!host.queue_host_event(other, EventName::ShortcutTriggered, event(false)));
+    settle(&mut host, "2026-12-04");
+    assert_eq!(host.status_page(id).and_then(|(_, page, _)| page?.summary.as_deref()), Some("Ctrl+Alt+H:false"));
+    assert_eq!(host.take_island_minimal_request(), Some(true));
+    assert_eq!(host.take_island_minimal_request(), None);
+
+    assert!(host.queue_host_event(id, EventName::ShortcutTriggered, event(true)));
+    settle(&mut host, "2026-12-04");
+    assert_eq!(host.status_page(id).and_then(|(_, page, _)| page?.summary.as_deref()), Some("Ctrl+Alt+H:true"));
+    assert_eq!(host.take_island_minimal_request(), Some(false));
+
+    // 连续按两次不能被合并成一次；第二次事件应按执行时的状态看到已经隐藏。
+    assert!(host.queue_host_event(id, EventName::ShortcutTriggered, event(false)));
+    assert!(host.queue_host_event(id, EventName::ShortcutTriggered, event(false)));
+    settle(&mut host, "2026-12-04");
+    assert_eq!(host.status_page(id).and_then(|(_, page, _)| page?.summary.as_deref()), Some("Ctrl+Alt+H:true"));
+    assert_eq!(host.take_island_minimal_request(), Some(false));
+    assert!(!host.island_minimal_state);
+
+    host.enable(id, false)?;
+    assert_eq!(host.shortcut_owner(), None);
+    assert!(!host.queue_host_event(id, EventName::ShortcutTriggered, event(false)));
+    host.enable(id, true)?;
+    assert_eq!(host.shortcut_owner(), Some((id.into(), "Ctrl+Alt+H".into())));
+    host.set_global_shortcut(id, None)?;
+    assert_eq!(host.shortcut_owner(), None);
+    assert!(!host.queue_host_event(id, EventName::ShortcutTriggered, event(false)));
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn settle(host: &mut LocalPlugins, today: &str) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {

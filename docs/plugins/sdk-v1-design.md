@@ -41,6 +41,7 @@ function refresh({ settings, today }) {
 | 歌词来源 · 待宿主实现 | `function refresh(i){return {lyrics:{trackId:i.track.id,lines:i.source.lines}}}`。换歌后宿主只接收当前曲目的结果 | 原音乐页 |
 | AI 额度来源 · 测试版 | 清单使用 `"owner":"quota"` 和 `"capabilities":["quota.source","timer"]`，`refresh` 返回 `quota`。 | 原 AI 额度面板中按插件名称显示来源页签 |
 | 专注事件 · 实验 | 声明 event，清单顶层写 "events":["focus.finished"]。专注计时完成时调用 event(input) | 启用插件后完成一轮专注 |
+| 全局快捷键 · Windows 实验 | 声明 `event`、`shortcut.global` 和 `events:["shortcut.triggered"]`；在插件设置授权并录制组合键，触发时调用 `event(input)`。同时声明 `island.minimal` 时，事件可返回 `islandMinimal:true/false` 切换临时极简细线 | 「设置 → 插件 → 已安装 → 所属设置页 → 插件授权」 |
 | 一次性提醒 · Windows 实验 | 声明 notice，脚本返回 notice 对象 | 岛上的通知与未读，遵循系统内的通知和正文显示开关 |
 | 只读数据源 · Windows 测试版 | 清单通过 `permissions.source.read` 声明 `file`、`loopback` 或 `https`。宿主将已授权数据传给 `refresh` 的 `source` 输入。 | 「设置 → 插件 → 已安装 → 授权数据源」 |
 | 皮肤 · 测试版 | `runtime: "assets"`、`owner: "appearance"`、`appearance.skin`，入口 `theme.json` | 设置 → 外观 → 皮肤 |
@@ -661,6 +662,8 @@ Antigravity 快照可附带 `snapshot.groups`，共最多 32 个额度项。每�
   - `--plugin-test` 的模拟 JSON 可给出顶层 `inputState` 字段，例如 `{"inputState":{"capsLock":false,"numLock":true,"scrollLock":false,"language":"zh-CN","mode":"alphanumeric","method":"微软拼音"}}`。未提供模拟值时按尚未采样处理。
 - **数字键切页**。独立状态页同时声明 `event`、`navigation.goto`、`events: ["keyboard.key"]` 和 `keyboardKeys: ["1","2"]`。用户点击插件页标题旁的「键盘切页」，岛仔获得焦点后才发送声明过的单个数字。事件的 `pages` 按页面管理顺序列出已启用页面的 `id` 和 `name`。事件可返回 `{goto:"music"}` 或 `{goto:"plugin:example.notes"}`，宿主按当前启用页面核对目标。收起、失焦、编辑输入、锁屏或按 Esc 时退出。
 - **全局划词**。Windows 独立状态页同时声明 `event`、`selection.read` 和 `events:["selection.triggered"]`。用户在插件设置授权并选定快捷键后，只有该插件会收到 `event:{name:"selection.triggered",at,text}`。宿主通过 Windows UI Automation 在原应用读取一次非空选区，最多 512 个 UTF-16 码元。锁屏、全屏隐藏、录制时暂停，密码字段、焦点变化、不支持的控件和超时均不发送事件。选区结果可通过已有状态页与通知接口展示。
+- **全局快捷键和临时极简**。Windows 独立状态页插件同时声明 `event`、`shortcut.global` 和 `events:["shortcut.triggered"]` 后，可在插件设置的「插件授权」里开启「全局快捷键」并录制组合键（初始为 `Ctrl+Alt+H`）。宿主同一时间只允许一个插件使用这套全局快捷键；按下时调用 `event(input)`，其中 `event:{name:"shortcut.triggered",id,at,shortcut,islandMinimal}`；`islandMinimal` 在事件执行时读取该插件当前的临时极简状态，每次按下都会投递，连续按下不会合并。锁屏、全屏隐藏和录制时暂停触发；停用插件时暂停，重新启用后仍使用已录制的组合键，插件更新或撤销授权后则需要重新录制。
+  - 同时声明 `island.minimal` 的插件可以在该事件中返回 `islandMinimal:true` 或 `false`：`true` 把岛临时收成极简细线，`false` 回到常规显示。该状态复用「极简刘海」的显示和悬停行为（悬停可展开、移开回细线；隐藏期间岛上歌词也会让位），不修改用户的设置，也不跨重启保留；插件停用、更新或撤销授权后自动恢复。其他调用（`refresh`、`action` 或其他事件）返回 `islandMinimal` 会被拒绝。可参考 [快捷显隐示例](../../spike/examples/quick-hide/plugin.json)。
 - **拖放并另存**。Windows 的独立状态页或纯常驻插件声明 `file.drop` 和 `fileDrop: {extensions:["xml","srt","csv"]}`。用户把文件放到展开的插件页，宿主将本次文本文件交给 `fileDrop({files,settings})`。每项为 `{name,text}`，不含文件路径。输入最多 8 项，单文件 128 KiB，合计 512 KiB，仅 UTF-8。返回 `{files:[{source:0,text,extension:"xml"}]}`，`source` 按输入从 0 编号。每个输入最多对应一个输出，省略 `extension` 沿用源扩展名。用户确认保存后，岛仔在源文件旁创建新文件，遇到重名自动加入序号。
 - **Codex 任务**。 Windows 的独立状态页或纯常驻插件声明 `codex.tasks`，向用户申请本机任务状态。接入 Hook、读取快照和点击回到会话见 [Codex 任务插件](codex-tasks.md)。
 - **DeepSeek Harness**。通过本机通知来源接入，支持完成提醒、状态卡、审批和答题。[DeepSeek Harness 接入说明](deepseek-harness.md)
