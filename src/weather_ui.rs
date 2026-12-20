@@ -829,7 +829,7 @@ impl App {
         // 背景层：点面板外任何地方都收起。
         if c.live && self.weather.picker_open && c.hit(0.0,0.0,419.0,WEATHER_H,"weather-picker-backdrop").clicked() {pick=Some(Pick::Close);}
         let mut rows:Vec<(Option<weather::Position>,String,String)>=vec![(None,crate::tr!("自动定位", "Auto-detect").into(),
-            self.weather.cached_for("",None).map(|s|s.place.clone()).unwrap_or_else(||crate::tr!("按网络出口", "By network location").into()))];
+            self.weather.cached_for("",None).map(|s|s.place.clone()).unwrap_or_else(||crate::tr!("Windows 定位优先", "Windows location first").into()))];
         let qweather=self.weather_source.displayed==crate::weather_source_ui::Provider::Qweather;
         if qweather {
             rows.clear();for l in &self.weather_source.config.saved {let p=&l.position;rows.push((Some(p.clone()),p.label.clone(),p.region.clone()));}
@@ -1203,7 +1203,13 @@ impl App {
                 let city=position.as_ref().map(|p|p.label.as_str()).unwrap_or("");
                 let cached=self.weather.cached_for(city,position.as_ref()).cloned();
                 let (title,detail)=match &position {
-                    None=>(crate::tr!("自动定位", "Auto-detect").to_string(),cached.as_ref().map(|s|crate::tr!("按网络出口识别 · 当前为 {}", "Based on your network · Currently {}";s.place)).unwrap_or_else(||crate::tr!("按网络出口识别所在城市；使用代理时可能是代理所在地", "Detect the city from your network. If you use a proxy, its location may appear instead.").into())),
+                    None=>(crate::tr!("自动定位", "Auto-detect").to_string(),cached.as_ref().map(|s|{
+                        let source=if s.position.as_ref().is_some_and(|p|p.region.contains("Windows 系统定位")){
+                            crate::tr!("Windows 系统定位", "Windows location")
+                        }else{crate::tr!("网络出口", "Network location")};
+                        if s.place=="当前位置" {crate::tr!("{} · 已获取当前位置", "{} · Location acquired"; source)}
+                        else {crate::tr!("{} · 当前为 {}", "{} · Currently {}"; source, s.place)}
+                    }).unwrap_or_else(||crate::tr!("优先使用 Windows 系统定位；未授权时按网络出口识别", "Uses Windows location first; falls back to network location when unauthorized.").into())),
                     Some(p)=>(p.label.clone(),p.region.clone()),
                 };
                 let draw = |ui: &mut egui::Ui| city_row(ui,position==current,position.is_some(),&title,&detail,cached.as_ref(),accent);
@@ -1253,6 +1259,10 @@ impl App {
                 else{ui.hyperlink_to(crate::tr!("来源说明", "Source details"),"https://dev.qweather.com/docs/terms/attribution/");}
                 ui.label(egui::RichText::new("·").color(ui.visuals().weak_text_color()));
                 ui.hyperlink_to(source.name(),source.url());
+            });
+            ui.separator();
+            info_row(ui,crate::tr!("城市名", "City name"),|ui|{
+                ui.hyperlink_to("BigDataCloud","https://www.bigdatacloud.com/");
             });
         });
     }

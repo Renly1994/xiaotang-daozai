@@ -105,8 +105,6 @@ pub(crate) const PAGE_SHORTCUT_KEYS: [&str; PAGE_NAMES.len()] = [
 pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_NAMES.len()] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,crate::extras::SETTINGS_TAB_TIME_ISLAND];
 
 // ---------- 动效参数 ----------
-/// 移开后等待多久开始收起；这段时间内回来不会收。
-const LEAVE_DELAY: f64 = 0.12;
 const PAGE_EDGE_OVERLAP: f32 = 8.0;
 const SWELL: (f32, f32) = (1.075, 1.13);
 // 展开：欠阻尼，末段约 5% 过冲后回落；高度略软于宽度，像「垂落」下来。
@@ -2297,7 +2295,7 @@ impl App {
         self.touch_recent_until=0.0;
         self.forced_open_until=0.0;
         self.touch_reveal_until=0.0;
-        self.leave_since=Some(self.t-LEAVE_DELAY-1.0);
+        self.leave_since=Some(self.t-self.settings.collapse_delay_ms as f64/1000.0-1.0);
         self.touch_hover_guard=true;
         self.touch_hover_out_since=None;
     }
@@ -3691,7 +3689,7 @@ impl App {
                 // 常驻图标页面的 4 秒强制展开也要让位给“点空白处立刻收起”。
                 self.forced_open_until=0.0;
                 self.touch_reveal_until=0.0;
-                self.leave_since=Some(self.t-LEAVE_DELAY-1.0);
+                self.leave_since=Some(self.t-self.settings.collapse_delay_ms as f64/1000.0-1.0);
             }
         }
         let hover_wants_open = (self.open || !self.settings.expand_on_click)
@@ -5137,7 +5135,7 @@ impl App {
             self.hover_since = None;
             if self.open {
                 let since = *self.leave_since.get_or_insert(t);
-                if close_now || t - since >= LEAVE_DELAY {
+                if close_now || t - since >= self.settings.collapse_delay_ms as f64 / 1000.0 {
                     self.open = false;
                     self.music_volume_open=false;
                     self.leave_since = None;
