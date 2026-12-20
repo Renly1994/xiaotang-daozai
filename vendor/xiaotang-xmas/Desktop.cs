@@ -276,6 +276,11 @@ internal sealed class DesktopWindows : IDisposable
             snapshot.Kind = (style & 8) != 0 || taskbarMenu ? WindowKind.FloatingMenu : WindowKind.Menu;
             return true;
         }
+        // 岛仔的置顶工具窗包含大片透明画布，不能用整窗矩形裁掉背后的雪。
+        // 输入时只会去掉 NOACTIVATE，普通设置窗仍参与遮挡。
+        const long topmostTool = 0x00000008L | 0x00000080L;
+        if (islandProcess != 0 && owner == islandProcess && (style & topmostTool) == topmostTool)
+            return false;
         if ((style & layered) != 0 && ((style & transparent) != 0 || (style & toolAndNoActivate) == toolAndNoActivate))
             return false;
         if (owner != islandProcess && (style & 0x08000080L) == 0 && bounds.Width >= 100 && bounds.Height >= 60

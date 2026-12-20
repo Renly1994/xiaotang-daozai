@@ -688,7 +688,7 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
     // 只在已登记的 Max 进程仍有窗口实际遮岛时延续避让。
     if !settings.avoid_apps.is_empty() && path.as_deref().is_some_and(|p| {
         std::path::Path::new(p).file_name().is_some_and(|name|name.eq_ignore_ascii_case("3dsmax.exe"))
-            && crate::avoidance::contains_app(&settings.avoid_apps,p)
+            && crate::avoidance::matches_rule(&settings.avoid_apps,p)
     }) && process_covers_island(pid,island,settings.dock) {return Some(true);}
 
     // 浮窗暂时读不到矩形时，仍可沿所有者链找到盖住岛体的窗口。
@@ -1117,25 +1117,23 @@ fn pick_items_for(title:&str,options:windows::Win32::UI::Shell::FILEOPENDIALOGOP
     }
 }
 /// 构建资源管理器可识别的文件数据对象。
-fn file_data_object(path: &std::path::Path) -> Result<windows::Win32::System::Com::IDataObject> {
+fn file_data_object(paths: &[std::path::PathBuf]) -> Result<windows::Win32::System::Com::IDataObject> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::*;
+    if paths.is_empty() {return Err(windows::Win32::Foundation::E_INVALIDARG.into());}
     unsafe {
-        use windows::Win32::UI::Shell::*;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let pidl = ILCreateFromPathW(windows::core::PCWSTR(wide.as_ptr()));
-        if pidl.is_null() {
-            return Err(windows::core::Error::from_win32());
-        }
+        // 置物架上的文件可能不在同一个目录，向系统传递各自的绝对标识。
+        let mut ids = Vec::with_capacity(paths.len());
         let result = (|| {
-            let mut child = std::ptr::null_mut();
-            let folder: IShellFolder = SHBindToParent(pidl, Some(&mut child))?;
-            folder.GetUIObjectOf(None, &[child as *const _], None)
+            for path in paths {
+                let wide:Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                let id = ILCreateFromPathW(windows::core::PCWSTR(wide.as_ptr()));
+                if id.is_null() {return Err(windows::core::Error::from_win32());}
+                ids.push(id.cast_const());
+            }
+            SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None,&BHID_DataObject)
         })();
-        ILFree(Some(pidl));
+        for id in ids {ILFree(Some(id));}
         result
     }
 }
@@ -1184,8 +1182,8 @@ pub fn drag_text(text: &str) -> Result<()> {
     drag_copy(|| text_data_object(text))
 }
 
-pub fn drag_file(path: &std::path::Path) -> Result<()> {
-    drag_copy(|| file_data_object(path))
+pub fn drag_files(paths: &[std::path::PathBuf]) -> Result<()> {
+    drag_copy(|| file_data_object(paths))
 }
 
 /// 原生拖出只允许复制，取消拖放不会改变置物架与原文件。
@@ -1399,7 +1397,7 @@ mod tests {
                 std::env::temp_dir().join(format!("daozai-drag-test-{}.txt", std::process::id()));
             std::fs::write(&path, "test").unwrap();
             {
-                let data = file_data_object(&path).unwrap();
+                let data = file_data_object(std::slice::from_ref(&path)).unwrap();
                 let format = FORMATETC {
                     cfFormat: CF_HDROP.0,
                     dwAspect: DVASPECT_CONTENT.0,
@@ -1414,6 +1412,42 @@ mod tests {
                 OleUninitialize();
             }
         }
+    }
+
+    #[test]
+    fn dragged_files_keep_different_parents_and_duplicate_names() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, CF_HDROP, ReleaseStgMedium};
+        use windows::Win32::UI::Shell::{HDROP,DragQueryFileW};
+        let root=std::env::temp_dir().join(format!("daozai-drag-pair-{}",std::process::id()));
+        let paths=["甲","乙"].map(|dir|root.join(dir).join("同名 文件.txt"));
+        for p in &paths {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p,"测试").unwrap();
+        }
+        let mut files=Vec::new();
+        unsafe {
+            let initialized=OleInitialize(None).is_ok();
+            assert!(file_data_object(&[]).is_err());
+            let data=file_data_object(&paths).unwrap();
+            let format=FORMATETC{cfFormat:CF_HDROP.0,dwAspect:DVASPECT_CONTENT.0,lindex:-1,tymed:TYMED_HGLOBAL.0 as u32,..Default::default()};
+            let mut storage=data.GetData(&format).unwrap();
+            let drop_handle=HDROP(storage.u.hGlobal.0);
+            for i in 0..DragQueryFileW(drop_handle,u32::MAX,None) {
+                let mut path=vec![0;DragQueryFileW(drop_handle,i,None) as usize+1];
+                let len=DragQueryFileW(drop_handle,i,Some(&mut path));
+                files.push(std::path::PathBuf::from(String::from_utf16(&path[..len as usize]).unwrap()));
+            }
+            ReleaseStgMedium(&mut storage);
+            drop(data);
+            if initialized {OleUninitialize();}
+        }
+        for p in &paths {
+            std::fs::remove_file(p).unwrap();
+            std::fs::remove_dir(p.parent().unwrap()).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(files,paths);
     }
 
     #[test]
@@ -1488,7 +1522,7 @@ mod tests {
 }
 
 fn avoidance_matches(path:&str,settings:&crate::model::Settings)->bool {
-    settings.browser_minimal && (crate::avoidance::contains_app(&settings.avoid_apps,path)
+    settings.browser_minimal && (crate::avoidance::matches_rule(&settings.avoid_apps,path)
         || settings.avoid_browsers && std::path::Path::new(path).file_name().and_then(|name|name.to_str()).is_some_and(is_browser_process))
 }
 

@@ -414,9 +414,13 @@ pub struct Settings {
     pub settings_theme: crate::settings_theme::SettingsTheme,
     pub pet: bool,
     pub minimal: bool,
+    pub mouse_passthrough_enabled: bool,
     pub mouse_passthrough_key: MousePassthroughKey,
     pub island_hotkey_enabled: bool,
     pub island_hotkey: String,
+    pub island_hotkey_minimal: bool,
+    pub expand_on_click: bool,
+    pub wide_minimal_hover: bool,
     pub browser_minimal: bool,
     pub expand_speed: ExpandSpeed,
     #[cfg(windows)]
@@ -439,6 +443,7 @@ pub struct Settings {
     pub show_performance: bool,
     pub performance_bar: crate::performance::BarStyle,
     pub performance_metrics: u16,
+    pub performance_rings: u16,
     pub performance_temperature: bool,
     pub(crate) performance_metric_order: Vec<crate::performance::Metric>,
     pub performance_view: crate::performance::View,
@@ -471,14 +476,17 @@ pub struct Settings {
     pub wechat_wake_shortcut: String,
     pub qq_only:bool,
     pub notification_preview:bool,
+    /// 外部通知显示时长，单位为十分之一秒。
+    pub notification_duration_ds:u8,
     /// 来消息时沿岛体轮廓亮一次光。
     pub message_light:bool,
     pub notifications: bool,
     /// 岛上提醒的同时发一条 Windows 系统通知（默认开启）；关闭后只在岛上提醒。
     pub system_notify: bool,
-    /// 系统通知的提示音；岛上提醒本身不发声。
+    /// 开启时，随系统通知播放声音，或在仅岛上提醒时播放内置提示音。
     pub sound: bool,
     pub lyrics_enabled:bool,
+    pub browser_audio:bool,
     pub island_lyrics:bool,
     pub island_lyric_style:bool,
     pub expanded_lyric_style:bool,
@@ -518,6 +526,7 @@ pub struct Settings {
     pub calendar_prompt: bool,
     pub calendar_auto_sync: bool,
     pub calendar_read_tasks: bool,
+    pub todo_sort_by_due: bool,
     pub calendar_tasks_auto_sync: bool,
     /// 记录最近复制的文字（最近记录与固定条目均在本机保存）。
     pub clipboard_history: bool,
@@ -535,7 +544,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, collapse_delay_ms: COLLAPSE_DELAY_DEFAULT_MS, oled_shift: false, dock: Dock::Top, taskbar_spot: TaskbarSpot::default(), taskbar: false, taskbar_pill: false, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), music_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true], hidden_settings_pages: [false; 12], page_order: [0,1,2,3,4,5,6,7,8,11,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, time_island_shortcut: Some(crate::app::FOCUS_PAGE), hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, clock_timezone: String::new(), resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, message_light:true, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, calendar_tasks_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, collapse_delay_ms: COLLAPSE_DELAY_DEFAULT_MS, oled_shift: false, dock: Dock::Top, taskbar_spot: TaskbarSpot::default(), taskbar: false, taskbar_pill: false, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_enabled: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey_minimal: false, expand_on_click: false, wide_minimal_hover: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), music_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true], hidden_settings_pages: [false; 12], page_order: [0,1,2,3,4,5,6,7,8,11,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, time_island_shortcut: Some(crate::app::FOCUS_PAGE), hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_rings: 0, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, clock_timezone: String::new(), resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notification_duration_ds:45, message_light:true, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, browser_audio:false, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, todo_sort_by_due: false, calendar_tasks_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
     }
 }
 
@@ -617,9 +626,13 @@ impl Settings {
                 "oled_shift" => s.oled_shift = v != "0",
                 "pet" => s.pet = v == "1" || v.eq_ignore_ascii_case("true"),
                 "minimal" => s.minimal = v == "1" || v.eq_ignore_ascii_case("true"),
+                "mouse_passthrough_enabled" => s.mouse_passthrough_enabled = v == "1",
                 "mouse_passthrough_key" => s.mouse_passthrough_key = MousePassthroughKey::parse(&v),
                 "island_hotkey_enabled" => s.island_hotkey_enabled = v == "1",
                 "island_hotkey" => s.island_hotkey = v,
+                "island_hotkey_minimal" => s.island_hotkey_minimal = v == "1",
+                "expand_on_click" => s.expand_on_click = v == "1",
+                "wide_minimal_hover" => s.wide_minimal_hover = v == "1",
                 "browser_minimal" => s.browser_minimal = v == "1",
                 "expand_speed" => s.expand_speed = ExpandSpeed::from_key(&v),
                 #[cfg(windows)]
@@ -670,6 +683,7 @@ impl Settings {
                 "show_performance" => s.show_performance = v != "0",
                 "performance_bar" => s.performance_bar = crate::performance::BarStyle::parse(&v),
                 "performance_metrics" => s.performance_metrics = v.parse::<u16>().unwrap_or(s.performance_metrics) & 0x0fff,
+                "performance_rings" => s.performance_rings = v.parse::<u16>().unwrap_or_default() & 7,
                 "performance_temperature" => performance_temperature = Some(v == "1"),
                 "performance_metric_order" => {
                     use crate::performance::Metric;
@@ -706,6 +720,7 @@ impl Settings {
                 "wechat_wake_shortcut" => s.wechat_wake_shortcut = v,
                 "qq_only" => s.qq_only=v=="1",
                 "notification_preview" => s.notification_preview=v=="1",
+                "notification_duration_ds" => s.notification_duration_ds=match v.as_str() { "80"=>80,"120"=>120,_=>45 },
                 "message_light" => s.message_light=v!="0",
                 "system_hud" => s.system_hud = v != "0",
                 "input_language_hud" => s.input_language_hud = v != "0",
@@ -723,6 +738,7 @@ impl Settings {
                 "system_notify" => s.system_notify = v != "0",
                 "sound" => s.sound = v == "1",
                 "lyrics_enabled" => s.lyrics_enabled=v!="0",
+                "browser_audio" => s.browser_audio=v=="1",
                 "island_lyrics" => s.island_lyrics=v=="1",
                 "island_lyric_style" => s.island_lyric_style=v=="1",
                 "expanded_lyric_style" => s.expanded_lyric_style=v=="1",
@@ -756,6 +772,7 @@ impl Settings {
                 "calendar_prompt" => s.calendar_prompt = v != "0",
                 "calendar_auto_sync" => s.calendar_auto_sync = v != "0",
                 "calendar_read_tasks" => s.calendar_read_tasks = v == "1",
+                "todo_sort_by_due" => s.todo_sort_by_due = v == "1",
                 "calendar_tasks_auto_sync" => tasks_auto_sync = Some(v != "0"),
                 "clipboard_history" => s.clipboard_history = v != "0",
                 "weather_city" => s.weather_city = v.trim().to_string(),
@@ -810,6 +827,7 @@ impl Settings {
                 ("settings_theme".into(),self.settings_theme.key().into()),
                 ("pet".into(), if self.pet { "1".to_string() } else { "0".to_string() }),
                 ("minimal".into(), if self.minimal { "1".to_string() } else { "0".to_string() }),
+                ("mouse_passthrough_enabled".into(), u8::from(self.mouse_passthrough_enabled).to_string()),
                 ("mouse_passthrough_key".into(), self.mouse_passthrough_key.name().into()),
                 ("browser_minimal".into(), (self.browser_minimal as u8).to_string()),
                 ("expand_speed".into(), self.expand_speed.key().into()),
@@ -827,6 +845,9 @@ impl Settings {
                 ("page_order".into(),self.page_order.iter().map(usize::to_string).collect::<Vec<_>>().join(",")),
                 ("plugin_page_order".into(),serde_json::to_string(&self.plugin_page_order).unwrap_or_default()),
                 ("island_hotkey_enabled".into(), u8::from(self.island_hotkey_enabled).to_string()),
+                ("island_hotkey_minimal".into(), u8::from(self.island_hotkey_minimal).to_string()),
+                ("expand_on_click".into(), u8::from(self.expand_on_click).to_string()),
+                ("wide_minimal_hover".into(), u8::from(self.wide_minimal_hover).to_string()),
                 ("island_hotkey".into(), self.island_hotkey.chars().filter(|c| !c.is_control()).collect()),
                 ("show_page_shortcuts".into(), (self.show_page_shortcuts as u8).to_string()),
                 ("time_island_shortcut".into(), self.time_island_shortcut
@@ -837,6 +858,7 @@ impl Settings {
                 ("show_performance".into(),u8::from(self.show_performance).to_string()),
                 ("performance_bar".into(),self.performance_bar.key().into()),
                 ("performance_metrics".into(),self.performance_metrics.to_string()),
+            ("performance_rings".into(),self.performance_rings.to_string()),
                 ("performance_temperature".into(),u8::from(self.performance_temperature).to_string()),
                 ("performance_metric_order".into(),self.performance_metric_order.iter().map(|m| m.bit().to_string()).collect::<Vec<_>>().join(",")),
                 ("performance_view".into(),self.performance_view.key().into()),
@@ -859,6 +881,7 @@ impl Settings {
                 ("wechat_wake_shortcut".into(),self.wechat_wake_shortcut.chars().filter(|c| !c.is_control()).collect()),
                 ("qq_only".into(),(self.qq_only as u8).to_string()),
                 ("notification_preview".into(),(self.notification_preview as u8).to_string()),
+                ("notification_duration_ds".into(),self.notification_duration_ds.to_string()),
                 ("message_light".into(),(self.message_light as u8).to_string()),
                 ("system_hud".into(), (self.system_hud as u8).to_string()),
                 ("input_language_hud".into(), (self.input_language_hud as u8).to_string()),
@@ -872,6 +895,7 @@ impl Settings {
                 ("system_notify".into(), (self.system_notify as u8).to_string()),
                 ("sound".into(), (self.sound as u8).to_string()),
                 ("lyrics_enabled".into(),(self.lyrics_enabled as u8).to_string()),
+                ("browser_audio".into(),(self.browser_audio as u8).to_string()),
                 ("island_lyrics".into(),(self.island_lyrics as u8).to_string()),
                 ("island_lyric_style".into(),(self.island_lyric_style as u8).to_string()),
                 ("expanded_lyric_style".into(),(self.expanded_lyric_style as u8).to_string()),
@@ -905,6 +929,7 @@ impl Settings {
                 ("calendar_prompt".into(), (self.calendar_prompt as u8).to_string()),
                 ("calendar_auto_sync".into(), (self.calendar_auto_sync as u8).to_string()),
                 ("calendar_read_tasks".into(), (self.calendar_read_tasks as u8).to_string()),
+                ("todo_sort_by_due".into(), (self.todo_sort_by_due as u8).to_string()),
                 ("calendar_tasks_auto_sync".into(), (self.calendar_tasks_auto_sync as u8).to_string()),
                 ("clipboard_history".into(), (self.clipboard_history as u8).to_string()),
                 ("weather_city".into(), self.weather_city.clone()),

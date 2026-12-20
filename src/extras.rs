@@ -57,6 +57,16 @@ pub(crate) struct Alert {
     pub unread: Option<crate::app::Unread>,
 }
 impl Alert {
+    pub(crate) fn can_chime(&self) -> bool {
+        match self.source {
+            AlertSource::Internal => matches!(self.title.as_str(),
+                "喝水时间到了" | crate::app::SIT_TITLE | "专注计时" | "待办到时间了" | "会议提醒" | "新邮件"),
+            AlertSource::MailCode(..) => true,
+            #[cfg(windows)]
+            AlertSource::Plugin { .. } => true,
+            _ => false,
+        }
+    }
     pub(crate) fn health(&self)->Option<HealthReminder> {
         if self.source!=AlertSource::Internal{return None;}
         HealthReminder::ALL.into_iter().find(|kind|self.title==kind.title())
@@ -742,15 +752,16 @@ impl App {
         if !self.notification_apps.observe(&id,&app) || !self.settings.notifications{return;}
         let unread=client.map(|client|unread.filter(|u|u.source==client && u.pid!=0).unwrap_or(crate::app::Unread::of(client)));
         if let Some(unread)=unread{self.mark_messenger(unread.source,unread.pid,unread.window);}
+        let duration=f64::from(self.settings.notification_duration_ds)/10.0;
         self.notification_bell_at=self.t;
-        self.notification_bell_until=self.t+4.5;
+        self.notification_bell_until=self.t+duration;
         let title=app.chars().filter(|c|!c.is_control()).take(80).collect();
         let body=if self.settings.notification_preview {
             let mut text=body.chars().filter(|c|!c.is_control()).take(300).collect::<String>();
             if let Some(code)=crate::otp::extract("",&text,&[]) {text=crate::mail_privacy::mask(&text,&code.text);}
             text
         }else{crate::tr!("收到新通知 · 内容已隐藏", "New notification · Preview hidden").into()};
-        self.enqueue_alert(Alert{source:AlertSource::External(id),title,body,page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread},false);
+        self.enqueue_alert(Alert{source:AlertSource::External(id),title,body,page:usize::MAX,at:self.t,duration,bluetooth:None,meeting:None,unread},false);
     }
     pub fn reveal_messenger_notice(&mut self,unread:crate::app::Unread){
         if !unread.source.adapter().dismiss_unread || !self.pending_messengers.contains(&unread){return;}
@@ -761,7 +772,8 @@ impl App {
         self.message_light.skip(self.t);
         self.notification_bell_at=self.t;self.notification_bell_until=self.t+4.5;
     }
-    pub(crate) fn tick_alerts(&mut self) {
+    /// 仅在队列中的下一条提醒第一次展示时返回 true。
+    pub(crate) fn tick_alerts(&mut self) -> bool {
         self.pending_messengers.retain(|u|u.source.enabled(&self.settings) && (u.source.adapter().capture!=crate::messenger::Capture::SystemToast
             || self.notification_apps.items.iter().any(|(key,_,on)|key==u.source.adapter().notification_id && *on)));
         let allowed=|a:&Alert|match &a.source {
@@ -794,19 +806,21 @@ impl App {
             if let Some(mut a) = self.alerts.pop_front() {
                 a.at = self.t;
                 self.notice = Some(a);
+                return true;
             }
         }
+        false
     }
     fn notice_button_clicked(&mut self,c:&Card,x:f32,y:f32,w:f32,text:&str,id:&str)->bool {
         let clicked=notice_button(c,x,y,w,text,id);
         if clicked {self.touch_consume_notice_click();}
         clicked
     }
-    pub(crate) fn draw_notice(&mut self, c:&Card,panel:Rect,a:&Alert,_cmds:&mut Vec<Cmd>){
+    pub(crate) fn draw_notice(&mut self, c:&Card,panel:Rect,a:&Alert,_cmds:&mut Vec<Cmd>,_env:&crate::app::Env){
         let nc=c.clipped(0.0,0.0,panel.width(),panel.height());
         #[cfg(windows)]
         if let AlertSource::Plugin { source, id } = &a.source {
-            self.draw_plugin_notice_banner(&nc, a, source, id, _cmds);
+            self.draw_plugin_notice_banner(&nc, a, source, id, _cmds, _env);
             return;
         }
         if let AlertSource::MailCode(account,uid)=&a.source {
@@ -964,7 +978,7 @@ impl App {
                     }else if a.page<6{
                         self.show_page(a.page);
                         if a.page==4 {
-                            let order=self.todos.display_order(&self.today);
+                            let order=self.todo_order(&self.today);
                             if let Some(index)=order.iter().position(|&i|self.todos.items[i].text==a.body && !self.todos.items[i].done_for(&self.today)){
                                 self.todo_first=index;
                             }
@@ -2213,7 +2227,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             #[cfg(windows)]
             (Target::TrayButton, ("在岛上显示托盘按钮", "Show tray button on the island"), NO_SEARCH_ALIAS),
             #[cfg(windows)]
-            (Target::OpenIsland, ("呼出岛仔", "Open Daozai"), ("快捷键", "Shortcut|Shortcuts")),
+            (Target::OpenIsland, ("呼出岛仔", "Open Daozai"), ("快捷键|临时细线|临时隐藏", "Shortcut|Shortcuts|Toggle strip")),
             #[cfg(windows)]
             (Target::MouseThrough, ("鼠标穿透", "Mouse click-through"), NO_SEARCH_ALIAS),
             #[cfg(windows)]
@@ -2230,13 +2244,14 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::FullscreenGame, ("游戏全屏防误触", "Full-Screen Game Protection"), NO_SEARCH_ALIAS),
             (Target::CaptureExclusion, ("在截图和录屏中隐藏岛仔", "Hide Daozai from Screen Capture"),
                 ("截图隐藏|录屏隐藏|隐藏截图|隐藏录屏", "Hide from screenshots|Hide from screen recording")),
-            (Target::ExpandSpeed, ("展开速度", "Expansion speed"), NO_SEARCH_ALIAS),
+            (Target::ExpandSpeed, ("展开速度", "Expansion speed"), ("点击展开|悬停展开|细线呼出范围", "Click to expand|Hover|Strip hover area")),
             (Target::AutoAvoid, ("自动避让", "Auto-avoid apps"), ("避让应用", "Auto avoid|Auto-avoid")),
         ],
         1 => &[
             (Target::IslandLyrics, ISLAND_LYRICS_LABEL, NO_SEARCH_ALIAS),
             (Target::ExpandedLyrics, EXPANDED_LYRICS_LABEL, NO_SEARCH_ALIAS),
             (Target::LyricsOffset, LYRICS_OFFSET_LABEL, ("歌词|歌词延迟|歌词偏移|歌词不同步", "Lyrics|Lyrics delay|Lyrics offset|Lyrics out of sync")),
+            (Target::BrowserAudio, ("浏览器媒体", "Browser media"), ("网页播放|网页音乐|浏览器音乐","Web audio|Browser music")),
         ],
         2 => &[
             (Target::FocusTime, ("专注", "Focus"), ("番茄钟|番茄", "Pomodoro")),
@@ -2270,7 +2285,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
         ],
         6 => &[
             (Target::EnableAlerts, ("提醒总开关", "Enable Alerts"), ("通知", "Notification alerts")),
-            (Target::Delivery, ("提醒方式", "Delivery"), ("提示音|系统通知 + 声音", "Sound|Windows + Sound")),
+            (Target::Delivery, ("提醒方式", "Delivery"), ("提示音|播放提示音|系统通知 + 声音", "Sound|Play Sound|Windows + Sound")),
             (Target::SystemStatus, ("系统状态", "System Status"), ("音量提示|音量", "Volume alerts|Volume")),
             (Target::InputLanguage, ("输入法切换提示", "Input Language Alerts"), NO_SEARCH_ALIAS),
             (Target::BluetoothConnections, ("蓝牙设备连接", "Bluetooth Connections"), NO_SEARCH_ALIAS),
@@ -2279,7 +2294,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::Feishu, ("飞书", "Feishu"), NO_SEARCH_ALIAS),
             (Target::DingTalk, ("钉钉", "DingTalk"), NO_SEARCH_ALIAS),
             (Target::QqApps, ("QQ 与其他应用", "QQ and Other Apps"), NO_SEARCH_ALIAS),
-            (Target::NotificationText, ("显示通知正文", "Show Notification Text"), NO_SEARCH_ALIAS),
+            (Target::NotificationText, ("显示通知正文", "Show Notification Text"), ("通知时长|通知显示时长|外部通知时长","Notification duration|Banner duration")),
         ],
         7 => &[
             (Target::VerificationOnly, ("仅提醒验证码邮件", "Only Alert for Verification Codes"), NO_SEARCH_ALIAS),
@@ -3314,7 +3329,8 @@ impl App {
                 #[cfg(not(feature="sdk-js"))]
                 let plugin_rows=0;
                 let per=(ui.available_height()-80.0)/(builtin_rows+plugin_rows) as f32;
-                let row_h=(per-6.0).clamp(20.0,32.0);
+                // 23 点图标放在至少 26 点的行内，连同默认行距至少留 6 点，空间不足时滚动。
+                let row_h=(per-6.0).clamp(26.0,32.0);
                 let row_gap=(per-3.0-row_h).clamp(0.0,3.0);
                 let (main, bottom) = groups.split_at(groups.len()-SETTINGS_BOTTOM_ROWS);
                 let (general, features) = main.split_at(4);
@@ -3579,7 +3595,7 @@ impl App {
                             ui.add_enabled_ui(self.module_on(crate::app::PERFORMANCE_PAGE),|ui|setting_row(ui,crate::tr!("系统性能", "Performance"),crate::tr!("点击常驻指标打开性能页", "Click a metric to open Performance"),&mut self.settings.show_performance));
                             ui.separator();
                             let before=self.quota.config.compact;
-                            resident_setting_row(ui,crate::tr!("AI 额度", "AI Usage"),crate::tr!("常驻账号，WorkBuddy 积分在前，DeepSeek 余额在最后", "Show pinned accounts, with WorkBuddy first and DeepSeek last"),
+                            resident_setting_row(ui,crate::tr!("AI 额度", "AI Usage"),crate::tr!("在 AI 额度设置中拖动账号可调整显示顺序", "Drag accounts in AI Usage settings to change the display order"),
                                 self.module_on(crate::app::QUOTA_PAGE),&mut self.quota.config.compact);
                             if before!=self.quota.config.compact {self.quota.config.save();}
                         });
@@ -3727,9 +3743,22 @@ impl App {
                             settings_card(ui, |ui| {
                                 let enabled = self.settings.island_hotkey_enabled;
                                 let mut requested = enabled;
-                                settings_search_focus::row(ui, Target::OpenIsland, |ui| setting_row(ui, crate::tr!("呼出岛仔", "Open Daozai"),
-                                    crate::tr!("鼠标进入岛仔后，移开自动收起。", "After the pointer enters Daozai, moving it away collapses the island."),
-                                    &mut requested));
+                                settings_search_focus::row(ui, Target::OpenIsland, |ui| {
+                                    setting_row(ui, if self.settings.island_hotkey_minimal {crate::tr!("临时细线", "Toggle strip")} else {crate::tr!("呼出岛仔", "Open Daozai")},
+                                        crate::tr!("可切换展开收起或临时细线。", "Choose open / close or a temporary strip."),
+                                        &mut requested);
+                                    if enabled {
+                                        settings_control_row_right(ui, crate::tr!("快捷键作用", "Shortcut action"), |ui| {
+                                            settings_segmented(ui, &mut self.settings.island_hotkey_minimal, &[
+                                                (false, crate::tr!("展开收起", "Open / close")),
+                                                (true, crate::tr!("临时细线", "Toggle strip")),
+                                            ], 99.0);
+                                        });
+                                    }
+                                    if enabled && self.settings.island_hotkey_minimal {
+                                        settings_hint(ui,crate::tr!("保留原来的外观和避让设置。停靠在任务栏时仍切换展开收起。", "Keeps your appearance and auto-avoid settings. In the taskbar, the shortcut opens or closes the panel."));
+                                    }
+                                });
                                 let draft_id = ui.id().with("island-hotkey-draft");
                                 let mut key = ui.data(|data| data.get_temp::<String>(draft_id))
                                     .unwrap_or_else(|| self.settings.island_hotkey.clone());
@@ -3759,7 +3788,7 @@ impl App {
                         settings_card(ui, |ui| {
                             settings_search_focus::row(ui, Target::MouseThrough, |ui| setting_row(ui, crate::tr!("鼠标穿透", "Mouse click-through"),
                                 crate::tr!("开启后，按住下方快捷键再点击，可操作岛仔下方的应用。", "Enable to hold the key below and click through to the app behind Daozai."),
-                                &mut self.mouse_passthrough_enabled));
+                                &mut self.settings.mouse_passthrough_enabled));
                             ui.separator();
                             let key = &mut self.settings.mouse_passthrough_key;
                             settings_search_focus::row(ui, Target::ClickThroughKey, |ui| settings_control_row(ui, crate::tr!("鼠标穿透快捷键", "Click-through key"), 122.0, |ui| {
@@ -3871,6 +3900,17 @@ impl App {
                         settings_card(ui, |ui| {
                             use crate::model::ExpandSpeed;
                             settings_search_focus::row(ui, Target::ExpandSpeed, |ui| {
+                                settings_control_row_right(ui, crate::tr!("展开方式", "Open with"), |ui| {
+                                    settings_segmented(ui, &mut self.settings.expand_on_click, &[
+                                        (false, crate::tr!("悬停", "Hover")),
+                                        (true, crate::tr!("点击", "Click")),
+                                    ], 80.0);
+                                });
+                                if !self.settings.expand_on_click {
+                                    setting_row(ui,crate::tr!("放宽细线呼出范围", "Widen strip hover area"),
+                                        crate::tr!("不用对准细线，悬停等待和普通模式相同。点击仍会穿透。", "Hover near the strip with the normal delay. Clicks still pass through."),
+                                        &mut self.settings.wide_minimal_hover);
+                                }
                                 settings_control_row_right(ui, crate::tr!("展开速度", "Expansion speed"), |ui| {
                                     let speeds = [
                                         (ExpandSpeed::Fast, crate::tr!("快速", "Fast")),
@@ -3879,7 +3919,7 @@ impl App {
                                     ];
                                     settings_segmented(ui, &mut self.settings.expand_speed, &speeds, 64.0);
                                 });
-                                settings_hint(ui, crate::tr!("调整悬停等待和展开动画，自动避让时也生效。", "Adjust the hover delay and expansion animation, including during auto-avoid."));
+                                settings_hint(ui, crate::tr!("快速档无需悬停等待，收成细线时也生效。", "Fast opens without a hover delay, even when collapsed to a strip."));
                             });
                         });
                         self.avoidance.settings(ui,&mut self.settings);
@@ -4119,6 +4159,12 @@ impl App {
                                     settings_hint(ui,crate::tr!("歌词和歌声对不上时调整：正数提前，负数延后；默认提前 0.35 秒。", "Use positive values to show lyrics sooner and negative values to delay them. Default: 0.35 seconds sooner."));
                                 });
                             });
+                            settings_card(ui,|ui|{
+                                settings_search_focus::row(ui,Target::BrowserAudio,|ui|setting_row(ui,
+                                    crate::tr!("浏览器媒体","Browser media"),
+                                    crate::tr!("在音乐页控制浏览器标为音乐的内容。只有标题时不查询歌词。","Control browser sessions marked as music. Titles alone are never used for lyrics."),
+                                    &mut self.settings.browser_audio));
+                            });
                             self.music_launcher.settings(ui,&mut self.settings,&mut self.music_picker);
                         });
                         #[cfg(feature="sdk-js")]
@@ -4211,14 +4257,17 @@ impl App {
                         settings_label(ui,crate::tr!("提醒", "Alerts"));
                         settings_card(ui,|ui|{
                             settings_search_focus::row(ui, Target::EnableAlerts, |ui| setting_row(ui,crate::tr!("提醒总开关", "Enable Alerts"),crate::tr!("关闭后饮水、专注、待办及聊天软件提醒都不显示", "Show alerts for hydration, focus, tasks, and chat apps"),&mut self.settings.notifications));
-                            // 提醒方式由系统通知和提示音两个设置共同决定。
                             ui.separator();
                             ui.add_enabled_ui(self.settings.notifications,|ui|{
-                                let mut mode:u8=if !self.settings.system_notify{0}else if self.settings.sound{2}else{1};
-                                settings_search_focus::row(ui, Target::Delivery, |ui| settings_control_row_right(ui,crate::tr!("提醒方式", "Delivery"),|ui|{settings_segmented(ui,&mut mode,&[(0,crate::tr!("仅岛上", "Island Only")),(1,crate::tr!("加系统通知", "Add Windows")),(2,crate::tr!("系统通知 + 声音", "Windows + Sound"))],96.0);}));
-                                settings_hint(ui,[crate::tr!("只在岛上提醒，不发送 Windows 系统通知", "Show alerts on the island only"),crate::tr!("同时在 Windows 通知中心留下记录，不响铃", "Also send silent alerts to Windows Notification Center"),crate::tr!("同时发送 Windows 系统通知并播放提示音", "Also send Windows notifications and play a sound")][mode as usize]);
-                                self.settings.system_notify=mode>0;
-                                self.settings.sound=mode==2;
+                                settings_search_focus::row(ui, Target::Delivery, |ui| settings_control_row_right(ui,crate::tr!("提醒方式", "Delivery"),|ui|{
+                                    settings_segmented(ui,&mut self.settings.system_notify,&[(false,crate::tr!("仅岛上", "Island Only")),(true,crate::tr!("加系统通知", "Add Windows"))],96.0);
+                                }));
+                                let hint=if self.settings.system_notify {
+                                    crate::tr!("发送 Windows 系统通知时播放声音", "Play a sound with Windows notifications")
+                                } else {
+                                    crate::tr!("健康、专注、待办、会议、邮件和插件提醒只响一声，不发系统通知", "Chime for reminders, mail and plugins without a Windows notification")
+                                };
+                                setting_row(ui,crate::tr!("播放提示音", "Play Sound"),hint,&mut self.settings.sound);
                                 ui.separator();
                                 setting_row(ui,crate::tr!("消息亮光", "Message Light"),crate::tr!("来消息时，一束光沿岛的轮廓滑过一次", "A light sweeps once around the island when a message arrives"),&mut self.settings.message_light);
                             });
@@ -4290,6 +4339,11 @@ impl App {
                                     });
                                 }));
                                 settings_search_focus::row(ui, Target::NotificationText, |ui| sub(ui,crate::tr!("显示通知正文", "Show Notification Text"),crate::tr!("适用于 QQ、Windows 通知和本机接入；屏幕共享时建议关闭", "Applies to QQ, Windows notifications, and local integrations. Turn off when sharing your screen."),&mut self.settings.notification_preview));
+                                settings_control_row_right(ui,crate::tr!("外部通知时长","Banner duration"),|ui|{
+                                    settings_segmented(ui,&mut self.settings.notification_duration_ds,&[
+                                        (45,crate::tr!("4.5 秒","4.5 s")),(80,crate::tr!("8 秒","8 s")),(120,crate::tr!("12 秒","12 s"))
+                                    ],63.0);
+                                });
                                 // 收到过通知的应用可能有几十个：默认收起，展开后用可点选的标签排成几行，不再一应用一行。
                                 let before_apps=self.notification_apps.items.clone();
                                 let total=self.notification_apps.items.len();

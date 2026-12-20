@@ -597,12 +597,13 @@ pub fn battery(c: &Card, cx: f32, cy: f32, pct: Option<u8>, charging: bool, k: f
     } else {
         c.arc(cx, cy, r, a0, a0 + TAU * level.max(0.02), w, col);
     }
-    if charging || pct.is_none() {
+    if let Some(value) = pct {
+        let size = if value >= 100 { 5.8 } else { 6.6 };
+        c.text(cx, cy + size * 0.36 * k, &value.to_string(), size * k, W::Bold, col, H::Center);
+    } else {
         let s = k;
         c.poly(&[(cx + 1.6 * s, cy - 5.0 * s), (cx - 3.2 * s, cy + 0.9 * s), (cx + 0.3 * s, cy + 0.9 * s)], col);
         c.poly(&[(cx - 0.3 * s, cy - 0.9 * s), (cx + 3.2 * s, cy - 0.9 * s), (cx - 1.6 * s, cy + 5.0 * s)], col);
-    } else {
-        c.text(cx, cy + 2.4 * k, &format!("{}", pct.unwrap_or(0)), 6.6 * k, W::Bold, col, H::Center);
     }
 }
 

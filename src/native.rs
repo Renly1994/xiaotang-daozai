@@ -334,25 +334,30 @@ impl DragCapture {
 #[derive(Clone,Copy,Default)]
 struct PointerWake {
     canvas: Option<RECT>,
-    pill_edge: Option<RECT>,
+    hover_area: Option<RECT>,
     outside_hover_cursor: Option<(i32,i32)>,
 }
 
 impl PointerWake {
-    fn pill_edge_contains(self, cursor:POINT)->bool {
-        let Some((canvas,edge))=self.canvas.zip(self.pill_edge) else {return false;};
+    fn hover_contains(self, cursor:POINT)->bool {
+        let Some((canvas,edge))=self.canvas.zip(self.hover_area) else {return false;};
         let (x,y)=(cursor.x-canvas.left,cursor.y-canvas.top);
         x>=edge.left && x<edge.right && y>=edge.top && y<edge.bottom
     }
 }
 
-fn collapsed_pill_edge(hit:eframe::egui::Rect,ppp:f32,dock:crate::model::Dock)->Option<RECT> {
-    if !hit.is_positive() || dock.is_side() {return None;}
-    let gap=crate::app::PILL_GAP.min(hit.height());
-    let (top,bottom)=if dock==crate::model::Dock::Bottom {(hit.bottom()-gap,hit.bottom())}
-        else {(hit.top(),hit.top()+gap)};
-    let px=|v:f32|(v*ppp).round() as i32;
-    Some(RECT{left:px(hit.left()),top:px(top),right:px(hit.right()),bottom:px(bottom)})
+fn collapsed_hover_area(pill:Option<eframe::egui::Rect>,strip:Option<eframe::egui::Rect>,ppp:f32,dock:crate::model::Dock)->Option<RECT> {
+    let mut area=strip.or(pill)?;
+    if !area.is_positive() {return None;}
+    if strip.is_none() {
+        if dock.is_side() {return None;}
+        let gap=crate::app::PILL_GAP.min(area.height());
+        if dock==crate::model::Dock::Bottom {area.min.y=area.bottom()-gap;}
+        else {area.max.y=area.top()+gap;}
+    }
+    // 细线按左闭右开区间向上取整，保证唤醒与实际悬停从同一个物理像素开始。
+    let px=|v:f32|if strip.is_some() {(v*ppp).ceil() as i32}else{(v*ppp).round() as i32};
+    Some(RECT{left:px(area.left()),top:px(area.top()),right:px(area.right()),bottom:px(area.bottom())})
 }
 
 /// 每 80 ms 检查拖放和收不到鼠标消息的悬停位置。
@@ -360,7 +365,7 @@ fn watch_drag(hwnd:HWND,ctx:eframe::egui::Context,wake:Arc<Mutex<PointerWake>>){
     let raw=hwnd.0 as isize;
     let mut was_down=false;
     let mut last_hover=None;
-    let mut was_over_pill_edge=false;
+    let mut was_over_hover_area=false;
     let _=std::thread::Builder::new().name("daozai-drag-watch".into()).spawn(move||loop{
         std::thread::sleep(std::time::Duration::from_millis(80));
         unsafe {
@@ -373,14 +378,15 @@ fn watch_drag(hwnd:HWND,ctx:eframe::egui::Context,wake:Arc<Mutex<PointerWake>>){
             let passive=GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0;
             let wake=*wake.lock().unwrap_or_else(|e|e.into_inner());
             let mut cursor=POINT::default();
-            if (down || passive || wake.pill_edge.is_some() || wake.outside_hover_cursor.is_some())
+            if (down || passive || wake.hover_area.is_some() || wake.outside_hover_cursor.is_some())
                 && GetCursorPos(&mut cursor).is_err(){continue;}
             if wake.outside_hover_cursor.is_some_and(|last| last != (cursor.x,cursor.y)) {
                 ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
             }
-            let over_pill_edge=!down && wake.pill_edge_contains(cursor);
-            if over_pill_edge && !was_over_pill_edge {ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);}
-            was_over_pill_edge=over_pill_edge;
+            // 扩展区在原生轮廓外，进入时开始悬停计时，离开时及时解除收起锁。
+            let over_hover_area=!down && wake.hover_contains(cursor);
+            if over_hover_area!=was_over_hover_area {ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);}
+            was_over_hover_area=over_hover_area;
             if !down && !passive {last_hover=None;continue;}
             let mut rect=RECT::default();
             if GetWindowRect(hwnd,&mut rect).is_err(){continue;}
@@ -1277,10 +1283,10 @@ impl Window {
         Some(r)
     }
 
-    pub fn watch_outside_hover(&mut self, pill_hit: Option<eframe::egui::Rect>, cursor: Option<(i32,i32)>, ppp: f32, dock: crate::model::Dock) {
+    pub fn watch_outside_hover(&mut self, pill_hit: Option<eframe::egui::Rect>, strip_hover: Option<eframe::egui::Rect>, cursor: Option<(i32,i32)>, ppp: f32, dock: crate::model::Dock) {
         // 只唤醒悬停检查，原生点击区域仍按可见轮廓处理。
         let mut wake = self.crop.drag_wake.lock().unwrap_or_else(|e|e.into_inner());
-        wake.pill_edge = pill_hit.and_then(|hit|collapsed_pill_edge(hit,ppp,dock));
+        wake.hover_area = collapsed_hover_area(pill_hit,strip_hover,ppp,dock);
         wake.outside_hover_cursor = cursor;
     }
 
@@ -1925,6 +1931,33 @@ mod tests {
     }
 
     #[test]
+    fn wide_minimal_hover_wakes_outside_the_visible_strip_at_scaled_canvas_offsets() {
+        use crate::model::Dock;
+        use eframe::egui::{pos2,Rect};
+        let canvas=RECT{left:-1920,top:-240,right:0,bottom:1200};
+        let strip=Rect::from_min_max(pos2(256.,0.),pos2(384.,24.5));
+        let pill=Rect::from_min_max(pos2(298.,0.),pos2(342.,10.5));
+        for ppp in [1.,1.25,1.5,2.,3.] {
+            let cursor=|x:f32,y:f32|POINT{x:canvas.left+(x*ppp).round() as i32,y:canvas.top+(y*ppp).round() as i32};
+            let area=collapsed_hover_area(Some(pill),Some(strip),ppp,Dock::Top);
+            let wake=PointerWake{canvas:Some(canvas),hover_area:area,..Default::default()};
+            assert!(wake.hover_contains(cursor(372.,20.)));
+            assert!(!wake.hover_contains(cursor(372.,26.)));
+            assert!(!wake.hover_contains(cursor(386.,1.)));
+            let side=collapsed_hover_area(None,Some(strip),ppp,Dock::Left);
+            assert!(PointerWake{hover_area:side,..wake}.hover_contains(cursor(372.,20.)));
+        }
+        // 底边细线在 150% 下从物理坐标 863.25 开始。提前一个像素唤醒会错过真正的进入。
+        let bottom=Rect::from_min_max(pos2(256.,575.5),pos2(384.,600.));
+        let area=collapsed_hover_area(None,Some(bottom),1.5,Dock::Bottom);
+        let wake=PointerWake{canvas:Some(canvas),hover_area:area,..Default::default()};
+        let at=|y|POINT{x:canvas.left+480,y:canvas.top+y};
+        assert!(!wake.hover_contains(at(863)));
+        assert!(wake.hover_contains(at(864)));
+        assert!(!wake.hover_contains(at(900)));
+    }
+
+    #[test]
     fn collapsed_pill_wakes_at_the_docked_edge_outside_the_native_outline() {
         use crate::model::Dock;
         use eframe::egui::{pos2,Rect};
@@ -1939,13 +1972,13 @@ mod tests {
                     Rect::from_min_max(pos2(200.0,164.0),pos2(400.0,194.0)),px(200.0)-1,px(200.0)),
             ] {
                 // 裁紧后的 HWND 可以挪到胶囊边框内，唤醒坐标仍使用原画布起点。
-                let wake=PointerWake{canvas:Some(canvas),pill_edge:collapsed_pill_edge(hit,ppp,dock),..Default::default()};
+                let wake=PointerWake{canvas:Some(canvas),hover_area:collapsed_hover_area(Some(hit),None,ppp,dock),..Default::default()};
                 let point=POINT{x:canvas.left+px(300.0),y:canvas.top+edge};
-                assert!(wake.pill_edge_contains(point),"{dock:?} / {ppp}：屏幕边缘应唤醒");
-                assert!(!wake.pill_edge_contains(POINT{x:canvas.left+px(199.0),..point}));
-                assert!(!wake.pill_edge_contains(POINT{y:canvas.top+past_edge,..point}));
-                let disabled=PointerWake{pill_edge:None,..wake};
-                assert!(!disabled.pill_edge_contains(point));
+                assert!(wake.hover_contains(point),"{dock:?} / {ppp}：屏幕边缘应唤醒");
+                assert!(!wake.hover_contains(POINT{x:canvas.left+px(199.0),..point}));
+                assert!(!wake.hover_contains(POINT{y:canvas.top+past_edge,..point}));
+                let disabled=PointerWake{hover_area:None,..wake};
+                assert!(!disabled.hover_contains(point));
                 let key=glass_key(&[crate::app::GlassShape::Round(body,15.0)],ppp);
                 unsafe {
                     let native_outline=glass_region(&key).unwrap();

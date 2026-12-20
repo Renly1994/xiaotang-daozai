@@ -253,6 +253,7 @@ pub enum Cmd {
     Reveal(PathBuf),
     Copy(String),
     Notify(String, String, NotificationSound),
+    PlayReminderSound,
     RequestNotifications,
     RequestQqNotifications,
     DisconnectNotifications,
@@ -260,7 +261,7 @@ pub enum Cmd {
     #[cfg(windows)]
     SetIslandHotkey { enabled: bool, key: String },
     AddFiles,
-    DragFile(PathBuf),
+    DragFiles(Vec<PathBuf>),
     DragText(String),
     QuotaRefresh,
     QuotaConnected,
@@ -515,6 +516,8 @@ pub struct FrameOut {
     pub hit: Rect,
     /// 切到较矮页面时，原页边缘临时保留的续滚范围，不参与绘制或点击命中。
     pub page_scroll_area: Option<Rect>,
+    /// 收起细线外的悬停感应区，只供原生窗口唤醒绘制，不参与点击或滚轮命中。
+    pub strip_hover_area: Option<Rect>,
     /// 光标停在原触发区的岛外部分时，由原生监视线程检测移动。
     pub watch_outside_hover: bool,
     /// 极简细条只感应悬停，鼠标点击交给下面的应用。
@@ -973,6 +976,7 @@ pub struct App {
     pub(crate) open: bool,
     hold_open: bool,
     hotkey_waiting_for_mouse: bool,
+    hotkey_minimal: bool,
     /// 顶栏为图钉让位的动画进度。
     pub(crate) hold_slot: f32,
     hover_since: Option<f64>,
@@ -1065,6 +1069,7 @@ pub struct App {
     #[cfg(windows)]
     pub(crate) shelf_tools: crate::shelf_tools::Tools,
     pub(crate) shelf_first: usize,
+    pub(crate) shelf_reorder: Option<crate::pages::ShelfReorder>,
     pub(crate) shelf_menu_rect: Option<Rect>,
     pub(crate) shelf_x: HashMap<PathBuf, Spring>,
     pub(crate) shelf_born: HashMap<PathBuf, f64>,
@@ -1124,7 +1129,6 @@ pub struct App {
     pub(crate) music_artwork: Option<(std::sync::Arc<egui::ColorImage>,egui::TextureHandle)>,
 
     forced_open_until:f64,
-    pub(crate) mouse_passthrough_enabled: bool,
     #[cfg(windows)]
     pub island_hotkey_error: bool,
     pub settings_open:bool,
@@ -1340,6 +1344,7 @@ impl App {
             last_time_rect: Rect::NOTHING,
             hold_open: false,
             hotkey_waiting_for_mouse: false,
+            hotkey_minimal: false,
             hold_slot: 0.0,
             reveal: 0.0,
             position_drag: None,
@@ -1384,6 +1389,7 @@ impl App {
             #[cfg(windows)]
             shelf_tools: Default::default(),
             shelf_first: 0,
+            shelf_reorder: None,
             shelf_menu_rect: None,
             shelf_x: HashMap::new(),
             shelf_born: HashMap::new(),
@@ -1436,7 +1442,6 @@ impl App {
             settings_search_focus: None,
             #[cfg(feature="sdk-js")]
             settings_plugin:None,
-            mouse_passthrough_enabled: false,
             #[cfg(windows)]
             island_hotkey_error: false,
             forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), taskbar_slot:None, taskbar_drop:None, taskbar_lane:None, taskbar_lift:Spring::new(0.0,CLOSE.0,1.0), browser_at_top:false, browser_minimal_active:false, follow:Default::default(), cursor_display:None, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
@@ -2399,7 +2404,7 @@ impl App {
     }
 
     pub fn active_mouse_passthrough_key(&self) -> Option<crate::model::MousePassthroughKey> {
-        self.mouse_passthrough_enabled.then_some(self.settings.mouse_passthrough_key)
+        self.settings.mouse_passthrough_enabled.then_some(self.settings.mouse_passthrough_key)
     }
 
     pub fn open_settings(&mut self){
@@ -2796,7 +2801,7 @@ impl App {
         // 任务栏空位放不下最窄的歌词条时显示常驻内容。
         if self.lyric_base_width()<LYRIC_BAR_MIN {return false;}
         self.settings.island_lyrics && self.settings.visible_pages[0] && self.media.is_music() && self.media.playing
-            && !self.browser_minimal_active && !self.follow.minimal()
+            && !self.browser_minimal_active && !self.hotkey_minimal && !self.follow.minimal()
     }
     pub(crate) fn compact_notices(&self)->bool {
         // 任务栏里没有放小图标的余地，提示统一在任务栏上方弹出。
@@ -2904,7 +2909,7 @@ impl App {
 
     pub(crate) fn effective_minimal(&self)->bool {
         // 落进任务栏后不遮挡内容，不需要收成细条。
-        self.follow.minimal() || self.taskbar_lane.is_none() && (self.settings.minimal || self.browser_minimal_active)
+        self.follow.minimal() || self.taskbar_lane.is_none() && (self.settings.minimal || self.browser_minimal_active || self.hotkey_minimal)
     }
 
     pub fn follows_cursor(&self)->bool {self.settings.display_id==crate::follow_display::FOLLOW_CURSOR}
@@ -3210,6 +3215,8 @@ impl App {
             self.glass_tint=if self.glass_tint<=0.0 {target}else{anim::approach(self.glass_tint,target,3.0,dt)};
         }
         let browser_minimal=self.settings.browser_minimal && self.browser_at_top && self.taskbar_lane.is_none();
+        let toggle_strip = self.settings.island_hotkey_enabled && self.settings.island_hotkey_minimal && self.taskbar_lane.is_none();
+        if !toggle_strip { self.hotkey_minimal=false; }
         if browser_minimal && !self.browser_minimal_active && !self.hold_open {
             self.open=false;
             self.hover_lock=true;
@@ -3239,7 +3246,17 @@ impl App {
         if self.plugins.watch_files_enabled() { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
         self.sync_device(env);
         self.update_mail_code_alerts(env);
-        self.tick_alerts();
+        if self.tick_alerts() && self.settings.notifications && !env.screen_locked && !env.fullscreen_hidden {
+            if let Some(alert) = &self.notice {
+                if self.settings.sound && !self.settings.system_notify && alert.can_chime() {
+                    self.pending.push(Cmd::PlayReminderSound);
+                }
+                // 展开时没有横幅，健康提醒沿用面板内提示，不暂停其他通知的计时。
+                if self.open && alert.health().is_some() {
+                    self.say(Self::notification_title(&alert.title).to_owned());
+                }
+            }
+        }
         let light_allowed=self.settings.message_light && !self.open && !env.fullscreen_hidden && !env.screen_locked;
         let arrival=self.message_light.observe(self.notice.as_ref(),self.t,light_allowed);
         if !self.settings.message_light || env.fullscreen_hidden || env.screen_locked {self.message_light.stop();}
@@ -3434,6 +3451,25 @@ impl App {
         let bridge=self.taskbar_bridge(win,self.last_island);
         let inside = !env.fullscreen_hidden && env.cursor.is_some_and(|c| hit.contains(c) || bridge.is_some_and(|r|r.contains(c)) || previous_menu.is_some_and(|r|r.contains(c)));
         let can_keep_hover = !env.fullscreen_hidden && !env.screen_locked && self.position_drag.is_none();
+        // 以静止细线为准，避免收起动画和悬停形变把感应区撑到标签栏以外。
+        let strip_hover_area = (can_keep_hover && self.settings.wide_minimal_hover
+            && !self.settings.expand_on_click && self.effective_minimal() && !self.follow.minimal()
+            && self.notice.is_none() && self.notification_bell().is_none() && !self.island_lyrics_active())
+            .then(|| {
+                let (w,h)=self.base_size();
+                let margin=if side {Vec2::new(20.,42.)} else {Vec2::new(42.,20.)};
+                self.island_rect(win,w,h).translate(offset).expand2(margin)
+                    .intersect(env.screen.map_or(win,|screen|win.intersect(screen)))
+            });
+        // 和原生唤醒区一样，右边和下边不包括在内，避免吃到相邻屏幕的首个像素。
+        let near_strip = !self.open && strip_hover_area.zip(env.cursor).is_some_and(|(area,point)| {
+            (area.left()..area.right()).contains(&point.x) && (area.top()..area.bottom()).contains(&point.y)
+        });
+        // 先注册背景按钮，让后绘制的时钟、音乐和常驻入口优先处理各自的点击。
+        let click_open = self.settings.expand_on_click && !self.open && can_keep_hover
+            && !self.follow.minimal() && !self.touch_hover_guard && !self.drag_hot
+            && (self.compact_notices() || self.notice.is_none())
+            && ui.interact(hit,ui.id().with("click-open-island"),egui::Sense::click()).clicked() && inside;
         if !can_keep_hover {
             self.hotkey_waiting_for_mouse = false;
         } else if self.hotkey_waiting_for_mouse && inside {
@@ -3449,7 +3485,7 @@ impl App {
         self.page_scroll_area=self.page_scroll_area.filter(|area|self.open && !self.hover_lock
             && !env.fullscreen_hidden && !env.screen_locked && env.cursor.is_some_and(|c|area.contains(c))
             && !ctx.input(|i|i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)));
-        let page_hover=inside || self.page_scroll_area.is_some();
+        let page_hover=inside || near_strip || self.page_scroll_area.is_some();
         // 展开时，穿过面板到通知图标之间的空隙也算悬停；按钮仍只在图标本身响应点击。
         let on_notice=env.cursor.is_some_and(|c|badge.into_iter().chain(notice).any(|mut r|{
             if self.open {
@@ -3458,7 +3494,7 @@ impl App {
             }
             r.contains(c)
         }) || self.notice_details_rect(notice).is_some_and(|r|r.contains(c)));
-        if !inside && !opening_area_hovered {
+        if !inside && !near_strip && !opening_area_hovered {
             if self.touch_hover_guard {
                 // 触摸收起后，系统会留下停在岛体位置上的模拟光标；指针在岛外稳定停留一阵才释放守卫。
                 if env.cursor.is_some() {
@@ -3512,7 +3548,16 @@ impl App {
                 let cursor = pointer - (self.content_origin(win) + offset).to_vec2();
                 crate::pages::TODO_LIST_RECT.contains(cursor)
             });
-        if !island_prompt_pending && !plugin_notice_detail && (!editing || scrolling_todo_editor) && page_hover && self.open && self.reveal > 0.95 {
+        // 手柄拖动独占这一次手势，避免 Esc 同时收起岛或滚轮切走页面。
+        let sorting_shelf = self.shelf_reorder.is_some();
+        if sorting_shelf && (!self.open || self.page != SHELF_PAGE || self.shelf_tab != 0 || self.drag_hot
+            || env.screen_locked || env.fullscreen_hidden || env.cancel_position_drag || island_prompt_pending || plugin_notice_detail
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
+                || env.primary_down.is_none() && !i.pointer.primary_released() && !i.pointer.primary_down())) {
+            self.cancel_shelf_reorder();
+            ctx.stop_dragging();
+        }
+        if !sorting_shelf && !island_prompt_pending && !plugin_notice_detail && (!editing || scrolling_todo_editor) && page_hover && self.open && self.reveal > 0.95 {
             let (scroll, left, right, esc) = ctx.input(|i| (i.raw_scroll_delta.y, i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Escape)));
             if esc { self.hover_lock = true; }
             if !editing && (left || right) {
@@ -3604,7 +3649,8 @@ impl App {
         let mut hotkey_closed = false;
         if env.island_hotkey_pressed && can_keep_hover && !self.is_editing() && !island_prompt_pending {
             self.forced_open_until = 0.0;
-            if self.open {
+            if toggle_strip { self.hotkey_minimal = !self.hotkey_minimal; }
+            if self.open || toggle_strip {
                 self.hold_open = false;
                 self.hover_lock = true;
                 #[cfg(windows)]
@@ -3646,9 +3692,10 @@ impl App {
                 self.leave_since=Some(self.t-self.settings.collapse_delay_ms as f64/1000.0-1.0);
             }
         }
-        let hover_wants_open = (page_hover || self.open && opening_area_hovered) && !self.hover_lock && !self.touch_hover_guard
+        let hover_wants_open = (self.open || !self.settings.expand_on_click)
+            && (page_hover || self.open && opening_area_hovered) && !self.hover_lock && !self.touch_hover_guard
             && (self.compact_notices() || self.notice.is_none() || self.open);
-        let want = plugin_notice_detail || self.hold_open || self.hotkey_waiting_for_mouse || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || (self.open && self.t<self.touch_hold_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || time_dragging || (self.is_editing() && self.open);
+        let want = plugin_notice_detail || self.hold_open || self.hotkey_waiting_for_mouse || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || (self.open && self.t<self.touch_hold_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || time_dragging || self.shelf_reorder.is_some() || (self.is_editing() && self.open);
         #[cfg(feature="sdk-js")]
         let want = {
             if crate::plugin_status_ui::plugin_actions_blocked(env) || plugin_notice_detail {
@@ -3665,7 +3712,8 @@ impl App {
         let alpha=self.follow.alpha(env.t);
         if alpha<1.0 {ui.multiply_opacity(alpha);}
         let want = want && !hotkey_closed && !self.follow.minimal();
-        self.morph(want, hotkey_closed, env.t, dt);
+        let hover_delay=self.settings.expand_speed.hover_delay(self.effective_minimal() && !near_strip);
+        self.morph(want, hotkey_closed, hover_delay, env.t, dt);
         #[cfg(feature="sdk-js")]
         if !self.open || env.screen_locked || env.fullscreen_hidden {
             if let Some(saved) = self.pinned_return_page.take() {
@@ -3867,13 +3915,13 @@ impl App {
                 let overlay=Card::new(ui,panel.min+Vec2::new(self.pet_space(),0.0),clip).faded(opacity);
                 let overlay=if interactive {overlay}else{overlay.ghost()};
                 if interactive && a.title=="系统音量" {top_bar_notice=Some(clip);}
-                self.draw_notice(&overlay,panel,&a,&mut cmds);
+                self.draw_notice(&overlay,panel,&a,&mut cmds,env);
             }
         }else if banner {
             if let Some(a)=self.notice.clone(){
                 let clip=panel.intersect(ui.max_rect());
                 top_bar_notice=Some(clip);
-                self.draw_notice(&Card::new(ui,panel.min+Vec2::new(self.pet_space(),0.0),clip),panel,&a,&mut cmds);
+                self.draw_notice(&Card::new(ui,panel.min+Vec2::new(self.pet_space(),0.0),clip),panel,&a,&mut cmds,env);
             }
         }else if !plugin_notice_detail && (!minimal_pill || pc > 0.0) {
             self.resident_header(&base, panel, cx, if restoring_lyrics{0.0}else{pc}, reveal, env, resident_day.as_ref(), &mut cmds);
@@ -3929,7 +3977,7 @@ impl App {
                 painter.rect_stroke(rect,radius,egui::Stroke::new(1.0_f32,self.glass_rim()),egui::StrokeKind::Inside);
             }
             keep_colors.push((from,crate::skin_paint::shape_count(&ctx,layer)));
-            self.draw_notice(&Card::new(ui,rect.min,rect.intersect(ui.max_rect())),rect,&self.hud_notice.clone().unwrap(),&mut cmds);
+            self.draw_notice(&Card::new(ui,rect.min,rect.intersect(ui.max_rect())),rect,&self.hud_notice.clone().unwrap(),&mut cmds,env);
             if ctx.input(|i|i.pointer.any_pressed()&&i.pointer.interact_pos().is_some_and(|p|!rect.contains(p)&&!notice_rect.is_some_and(|r|r.contains(p)))){self.notice_details=false;}
         }
         let pet_alpha=self.pet_a*(1.0-smoothstep(0.0,0.3,pc));
@@ -3992,6 +4040,12 @@ impl App {
         if !plugin_notice_detail && self.calendar.draft.is_some() && reveal>0.9 {self.calendar_editor_inputs(ui,origin,&mut cmds);}
         // 收起状态轻点的通用展开放在界面处理之后：常驻天气/系统性能等图标点击已在界面里展开对应页，不会被这里改走第一页。
         self.touch_finish_open_tap();
+        if click_open && !self.open && !hotkey_closed && !on_notice {
+            self.hover_lock=false;
+            self.leave_since=None;
+            self.expand_page();
+            ctx.request_repaint();
+        }
 
         // ---------- 输出 ----------
         let rel = |r: Rect| r.translate(-win.min.to_vec2());
@@ -4199,6 +4253,7 @@ impl App {
             resident_clip,
             hit: rel(next_hit),
             page_scroll_area:self.page_scroll_area.or(canvas_scroll).map(rel),
+            strip_hover_area:strip_hover_area.filter(|_|minimal_strip && !self.open).map(rel),
             watch_outside_hover:opening_area_hovered && !inside || self.open && (self.t<self.touch_hold_until || self.t<self.touch_recent_until),
             click_through: minimal_strip && !self.open && self.position_drag.is_none(),
             notice_hit:notice_shape.into_iter().chain(notice_details).chain(messenger_rect).chain(self.shelf_menu_rect).reduce(|a,b|a.union(b)).map(rel),
@@ -4967,6 +5022,9 @@ impl App {
 
     pub fn dragging_position(&self)->bool {self.position_drag.is_some()}
 
+    /// 岛体不抢键盘焦点，拖动期间仍需接收系统的 Esc 和松手状态。
+    pub fn needs_drag_input(&self)->bool {self.dragging_position() || self.shelf_reorder.is_some()}
+
     /// 拖动中和落位期间窗口使用的位置（-1 … 1，不取整）；其余时候就是保存的位置。
     pub fn placement_offset(&self)->f32 {
         let limit=model::ISLAND_OFFSET_MAX as f32;
@@ -5035,7 +5093,7 @@ impl App {
     }
 
     /// 悬停状态机：意图缓冲 → 弹簧展开 → 离开延迟 → 临界阻尼收起；全程可打断。
-    fn morph(&mut self, want: bool, close_now: bool, t: f64, dt: f32) {
+    fn morph(&mut self, want: bool, close_now: bool, hover_delay: f64, t: f64, dt: f32) {
         let (bw, bh) = self.base_size();
         if self.fullscreen_hidden || self.position_drag.is_some() {
             // 全屏期间清掉悬停意图，鼠标离开原区域后才重新接受悬停。
@@ -5056,8 +5114,7 @@ impl App {
         } else if want {
             self.leave_since = None;
             let since = *self.hover_since.get_or_insert(t);
-            let intent = self.settings.expand_speed.hover_delay(self.effective_minimal());
-            if !self.open && (self.drag_hot || t - since >= intent) {
+            if !self.open && (self.drag_hot || t - since >= hover_delay) {
                 self.expand_page();
                 if self.drag_hot {
                     // 拖入不等缓冲，直接给一点初速度，30 ms 内就能看到形变
@@ -6221,7 +6278,7 @@ impl App {
     /// 媒体进度在两次 SMTC 刷新之间按时间外推，进度条才会连续走动。
     fn update_media(&mut self, env: &Env, ctx: &egui::Context) {
         let m = &env.media;
-        if !self.module_on(MUSIC_PAGE) || !m.is_music() {
+        if !self.module_on(MUSIC_PAGE) || !(m.is_music() || self.settings.browser_audio && m.browser_audio()) {
             self.music_seek_ui=None;
             self.music_restart_at=None;
             self.music_volume_ui=None;
@@ -6390,6 +6447,7 @@ impl App {
 
     pub fn on_drop(&mut self, files: Vec<PathBuf>) {
         if !self.settings.visible_pages[3] || files.is_empty() { return; }
+        self.cancel_shelf_reorder();
         self.shelf_tab = 0;
         #[cfg(windows)]
         {

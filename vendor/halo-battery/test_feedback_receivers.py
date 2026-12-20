@@ -892,6 +892,34 @@ class FeedbackReceiversTests(unittest.TestCase):
         self.assertEqual(device.writes, [])
         self.assertEqual(device.closed, 1)
 
+    def test_aj159_nl_checks_receiver_interface_and_both_battery_frames(self):
+        provider = readers.AjazzAj159NlProvider
+        self.assertEqual(provider.receiver, (0x7768, 0x6426))
+        immediate = "06 05 24 00 00 01 00 26 6D 0F 10 01 "
+        pushed = "06 FA 03 00 00 03 "
+        for frame, level, charging in ((immediate + "01 4B 00", 75, False),
+                                       (immediate + "01 00 01", 0, True),
+                                       (pushed + "64 01", 100, True),
+                                       (pushed + "31 00", 49, False)):
+            device = FakeDevice((64, 64, 0), [report(frame, 64)])
+            status, = self.poll(provider, device, row(provider))
+            self.assertEqual((status.level, status.charging, status.charging_known, status.kind),
+                             (level, charging, True, "mouse"))
+            self.assertEqual(device.writes, [("output", report("06 05", 64))])
+        for frame in (immediate + "00 23 00", immediate + "01 FF 01", immediate + "01 65 00",
+                      immediate + "01 05 02", pushed + "FF 00", pushed + "20 03", "06 FA 04 00 00 03 3A 00"):
+            self.assertIsNone(provider.decode(report(frame, 64)))
+        self.assertIsNone(provider.decode(bytes.fromhex(pushed + "31 00")))
+        for mismatch in ({"product_id": 0x6D26}, {"product_id": 0x642C}, {"interface_number": 2},
+                         {"usage_page": 0xFF00}, {"usage": 2}, {provider.report_proof: False}):
+            device = FakeDevice((64, 64, 0))
+            self.assertEqual(self.poll(provider, device, row(provider, **mismatch)), [])
+            self.assertEqual((device.opened, device.writes), ([], []))
+        for caps in ((63, 64, 0), (64, 63, 0), (64, 64, 1)):
+            device = FakeDevice(caps)
+            self.assertEqual(self.poll(provider, device, row(provider)), [])
+            self.assertEqual(device.writes, [])
+
     def test_aula_f87_pro_v2d_checks_exact_sonix_identity_and_status_page(self):
         provider = readers.AulaF87ProV2DProvider
         status_page = bytearray(report("55 10 18 00", 32))
@@ -945,7 +973,7 @@ class FeedbackReceiversTests(unittest.TestCase):
                          readers.XiaomiMouse4ProProvider, readers.AtkN9V2UltraProvider,
                          readers.EweadnS9ProProvider, readers.HyperXStingerCoreProvider,
                          readers.AtkNanoMProvider, readers.MchoseK7UltraProvider,
-                         readers.AulaF87ProV2DProvider, readers.HecateG4mProProvider):
+                         readers.AulaF87ProV2DProvider, readers.HecateG4mProProvider, readers.AjazzAj159NlProvider):
             with self.subTest(provider=provider.name):
                 device = FakeDevice((0, 0, 0))
                 self.assertEqual(self.poll(provider, device,

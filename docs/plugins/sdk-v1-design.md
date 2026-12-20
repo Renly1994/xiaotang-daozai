@@ -671,7 +671,16 @@ Antigravity 快照可附带 `snapshot.groups`，共最多 32 个额度项。每�
 - **DeepSeek Harness**。通过本机通知来源接入，支持完成提醒、状态卡、审批和答题。[DeepSeek Harness 接入说明](deepseek-harness.md)
 - **图片拖放**。将 `fileDrop` 写为 `{mode:"image",extensions:["png","jpg","jpeg","webp"]}`。每项输入为 `{name,width,height,format}`。脚本可返回 `{files:[{source:0,format:"jpeg",maxSide:1600,quality:82}]}`，由岛仔等比缩小、转码并在用户确认后另存。可输出 `png`、`jpeg` 或无损 `webp`。`quality` 仅适用于 JPEG，范围 1 至 100，默认 82。输入支持最多 8 张静态图片，单张 8 MiB，最长边 8192 像素，每张最多 16,777,216 像素。单批输入和输出各最多 24 MiB。[图片压缩与转码样例](../../spike/examples/image-file-drop/plugin.json)
 
-声明 `notice` 后，三个脚本入口都可返回 `notice:{id, title, body?, icon?}`。`icon` 使用画布内置图标名称，例如 `star`，省略时沿用来源名称生成的图标。ID 为 1 至 128 字，标题为 1 至 40 字，正文可省略，超过 120 字时按 Unicode 字符截取前 120 字，其余状态和存储照常更新。每个插件同一 ID 只显示一次，60 秒内最多发出一条。提醒显示和正文遵循岛仔现有的通知开关。
+声明 `notice` 后，三个脚本入口都可返回 `notice:{id, title, body?, icon?, openPage?}`。`icon` 使用画布内置图标名称，例如 `star`，省略时沿用来源名称生成的图标。ID 为 1 至 128 字，标题为 1 至 40 字，正文可省略，超过 120 字时按 Unicode 字符截取前 120 字，其余状态和存储照常更新。每个插件同一 ID 只显示一次，60 秒内最多发出一条。提醒显示和正文遵循岛仔现有的通知开关。
+
+同时声明 `notice` 和 `status.page` 的插件可在 `input.supports_notice_open_page === true` 时给单条提醒添加 `openPage: true`。旧版宿主不认识 `openPage`，未检测到支持时请省略该字段，传 `false` 也会校验失败。
+
+```js
+const notice = { id: "shift-end", title: "下班提醒", body: "请选择今天的下班时间" };
+if (input.supports_notice_open_page === true) notice.openPage = true;
+```
+
+开启正文预览且提醒有正文时，点击横幅上的“打开插件”会进入来源插件当前启用的状态页。此操作只切换页面，不触发脚本动作、提交表单或打开链接。省略字段时沿用详情卡。关闭预览、页面不可用、锁屏、录屏或全屏隐藏时不能跳转。
 
 三个脚本入口共用每插件单次运行的限制，以及 30 ms、4 MiB 和 16 KiB 的展示输出上限，包含画布时展示上限为 64 KiB。可在本地试装[便签样例](../../spike/examples/sticky-notes/plugin.json)。
 

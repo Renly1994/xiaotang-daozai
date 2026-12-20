@@ -200,6 +200,8 @@ pub(super) struct ScriptNotice {
     title: String,
     body: Option<String>,
     icon: Option<String>,
+    #[serde(default, rename = "openPage")]
+    open_page: bool,
 }
 
 impl ScriptNotice {
@@ -1143,6 +1145,7 @@ impl LocalPlugins {
                     markdown: notice.body.unwrap_or_default(),
                     title: Some(notice.title),
                     icon: notice.icon.as_deref().and_then(crate::plugin_setting_catalog::icon_path),
+                    open_page: notice.open_page,
                     action_label: None,
                     interaction: None,
                 }))

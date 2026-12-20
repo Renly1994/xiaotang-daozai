@@ -95,6 +95,7 @@ from providers import beitong, eightbitdo_ultimate2, flydigi, gamesir, raikiri
 from providers.base import DeviceStatus, Provider
 
 from feedback_receivers import (
+    AjazzAj159NlProvider,
     EdifierHaloSpaceProvider, VgnNeon75Provider,
     AjazzAk820MaxPlusProvider, AjazzAk980V2Provider, AtkN9V2UltraProvider, AtkNanoMProvider,
     AulaF87ProV2DProvider, AulaSc800MaxProvider, DarkrimShadowProvider, EweadnS9Pro103dProvider, EweadnX23Provider, HecateG5MaxProvider,
@@ -360,6 +361,7 @@ PROVIDERS = (
     HyperXStingerCoreProvider,
     VgnS99Provider,
     MchoseK7UltraProvider,
+    AjazzAj159NlProvider,
     InphicIn9NearlinkProvider,
     AulaF87ProV2DProvider,
     VgnV87ProV2Provider,

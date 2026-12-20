@@ -317,6 +317,7 @@ impl Shell {
         let media = smtc::shared();
         let media_enabled=smtc::spawn_poller(media.clone(),cc.egui_ctx.clone());
         media_enabled.store(app.settings.visible_pages[0],std::sync::atomic::Ordering::Relaxed);
+        media_enabled.set_browser_audio(app.settings.browser_audio);
         #[cfg(windows)]
         let tray = if profiling_island(){None}else{app.start_tray(daozai::tray::State {
             pet: app.settings.pet,
@@ -606,7 +607,7 @@ impl Shell {
             cursor,
             desktop_cursor,
             primary_down:{
-                #[cfg(windows)] {self.app.dragging_position().then(||unsafe {
+                #[cfg(windows)] {self.app.needs_drag_input().then(||unsafe {
                     use windows::Win32::UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON,VK_RBUTTON},WindowsAndMessaging::{GetSystemMetrics,SM_SWAPBUTTON}};
                     let key=if GetSystemMetrics(SM_SWAPBUTTON)!=0 {VK_RBUTTON}else{VK_LBUTTON};
                     GetAsyncKeyState(key.0 as i32)<0
@@ -614,7 +615,7 @@ impl Shell {
                 #[cfg(not(windows))] {None}
             },
             cancel_position_drag:{
-                #[cfg(windows)] {self.app.dragging_position() && unsafe {
+                #[cfg(windows)] {self.app.needs_drag_input() && unsafe {
                     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_ESCAPE};
                     GetAsyncKeyState(VK_ESCAPE.0 as i32)<0
                 }}
@@ -740,6 +741,7 @@ impl eframe::App for Shell {
             self.app.alert("岛仔已暂停音乐功能",daozai::tr!("检测到资源占用异常，已暂停读取音乐信息和歌词。重启岛仔即可恢复；诊断记录在数据目录的 diagnostics 文件夹。", "High resource usage detected. Restart Daozai to resume music and lyrics. Details are in the diagnostics folder."),0,false);
         }
         self.media_enabled.store(music_on && !guarded,std::sync::atomic::Ordering::Relaxed);
+        self.media_enabled.set_browser_audio(self.app.settings.browser_audio);
         if !music_on {
             self.seek_rx=None;
             self.music_volume_rx=None;
@@ -1276,9 +1278,10 @@ impl eframe::App for Shell {
             }
             let pill_hover=(interactive && out.resident_clip.is_some()
                 && self.app.pill()).then_some(out.hit);
+            let strip_hover=out.strip_hover_area.filter(|_|interactive);
             let outside_hover_cursor=env.desktop_cursor.filter(|_| interactive && out.watch_outside_hover);
             let hover_start=Instant::now();
-            native.watch_outside_hover(pill_hover,outside_hover_cursor,ppp,self.app.settings.dock);
+            native.watch_outside_hover(pill_hover,strip_hover,outside_hover_cursor,ppp,self.app.settings.dock);
             let now=Instant::now();
             native_cost=now-native_start;
             window_timings=Some((timings,hover_start-repaint_start,now-hover_start));
@@ -1398,8 +1401,8 @@ impl eframe::App for Shell {
                 Cmd::AddFiles=>{
                     #[cfg(windows)] match daozai::system::pick_files(){Ok(files)=>if !files.is_empty(){self.app.on_drop(files);self.app.show_page(3);},Err(e)=>self.app.say(daozai::tr!("无法选择文件：{}", "Could not select files: {}";e.code()))}
                 },
-                Cmd::DragFile(p)=>{
-                    #[cfg(windows)] if let Err(e)=daozai::system::drag_file(&p){self.app.say(daozai::tr!("无法拖出文件：{}", "Could not drag out the file: {}";e.code()));}
+                Cmd::DragFiles(paths)=>{
+                    #[cfg(windows)] if let Err(e)=daozai::system::drag_files(&paths){self.app.say(daozai::tr!("无法拖出文件：{}", "Could not drag out the files: {}";e.code()));}
                     ctx.input_mut(|i| i.pointer=Default::default());
                 },
                 Cmd::DragText(text)=>{
@@ -1431,6 +1434,9 @@ impl eframe::App for Shell {
                     self.volume_quiet=PollClock::now();
                 },
                 Cmd::Copy(text)=>{ctx.copy_text(text);self.app.say(daozai::tr!("已复制", "Copied"));},
+                Cmd::PlayReminderSound=>{
+                    #[cfg(windows)] daozai::tray::play_health_sound();
+                },
                 Cmd::Notify(title,body,sound)=>{
                     #[cfg(windows)] {
                         if sound==app::NotificationSound::Health {daozai::tray::play_health_sound();}

@@ -35,6 +35,7 @@
   { "vid": "24AE", "pid": "1466", "name": "雷柏 VT9 V2 2.4G 接收器" },
   { "vid": "3837", "pid": "1001", "name": "迈从 K7 Ultra 2.4G 接收器" },
   { "vid": "7768", "pid": "642C", "name": "英菲克 IN9 星闪接收器" },
+  { "vid": "7768", "pid": "6426", "name": "黑爵 AJ159 NL 星闪接收器" },
   { "vid": "391D", "pid": "2A06", "name": "VGN V87 Pro V2 2.4G 接收器" },
   { "vid": "391D", "pid": "2A03", "name": "VGN V98 Pro V4 2.4G 接收器" },
   { "vid": "391D", "pid": "2A04", "name": "VGN V98 Pro V4 2.4G 接收器" },

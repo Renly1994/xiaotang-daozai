@@ -958,6 +958,18 @@ mod tests {
     }
 
     #[test]
+    fn ajazz_aj159_nl_enhancement_targets_the_receiver_only() {
+        let devices = receiver_snapshot(None, [
+            r"USB\VID_7768&PID_6426\RADIO",
+            r"USB\VID_7768&PID_6D26\CABLE",
+        ]);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "黑爵 AJ159 NL 星闪接收器");
+        let target = enhancement_receiver(&devices[0]).unwrap();
+        assert_eq!((target.vid, target.pid), (0x7768, 0x6426));
+    }
+
+    #[test]
     fn receiver_snapshot_native_catalog_covers_all_without_plugin() {
         let rows = builtin_data();
         let instances: Vec<_> = rows

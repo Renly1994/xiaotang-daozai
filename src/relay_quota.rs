@@ -58,6 +58,16 @@ impl Quota {
         // 每日 / 每周这类具名周期保留名称，否则看不出是哪一档见底。
         if a.percent_limit() && a.label!=GENERIC_BILLING_LABEL{format!("{}剩余 {}",a.label,a.remaining_text())}else{a.remaining_text()}
     }
+    pub fn pinned(&self,decimals:u8)->String{
+        if decimals>=4 {return self.compact();}
+        let Some(a)=self.primary().filter(|a|!a.percent_limit()) else{return self.compact()};
+        let n=a.remaining.unwrap();
+        // 极小余额不能四舍五入为零，极大值沿用科学计数法。
+        if n.abs()<10f64.powi(-i32::from(decimals)) || n.abs()>=1e12 {return self.compact();}
+        let raw=format!("{:.*}",decimals as usize,n);
+        let short=if decimals==0{&raw}else{raw.trim_end_matches('0').trim_end_matches('.')};
+        format!("{short} {}",a.unit)
+    }
     pub fn full(&self) -> String {
         let mut rows = vec![self.source.clone()];
         if self.primary().is_none(){rows.push(self.unavailable_text().into());}
@@ -488,6 +498,18 @@ mod tests {
     #[test] fn persisted_prefix_is_not_normalized_again(){
         let base=normalize_base_url("https://relay.example/v1/v1").unwrap();assert_eq!(base,"https://relay.example/v1/v1");
         assert_eq!(validate_base_url(&base).unwrap(),base);
+    }
+    #[test] fn pinned_relay_decimals_only_shorten_numeric_balances(){
+        for (n,digits,want) in [(12.3456,2,"12.35"),(12.3001,2,"12.3"),(100.01,0,"100"),(-1.239,2,"-1.24"),(0.,2,"0"),(0.0032,2,"0.0032"),(-0.0001,1,"-0.0001"),(12.3456,4,"12.3456")] {
+            let q=Quota{source:"测试".into(),expires_at:None,amounts:vec![amount("余额","USD",Some(n),None,None,false,Scope::Account)]};
+            assert_eq!(q.pinned(digits),format!("{want} USD"));
+            assert_eq!(q.pinned(4),q.compact());
+            assert!(q.full().contains(&q.compact()));
+        }
+        let quota=Quota{source:"测试".into(),expires_at:None,amounts:vec![amount("每日","USD",Some(3.),Some(10.),Some(7.),false,Scope::Subscription)]};
+        assert_eq!(quota.pinned(1),"每日剩余 30%");
+        let empty=Quota{source:"测试".into(),expires_at:None,amounts:vec![]};
+        assert_eq!(empty.pinned(1),"余额暂不可查询");
     }
     #[test] fn compact_names_the_exhausted_limiting_window(){
         let q=Quota{source:"Sub2API".into(),expires_at:None,amounts:vec![amount("每日","USD",Some(10.0),Some(10.0),Some(0.0),false,Scope::Subscription),amount("每周","USD",Some(0.0),Some(20.0),Some(20.0),false,Scope::Subscription)]};

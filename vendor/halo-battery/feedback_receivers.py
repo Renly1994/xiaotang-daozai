@@ -951,6 +951,36 @@ class EweadnX23Provider(_PassiveBatteryProvider):
         return None
 
 
+class AjazzAj159NlProvider(_VerifiedReceiverProvider):
+    # 接收器的状态查询和异步电量上报，未确认的有线接口不参与。
+    # https://github.com/Renly1994/xiaotang-daozai/issues/267#issuecomment-7872997196
+    name = "ajazz_aj159_nl"
+    device_name = "黑爵 AJ159 NL 星闪版"
+    kind = "mouse"
+    receiver = 0x7768, 0x6426
+    usage = 0xFFB2, 1
+    interfaces = (1,)
+    report_lengths = 64, 64, 0
+    report_proof = "aj159_nl_report_verified"
+
+    def read_battery(self, device):
+        return _read_interrupt_battery(device, b"\x06\x05".ljust(64, b"\0"), self.decode)
+
+    @staticmethod
+    def decode(reply):
+        if len(reply) != 64:
+            return None
+        if reply.startswith(b"\x06\x05\x24\x00\x00\x01\x00\x26\x6D\x0F\x10") and reply[12] == 1:
+            level, charging = reply[13:15]
+        elif reply.startswith(b"\x06\xFA\x03\x00\x00\x03"):
+            level, charging = reply[6:8]
+        else:
+            return None
+        if level <= 100 and charging in (0, 1):
+            return level, charging == 1
+        return None
+
+
 class InphicIn9NearlinkProvider(_PassiveBatteryProvider):
     # 642C 实机每约 30 秒推送一次，保持只读句柄以便 Windows 缓存报告。
     # https://github.com/wushuai0802/myfinder-device-battery/issues/959

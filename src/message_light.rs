@@ -88,7 +88,9 @@ impl MessageLight {
     /// `opacity` 在岛体展开时淡出；`moving` 为假时只整体亮起再熄灭。
     pub(crate) fn mesh(&self, t: f64, form: Form, light_skin: bool, opacity: f32, moving: bool, feather: f32) -> Option<Mesh> {
         let play = self.play.filter(|_| self.active(t) && opacity > 0.01)?;
-        Some(build(&form, play, (t - play.at) as f32, light_skin, opacity, moving, feather))
+        let mesh = build(&form, play, (t - play.at) as f32, light_skin, opacity, moving, feather);
+        // 起亮前和熄灭后可能只剩顶点，没有达到亮度门槛的三角形。
+        (!mesh.indices.is_empty()).then_some(mesh)
     }
 }
 
@@ -215,6 +217,24 @@ mod tests {
     fn form(dock: Dock, pill: bool) -> Form {
         let size = if dock.is_side() { Vec2::new(44.0, 334.0) } else { Vec2::new(334.0, 44.0) };
         Form { rect: Rect::from_min_size(Pos2::new(300.0, 200.0), size), dock, radius: 12.5, shoulder: (!pill).then_some((5.0, 8.0)) }
+    }
+
+    #[test]
+    fn invisible_frames_never_submit_an_empty_index_buffer() {
+        for moving in [false, true] {
+            for strength in [1.0, FOLLOW_UP_STRENGTH] {
+                let play = Play { at: 0.0, color: accent(Some(Messenger::Wechat)), strength };
+                let light = MessageLight { play: Some(play), ..Default::default() };
+                for t in [0.0, 0.5, 1.54] {
+                    let mesh = light.mesh(t, form(Dock::Top, false), false, 1.0, moving, 1.0);
+                    if t == 0.5 {
+                        assert!(!mesh.unwrap().indices.is_empty());
+                    } else {
+                        assert!(mesh.is_none(), "不可见帧仍提交网格，t={t}，移动={moving}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

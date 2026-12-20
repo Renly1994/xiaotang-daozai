@@ -32,6 +32,29 @@ pub(crate) fn same_app(a: &str, b: &str) -> bool {
 }
 pub(crate) fn contains_app(apps:&[(String,String)],path:&str)->bool {apps.iter().any(|(p,_)|same_app(p,path))}
 
+// 商店更新只改变包目录中的四段版本号。保留安装位置、架构、资源、发布者和包内路径。
+fn store_app_key(path: &str) -> Option<String> {
+    if !path.contains('_') { return None; }
+    let path = path.replace('/', "\\").to_lowercase();
+    let (root, rest) = path.split_once("\\windowsapps\\")?;
+    let (package, exe) = rest.split_once('\\')?;
+    if !exe.ends_with(".exe") { return None; }
+    let mut parts = package.split('_');
+    let (name, version, arch, resource, publisher) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || name.is_empty() || arch.is_empty() || publisher.is_empty()
+        || version.split('.').count() != 4
+        || !version.split('.').all(|n| n.bytes().all(|c| c.is_ascii_digit()) && n.parse::<u16>().is_ok())
+    { return None; }
+    Some(format!("{root}\\{name}_{arch}_{resource}_{publisher}\\{exe}"))
+}
+
+pub(crate) fn matches_rule(apps:&[(String,String)],path:&str)->bool {
+    contains_app(apps,path) || store_app_key(path).is_some_and(|key| {
+        apps.iter().any(|(saved,_)|store_app_key(saved).as_ref()==Some(&key))
+    })
+}
+
 fn stored_app_path(path: &str) -> String {
     if let Some(root) = jianying_install_root(path) {
         // 安装目录的启动程序可提供跨版本保留的图标。
@@ -44,12 +67,14 @@ fn stored_app_path(path: &str) -> String {
 pub(crate) fn merge_saved_apps(apps: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut merged: Vec<(String, String)> = Vec::with_capacity(apps.len());
     for (path, name) in apps {
-        if jianying_install_root(&path).is_none() {
+        let store_key = store_app_key(&path);
+        if jianying_install_root(&path).is_none() && store_key.is_none() {
             merged.push((path, name));
             continue;
         }
         let path = stored_app_path(&path);
-        if let Some(entry) = merged.iter_mut().find(|(previous, _)| same_app(previous, &path)) {
+        if let Some(entry) = merged.iter_mut().find(|(previous, _)| same_app(previous, &path)
+            || store_key.is_some() && store_app_key(previous) == store_key) {
             if !std::path::Path::new(&entry.0).is_file() && std::path::Path::new(&path).is_file() {
                 *entry = (path, name);
             }
@@ -146,7 +171,7 @@ impl Picker {
     }
     fn reason(app:&Candidate,settings:&Settings)->Option<&'static str> {
         if settings.avoid_browsers && app.browser {Some(crate::tr!("浏览器规则已覆盖", "Covered by the browser rule"))}
-        else if contains_app(&settings.avoid_apps,&app.path){Some(crate::tr!("已添加", "Added"))}else{None}
+        else if matches_rule(&settings.avoid_apps,&app.path){Some(crate::tr!("已添加", "Added"))}else{None}
     }
     pub(crate) fn dialog(&mut self,ctx:&egui::Context,settings:&mut Settings) {
         self.dialog_for(ctx,settings,None);
@@ -284,6 +309,23 @@ mod tests {
         let apps=vec![(r"D:\Apps\Editor.exe".into(),"编辑器".into())];
         assert!(contains_app(&apps,"d:/apps/EDITOR.exe"));
         assert!(!contains_app(&apps,r"C:\Other\Editor.exe"));
+    }
+    #[test]
+    fn store_avoidance_matches_only_the_same_package_and_relative_executable() {
+        let old = r"C:\Program Files\WindowsApps\Example.Music_11.2.3.4_x64__8wekyb3d8bbwe\bin\Player.exe";
+        let current = "c:/program files/windowsapps/Example.Music_12.0.1.5_x64__8wekyb3d8bbwe/bin/PLAYER.EXE";
+        let apps = vec![(old.to_owned(),"播放器".to_owned())];
+        assert!(matches_rule(&apps,current));
+        assert!(!contains_app(&apps,current), "作为启动目标时仍需要具体的可执行路径");
+        for change in [("Example.Music","Example.Game"),("x64","x86"),("8wekyb3d8bbwe","newpublisher1"),
+            ("bin/","helper/"),("PLAYER.EXE","OTHER.EXE"),("12.0.1.5","12.x.1.5"),("c:/","d:/")] {
+            assert!(!matches_rule(&apps,&current.replace(change.0,change.1)));
+        }
+        let mut saved=apps;
+        saved.push((current.to_owned(),"播放器".to_owned()));
+        assert_eq!(merge_saved_apps(saved).len(),1);
+        let ordinary=old.replace("WindowsApps","Custom");
+        assert!(!matches_rule(&[(ordinary.clone(),String::new())],&ordinary.replace("11.2.3.4","11.2.3.5")));
     }
     #[test]
     fn jianying_matches_after_its_version_directory_changes() {

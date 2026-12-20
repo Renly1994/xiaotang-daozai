@@ -348,6 +348,11 @@ class WindowsHid:
                     and (strings["product_string"] or "").strip().casefold() == "mchose k7 ultra"
                     and feature_len in (21, 65) and _report_verified(dll, preparsed, 2, 0x11, feature_len)
                 )
+                aj159_nl_report_verified = (
+                    vid_pid == (0x7768, 0x6426) and interface == 1 and usage == (0xFFB2, 1)
+                    and io_lengths == (64, 64) and feature_len == 0
+                    and _report_pair_verified(dll, preparsed, 6, 64)
+                )
                 inphic_in9_report_verified = (
                     vid_pid == (0x7768, 0x642C) and interface == 1 and usage == (0xFFB2, 1)
                     and in_len == 64 and _report_verified(dll, preparsed, 0, 6, 64)
@@ -451,6 +456,7 @@ class WindowsHid:
                 "hyperx_stinger_core_report_verified": hyperx_stinger_core_report_verified,
                 "vgn_s99_report_verified": vgn_s99_report_verified,
                 "mchose_k7_ultra_report_verified": mchose_k7_ultra_report_verified,
+                "aj159_nl_report_verified": aj159_nl_report_verified,
                 "inphic_in9_report_verified": inphic_in9_report_verified,
                 "aula_f87_pro_v2d_report_verified": aula_f87_pro_v2d_report_verified,
                 "hecate_g4m_pro_report_verified": hecate_g4m_pro_report_verified,
