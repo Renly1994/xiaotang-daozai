@@ -2290,7 +2290,7 @@ impl App {
         self.touch_recent_until=0.0;
         self.forced_open_until=0.0;
         self.touch_reveal_until=0.0;
-        self.leave_since=Some(self.t-LEAVE_DELAY-1.0);
+        self.leave_since=Some(self.t-self.settings.collapse_delay_ms as f64/1000.0-1.0);
         self.touch_hover_guard=true;
         self.touch_hover_out_since=None;
     }
@@ -3643,7 +3643,7 @@ impl App {
                 // 常驻图标页面的 4 秒强制展开也要让位给“点空白处立刻收起”。
                 self.forced_open_until=0.0;
                 self.touch_reveal_until=0.0;
-                self.leave_since=Some(self.t-LEAVE_DELAY-1.0);
+                self.leave_since=Some(self.t-self.settings.collapse_delay_ms as f64/1000.0-1.0);
             }
         }
         let hover_wants_open = (page_hover || self.open && opening_area_hovered) && !self.hover_lock && !self.touch_hover_guard
