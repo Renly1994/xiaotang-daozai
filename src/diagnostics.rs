@@ -86,18 +86,24 @@ pub fn spawn_replacement_with_args(args: &[&str]) -> bool {
 fn relaunch_after_failure(reason: &str) -> bool {
     let uptime = STARTED.get().map(|at| at.elapsed()).unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let path = diagnostics_dir().join("auto-restart.log");
+    restart_and_record(&diagnostics_dir(), reason, now, uptime, spawn_replacement)
+}
+
+fn restart_and_record(directory: &Path, reason: &str, now: u64, uptime: std::time::Duration, spawn: impl FnOnce() -> bool) -> bool {
+    let path = directory.join("auto-restart.log");
     let history = std::fs::read_to_string(&path).unwrap_or_default();
     if !restart_allowed(&history, now, uptime) { return false; }
     // 只保留最近 20 条，避免常驻程序无限累积。
     let mut lines: Vec<&str> = history.lines().collect();
     if lines.len() > 19 { lines.drain(..lines.len() - 19); }
     let reason: String = reason.chars().filter(|c| !c.is_control()).take(160).collect();
-    let entry = format!("{now} 运行 {} 秒后{reason}，已自动重启", uptime.as_secs());
+    let started = spawn();
+    let status = if started { "已自动重启" } else { "自动重启失败" };
+    let entry = format!("{now} 运行 {} 秒后{reason}，{status}", uptime.as_secs());
     lines.push(&entry);
-    let _ = std::fs::create_dir_all(diagnostics_dir());
+    let _ = std::fs::create_dir_all(directory);
     let _ = std::fs::write(&path, lines.join("\n") + "\n");
-    spawn_replacement()
+    started
 }
 
 /// 兼容渲染为换显卡或换后端主动重启：记进自动重启记录，诊断里能看到原因。
@@ -195,7 +201,7 @@ mod native_crash {
             details.push_str("判断：崩在显卡的 OpenGL 驱动里，下次启动自动改用兼容渲染（Direct3D 12）。\n");
         }
         let restarted = super::relaunch_after_failure(&format!("进程崩溃（{module}）"));
-        details.push_str(if restarted { "已自动重新启动岛仔。\n" } else { "未自动重启（运行不足 30 秒或一小时内已重启 3 次）。\n" });
+        details.push_str(if restarted { "已自动重新启动岛仔。\n" } else { "未自动重启（运行不足 30 秒、一小时内已尝试 3 次或新进程启动失败）。\n" });
         let _ = super::write_report(&super::diagnostics_dir(), "岛仔意外退出（进程崩溃）", &details);
         // 交给系统继续处理，Windows 事件日志里仍会留下崩溃记录。
         EXCEPTION_CONTINUE_SEARCH
@@ -245,9 +251,9 @@ pub fn install() {
         let message = info.payload_as_str().unwrap_or_default();
         let graphics = GRAPHICS.get().map(String::as_str).unwrap_or_default();
         let mut details = panic_details(&location, message, graphics, std::backtrace::Backtrace::force_capture());
-        // DX12 内存耗尽：下次启动改用 Vulkan，避免重启后再涨一次。
+        // DX12 内存耗尽：标记下次启动回退，避免重启后再涨一次。
         if wgpu_out_of_memory(&location, message) && daozai::renderer::request_backend_fallback("图形内存耗尽") {
-            details.push_str("\n判断：Direct3D 12 内存耗尽，下次启动改用 Vulkan。\n");
+            details.push_str("\n判断：Direct3D 12 内存耗尽，已标记下次启动时切换渲染方式。\n");
         }
         // 主线程出错会让整个岛仔退出：记下原因后直接自动重启，不弹窗打断。后台线程出错不影响主界面，仍按原样提示。
         if std::thread::current().name() == Some("main") && relaunch_after_failure("程序异常") {
@@ -321,6 +327,20 @@ mod tests {
         assert!(!std::fs::read_to_string(&path).unwrap().contains("OpenGL"));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn restart_log_reflects_process_creation() {
+        let dir = directory("restart");
+        let log = dir.join("auto-restart.log");
+        let attempt = |started| restart_and_record(&dir, "程序异常", 10_000, std::time::Duration::from_secs(60), || started);
+        assert!(!attempt(false));
+        let failed = std::fs::read_to_string(&log).unwrap();
+        assert!(failed.contains("自动重启失败") && !failed.contains("已自动重启"));
+        assert!(attempt(true));
+        assert!(std::fs::read_to_string(&log).unwrap().lines().last().unwrap().contains("已自动重启"));
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! 天气页与天气设置：实况、逐日和逐小时预报、日照时段。
 mod hourly;
+use crate::settings_search_focus::{self, Target};
 use crate::app::{App, Cmd, Env, WEATHER_PAGE, WEATHER_H};
 use crate::paint::{self, Card, H};
 use crate::theme::{self, W};
@@ -1211,7 +1212,8 @@ impl App {
                     }).unwrap_or_else(||crate::tr!("优先使用 Windows 系统定位；未授权时按网络出口识别", "Uses Windows location first; falls back to network location when unauthorized.").into())),
                     Some(p)=>(p.label.clone(),p.region.clone()),
                 };
-                let (click,remove)=city_row(ui,position==current,position.is_some(),&title,&detail,cached.as_ref(),accent);
+                let draw = |ui: &mut egui::Ui| city_row(ui,position==current,position.is_some(),&title,&detail,cached.as_ref(),accent);
+                let (click,remove)=if position.is_none(){settings_search_focus::row(ui, Target::WeatherLocation, draw)}else{draw(ui)};
                 if click {chosen=Some(position.clone());}
                 if remove {removed=position.clone();}
             }

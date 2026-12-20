@@ -546,14 +546,20 @@ class VgnFalcon3Provider(_VerifiedReceiverProvider):
     kind = "mouse"
     receiver = 0x391D, 0x1A2A
     usage = 0xFFA0, 2
-    report_lengths = 33, 33, None
+    report_lengths = None, None, None
     report_proof = "vgn_falcon3_verified"
 
     def read_battery(self, device):
-        request = b"\xa0\x02\x25".ljust(33, b"\0")
+        caps = device.get_report_lengths()
+        size = caps["input"]
+        if size not in (33, 64) or caps["output"] != size:
+            return None
+        # 探索版的 64 字节报告用 A0 查询、A1 回应，旧版的收发均为 A0。
+        request = b"\xa0\x02\x25".ljust(size, b"\0")
+        header = b"\xa1\x02\x25" if size == 64 else request[:3]
 
         def decode(reply):
-            if len(reply) == 33 and reply[:3] == request[:3] and 1 <= reply[3] <= 100:
+            if len(reply) == size and reply[:3] == header and 1 <= reply[3] <= 100:
                 return reply[3], None
             return None
 

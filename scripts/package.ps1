@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild, [string]$Executable, [string]$NsisCompiler, [string]$OutputDirectory, [string]$HaloExecutable)
+﻿param([switch]$SkipBuild, [string]$Executable, [string]$NsisCompiler, [string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 Push-Location $projectRoot
@@ -16,17 +16,9 @@ try {
         # QuickJS 的 C 断言使用宽字符源文件名，MSVC 要单独去掉构建目录前缀。
         $originalCL = $env:CL
         $originalTestBuild = $env:DAOZAI_TEST_BUILD
-        $originalBundledHalo = $env:DAOZAI_BUNDLED_HALO
         $originalCpuProbe = $env:DAOZAI_BUNDLED_CPU_PROBE
         try {
             Remove-Item Env:DAOZAI_TEST_BUILD -ErrorAction SilentlyContinue
-            if (!$HaloExecutable) {
-                $haloOutput = Join-Path $targetDirectory 'halo-battery'
-                & (Join-Path $projectRoot 'vendor/halo-battery/build.ps1') -OutputDirectory $haloOutput | Out-Host
-                if ($LASTEXITCODE -ne 0) { throw '无线电量组件构建失败' }
-                $HaloExecutable = Join-Path $haloOutput 'dist/daozai-halo.exe'
-            }
-            $env:DAOZAI_BUNDLED_HALO = (Get-Item -LiteralPath $HaloExecutable).FullName
             $cpuProbeOutput = Join-Path $targetDirectory 'cpu-temperature-probe'
             & (Join-Path $projectRoot 'tools/cpu-temperature-probe/publish.ps1') -OutputDirectory $cpuProbeOutput | Out-Host
             $env:DAOZAI_BUNDLED_CPU_PROBE = (Get-Item -LiteralPath (Join-Path $cpuProbeOutput 'CpuTemperatureProbe.exe')).FullName
@@ -37,7 +29,6 @@ try {
         } finally {
             $env:CL = $originalCL
             $env:DAOZAI_TEST_BUILD = $originalTestBuild
-            $env:DAOZAI_BUNDLED_HALO = $originalBundledHalo
             $env:DAOZAI_BUNDLED_CPU_PROBE = $originalCpuProbe
         }
     }

@@ -5,7 +5,9 @@ $project = Split-Path $PSScriptRoot -Parent
 $testRoot = Join-Path $project ('target\update-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $oldLocal = $env:LOCALAPPDATA
+$oldRoaming = $env:APPDATA
 try {
+    $env:APPDATA = Join-Path $testRoot 'roaming'
     $env:LOCALAPPDATA = if ($EncryptedCache) { Join-Path $oldLocal ('DaozaiUpdateTest-' + [Guid]::NewGuid().ToString('N')) } else { Join-Path $testRoot 'local' }
     New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force | Out-Null
     if ($EncryptedCache -and -not ((Get-Item -LiteralPath $env:LOCALAPPDATA).Attributes -band [IO.FileAttributes]::Encrypted)) { throw '测试缓存目录必须启用 EFS 加密' }
@@ -27,13 +29,15 @@ try {
     $data = Join-Path $targetDir 'settings.json'
     Set-Content -LiteralPath $data -Value 'keep-user-data'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    foreach ($case in @('success','linked-profile','linked-install','inherited-shell','no-restart','bad-hash','bad-hash-no-restart','linked-work','wrong-version','traversal')) {
+    foreach ($case in @('fallback','outside','success','linked-profile','linked-install','inherited-shell','no-restart','bad-hash','bad-hash-no-restart','linked-work','wrong-version','traversal')) {
         $env:LOCALAPPDATA = if ($case -eq 'linked-profile') {$profileLink} else {$localDir}
         $target = if ($case -eq 'linked-install') { Join-Path $installLink 'daozai.exe' } else { Join-Path $targetDir 'daozai.exe' }
         Remove-Item -LiteralPath (Join-Path $targetDir 'started.txt') -ErrorAction SilentlyContinue
         Set-Content -LiteralPath $target -Value 'previous-program'
         $before = (Get-FileHash -LiteralPath $target).Hash
-        $work = Join-Path $env:LOCALAPPDATA ('Daozai\Updates\' + $case)
+        $base = if ($case -eq 'fallback') { $env:APPDATA } elseif ($case -eq 'outside') { $testRoot } else { $env:LOCALAPPDATA }
+        $work = Join-Path $base ('Daozai\Updates\' + $case)
+        if ($case -eq 'fallback') { $env:LOCALAPPDATA = $null }
         New-Item -ItemType Directory -Path $work -Force | Out-Null
         $archive = Join-Path $work 'update.zip'
         $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Create)
@@ -89,7 +93,7 @@ try {
             & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer -WorkPath $work -TargetExe $target -ParentProcessId 0 @modeArgs
             $code = $LASTEXITCODE
         }
-        if ($case -in @('success','linked-profile','linked-install','inherited-shell','no-restart')) {
+        if ($case -in @('fallback','success','linked-profile','linked-install','inherited-shell','no-restart')) {
             if ($code -ne 0) { throw "更新安装失败：$case（$code），$(Get-Content -LiteralPath (Join-Path $work 'error.txt') -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)" }
             if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $fixture).Hash) { throw '未替换为新版程序' }
             if ($case -eq 'no-restart') {
@@ -102,7 +106,7 @@ try {
         } else {
             if ($code -eq 0) { throw "未拒绝无效更新：$case" }
             $hasError = Test-Path -LiteralPath (Join-Path $work 'error.txt')
-            if ($hasError -ne ($case -ne 'linked-work')) { throw "更新错误记录不符合预期：$case" }
+            if ($hasError -ne ($case -notin @('linked-work','outside'))) { throw "更新错误记录不符合预期：$case" }
             if ($case -eq 'bad-hash-no-restart' -and (Test-Path -LiteralPath $archive)) { throw '自动更新失败时未清理下载包' }
             if ((Get-FileHash -LiteralPath $target).Hash -ne $before) { throw '无效更新修改了原程序' }
         }
@@ -111,4 +115,5 @@ try {
     }
 } finally {
     $env:LOCALAPPDATA = $oldLocal
+    $env:APPDATA = $oldRoaming
 }

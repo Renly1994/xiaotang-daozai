@@ -2,7 +2,6 @@ param([Parameter(Mandatory=$true)][string]$WorkPath, [Parameter(Mandatory=$true)
 $ErrorActionPreference = 'Stop'
 # 更新只使用当前 PowerShell 自带模块，避免继承其他终端版本的模块路径。
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
-$cacheAlias = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Daozai\Updates')).TrimEnd('\')
 $workRoot = [IO.Path]::GetFullPath($WorkPath).TrimEnd('\')
 $target = [IO.Path]::GetFullPath($TargetExe)
 $targetDir = Split-Path $target -Parent
@@ -58,10 +57,21 @@ public static class DaozaiUpdatePath {
     return [DaozaiUpdatePath]::Directory($path)
 }
 try {
-    if (-not $workRoot.StartsWith($cacheAlias + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '更新缓存目录无效。' }
+    $parent = [IO.Path]::GetDirectoryName($workRoot)
+    $cacheRoot = $null
+    foreach ($base in @($env:LOCALAPPDATA, $env:APPDATA)) {
+        try {
+            if (-not [IO.Path]::IsPathRooted($base)) { continue }
+            $alias = [IO.Path]::GetFullPath([IO.Path]::Combine($base, 'Daozai\Updates'))
+        } catch { continue }
+        if ([string]::Equals($parent, $alias, [StringComparison]::OrdinalIgnoreCase)) {
+            $cacheRoot = Join-Path (Resolve-UpdateRoot $base) 'Daozai\Updates'
+            break
+        }
+    }
+    if (-not $cacheRoot) { throw '更新缓存目录无效。' }
     # 仅解析系统配置根和当前程序所在目录；专用缓存内的目录与目标文件继续逐项检查。
-    $cacheRoot = Join-Path (Resolve-UpdateRoot $env:LOCALAPPDATA) 'Daozai\Updates'
-    $workRoot = Join-Path $cacheRoot $workRoot.Substring($cacheAlias.Length + 1)
+    $workRoot = Join-Path $cacheRoot ([IO.Path]::GetFileName($workRoot))
     Assert-PlainPath $workRoot
     $workChecked = $true
     $targetDir = Resolve-UpdateRoot $targetDir

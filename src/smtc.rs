@@ -493,7 +493,6 @@ struct KugouTimeline {
     stale_system: Option<(Option<u64>, Option<f64>, f64)>,
     position: Option<f64>,
     previous_track: Option<(f64, std::time::Instant)>,
-    accessible: Option<(std::time::Instant, Option<(f64,f64)>)>,
 }
 
 #[cfg(windows)]
@@ -502,7 +501,6 @@ impl KugouTimeline {
         if !self.track.as_ref().is_some_and(|(t,a)|t==title && a==artist) {
             self.track=Some((title.to_owned(),artist.to_owned()));
             self.stale_system=self.system;
-            self.accessible=None;
             self.previous_track=self.position.take().map(|pos|(pos,now));
         }
         self.system=Some((stamp,raw,duration));
@@ -606,16 +604,7 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
             clock.position=Some(position);
             clock.previous_track=None;
         } else {
-            let accessible=match clock.accessible {
-                Some((at,reading)) if now.saturating_duration_since(at)<Duration::from_secs(if reading.is_some(){1}else{5})=>reading,
-                _=>{
-                    let reading=player_seek::kugou_progress(duration,None);
-                    clock.accessible=Some((now,reading));
-                    reading
-                }
-            };
-            if let Some((_,total))=accessible {duration=total;}
-            let reading=accessible.map(|(pos,_)|pos).or_else(||netease_timeline::kugou_position(playing))
+            let reading=netease_timeline::kugou_position(playing)
                 .and_then(|pos|clock.fallback(pos,duration,now));
             position=reading.unwrap_or(0.0);
             has_position=reading.is_some();
@@ -755,19 +744,17 @@ pub fn seek(seconds:f64,source:&str)->bool {
         .and_then(|info|info.PlaybackStatus().ok()).is_some_and(|status|status!=windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     let accepted=(!(native || kugou) || enabled) && session.as_ref().and_then(|s|media_result(||s.TryChangePlaybackPositionAsync((target*10_000_000.0)as i64)))==Some(true);
     if kugou {
-        let arrived=|include_ui:bool| {
+        let arrived=|| {
             let start=std::time::Instant::now();
             loop {
                 let reported=timeline().filter(|(_,total)|*total>0.0 && (duration<=0.0 || (*total-duration).abs()<1.5));
                 let elapsed=start.elapsed().as_secs_f64();
                 if reported.is_some_and(|(pos,_)|seek_arrived(pos,target,elapsed)) {return true;}
-                if include_ui && player_seek::kugou_progress(duration,None).is_some_and(|(pos,_)|seek_arrived(pos,target,elapsed)) {return true;}
                 if start.elapsed()>=Duration::from_millis(650) {return false;}
                 std::thread::sleep(Duration::from_millis(100));
             }
         };
-        let outcome=if accepted && arrived(false) {Some("系统进度已确认")}
-            else if player_seek::kugou_progress(duration,Some(target)).is_some() && arrived(true) {Some("播放器滑块已确认")}
+        let outcome=if accepted && arrived() {Some("系统进度已确认")}
             else if kugou_control::seek(target) {Some("播放器本机接口已受理")}
             else {None};
         music_log::state("酷狗跳转",outcome.unwrap_or("播放器未确认跳转"));

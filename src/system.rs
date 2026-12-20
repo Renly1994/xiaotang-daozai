@@ -16,7 +16,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
+    GetActiveWindow, GetKeyState, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL, VK_NUMLOCK,
+    VK_SCROLL,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Notifications::Management::{
@@ -60,20 +61,28 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
         let mut previous_input=None;
         let mut sampled=crate::poll_clock::PollClock::default();
         let mut input_at=sampled;
+        let mut controls_at=sampled;
+        let mut meter=None;
         loop {
-            let identity=crate::input::State::identity();
-            let changed=identity.map(|state|(state.context,state.layout))!=current.input.map(|state|(state.context,state.layout));
-            if changed || crate::input::switch_recent() || input_at.ready(std::time::Duration::from_secs(1)){
-                current.input=crate::input::State::read();input_at=crate::poll_clock::PollClock::now();
+            if controls_at.ready(Duration::from_millis(100)) {
+                controls_at=crate::poll_clock::PollClock::now();
+                let identity=crate::input::State::identity();
+                let changed=identity.map(|state|(state.context,state.layout))!=current.input.map(|state|(state.context,state.layout));
+                if changed || crate::input::switch_recent() || input_at.ready(std::time::Duration::from_secs(1)){
+                    current.input=crate::input::State::read();input_at=crate::poll_clock::PollClock::now();
+                }
+                let activity = fullscreen(false);
+                if activity != last_fullscreen {
+                    last_fullscreen = activity;
+                    ctx.request_repaint();
+                }
             }
-            let activity = fullscreen(false);
-            if activity != last_fullscreen {
-                last_fullscreen = activity;
-                ctx.request_repaint();
+            if sampled.ready(Duration::from_millis(500)){
+                current.system.refresh_devices(&mut meter);
+                sampled=crate::poll_clock::PollClock::now();
             }
-            if sampled.ready(std::time::Duration::from_millis(500)){
-                current.system=Snapshot::read();sampled=crate::poll_clock::PollClock::now();
-            }
+            // 音量单独采样，复用默认端点，避免频繁查询网络、锁定键和音频设备。
+            current.system.sample_volume(&mut meter);
             #[cfg(feature="sdk-js")]
             {
                 current.plugin_input_state.update(previous_input,current.input,current.system.caps,current.system.num,current.system.scroll);
@@ -86,7 +95,7 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
                     Err(mpsc::TrySendError::Full(_))=>{},
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }).ok();
     rx
@@ -95,6 +104,14 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
 pub enum NetworkKind { Wifi, Ethernet, #[default] Other }
 impl Snapshot {
     pub fn read() -> Self {
+        let mut state=Self::default();
+        let mut meter=None;
+        state.refresh_devices(&mut meter);
+        state.sample_volume(&mut meter);
+        state
+    }
+
+    fn refresh_devices(&mut self, meter:&mut Option<IAudioEndpointVolume>) {
         unsafe {
             let device=audio_device().ok();
             let audio_endpoint=device.as_ref().and_then(|d|d.GetId().ok()).and_then(|id|{
@@ -102,12 +119,9 @@ impl Snapshot {
                 windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as _));
                 text
             });
-            let volume = device.and_then(|d|d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL,None).ok()).and_then(|a| {
-                Some((
-                    (a.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as u32,
-                    a.GetMute().ok()?.as_bool(),
-                ))
-            });
+            if meter.is_none() || audio_endpoint.is_none() || self.audio_endpoint!=audio_endpoint {
+                *meter=device.and_then(|d|d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL,None).ok());
+            }
             let profile=windows::Networking::Connectivity::NetworkInformation::GetInternetConnectionProfile().ok();
             let network=profile.as_ref().and_then(|p|p.GetNetworkConnectivityLevel().ok()).is_some_and(|v|v==windows::Networking::Connectivity::NetworkConnectivityLevel::InternetAccess);
             let network_kind=profile.as_ref().map(|p| {
@@ -118,9 +132,19 @@ impl Snapshot {
             // 采样线程没有窗口循环，先检查自己的消息队列，再读取三个锁定键的切换位。
             let _=PeekMessageW(&mut MSG::default(),None,WM_KEYFIRST,WM_KEYLAST,PM_NOREMOVE);
             let toggled=|key:windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY|GetKeyState(i32::from(key.0))&1!=0;
-            Self{volume,audio_endpoint,network,network_kind,caps:toggled(VK_CAPITAL),num:toggled(VK_NUMLOCK),scroll:toggled(VK_SCROLL)}
+            *self=Self{volume:None,audio_endpoint,network,network_kind,caps:toggled(VK_CAPITAL),num:toggled(VK_NUMLOCK),scroll:toggled(VK_SCROLL)};
         }
     }
+
+    fn sample_volume(&mut self, meter:&mut Option<IAudioEndpointVolume>) {
+        let Some(a)=meter else {return};
+        match unsafe {(a.GetMasterVolumeLevelScalar(),a.GetMute())} {
+            (Ok(level),Ok(mute))=>self.volume=Some(((level*100.0).round() as u32,mute.as_bool())),
+            // 失效端点留到下次设备采样时重建，避免每帧重试。
+            _=>*meter=None,
+        }
+    }
+
     pub fn changes(&self, old: &Self) -> Vec<(String, String)> {
         let mut out = vec![];
         if self.audio_endpoint == old.audio_endpoint && self.volume != old.volume {
@@ -579,6 +603,17 @@ pub fn browser_at_top(bounds:RECT,settings:&crate::model::Settings)->Option<bool
     }
 }
 
+pub(crate) fn is_meeting_window(hwnd:HWND)->bool {
+    unsafe {
+        let mut pid=0;
+        GetWindowThreadProcessId(hwnd,Some(&mut pid));
+        if pid==0 || pid==GetCurrentProcessId() {return false;}
+        let Some(path)=process_image_path(pid) else {return false;};
+        path.rsplit('\\').next().is_some_and(|name|name.eq_ignore_ascii_case("wemeetapp.exe"))
+            && visible_avoidance_rect(hwnd).is_some()
+    }
+}
+
 unsafe fn visible_avoidance_rect(hwnd:HWND)->Option<RECT> {
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool(){return None;}
     let mut cloaked=0u32;
@@ -991,7 +1026,32 @@ pub fn pick_files_for(title:&str,multiple:bool) -> Result<Vec<std::path::PathBuf
     pick_items_for(title,options)
 }
 
-#[cfg(feature = "sdk-js")]
+pub(crate) fn shortcut_target(path: &std::path::Path) -> std::result::Result<std::path::PathBuf,Box<dyn std::error::Error>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::{Interface, PCWSTR},
+        Win32::{
+            System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ},
+            UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH},
+        },
+    };
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut target = vec![0; 32768];
+    let mut arguments = [0; 2];
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?.Load(PCWSTR(path.as_ptr()), STGM_READ)?;
+        link.GetArguments(&mut arguments)?;
+        if arguments[0] != 0 {
+            return Err("请选择无启动参数的本机应用快捷方式".into());
+        }
+        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+    }
+    let end = target.iter().position(|&code| code == 0).filter(|&end| end > 0)
+        .ok_or_else(|| "快捷方式没有可用的本机目标")?;
+    Ok(String::from_utf16(&target[..end])?.into())
+}
+
 pub fn pick_plugin_app() -> Result<Option<std::path::PathBuf>> {
     use windows::Win32::UI::Shell::*;
     let title = crate::tr!("选择本机应用或快捷方式", "Choose a local app or shortcut");
@@ -1002,13 +1062,44 @@ pub fn pick_folder_for(title:&str) -> Result<Option<std::path::PathBuf>> {
     Ok(pick_items_for(title,FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)?.into_iter().next())
 }
 
+/// 解析系统文件/文件夹选择框的父窗口。
+/// 仅绑定当前进程内可见、未最小化的普通窗口（例如「岛仔设置」），避免切到别的应用再切回时
+/// 无主选择框被父窗口遮挡且界面假死；同时排除置顶浮层窗口（如主岛），避免选择框被强行置顶。
+unsafe fn dialog_owner_for(candidate: HWND, current_pid: u32) -> Option<HWND> {
+    if candidate.0.is_null() || !IsWindow(candidate).as_bool() {
+        return None;
+    }
+    let root = GetAncestor(candidate, GA_ROOTOWNER);
+    let owner = if !root.0.is_null() && IsWindow(root).as_bool() {
+        root
+    } else {
+        candidate
+    };
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(owner, Some(&mut pid));
+    if pid != current_pid || !IsWindowVisible(owner).as_bool() || IsIconic(owner).as_bool() {
+        return None;
+    }
+    let overlay_bits = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize;
+    if GetWindowLongPtrW(owner, GWL_EXSTYLE) & overlay_bits != 0 {
+        return None;
+    }
+    Some(owner)
+}
+
+unsafe fn dialog_owner_window() -> Option<HWND> {
+    let current_pid = GetCurrentProcessId();
+    dialog_owner_for(GetActiveWindow(), current_pid)
+        .or_else(|| dialog_owner_for(GetForegroundWindow(), current_pid))
+}
+
 fn pick_items_for(title:&str,options:windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS) -> Result<Vec<std::path::PathBuf>> {
     unsafe {
         use windows::Win32::UI::Shell::*;
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
         dialog.SetOptions(FOS_FORCEFILESYSTEM | options)?;
         dialog.SetTitle(&HSTRING::from(title))?;
-        if let Err(e) = dialog.Show(None) {
+        if let Err(e) = dialog.Show(dialog_owner_window().unwrap_or_default()) {
             if e.code().0 as u32 == 0x800704c7 {
                 return Ok(vec![]);
             }
@@ -1322,6 +1413,76 @@ mod tests {
             if initialized {
                 OleUninitialize();
             }
+        }
+    }
+
+    #[test]
+    fn dialog_owner_binds_normal_process_window_and_skips_overlays_or_hidden_windows() {
+        unsafe {
+            let pid = GetCurrentProcessId();
+            let normal = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_OVERLAPPEDWINDOW,
+                -10000,
+                -10000,
+                320,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let popup = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                -10000,
+                -10000,
+                160,
+                120,
+                normal,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let overlay = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                -10000,
+                -10000,
+                200,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(dialog_owner_for(HWND::default(), pid), None);
+            assert_eq!(dialog_owner_for(normal, pid), None, "隐藏窗口不应作为文件框父窗口");
+
+            let _ = ShowWindow(normal, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
+
+            assert_eq!(dialog_owner_for(normal, pid), Some(normal));
+            assert_eq!(dialog_owner_for(popup, pid), Some(normal), "弹窗应解析到所属普通主窗口");
+            assert_eq!(dialog_owner_for(normal, pid ^ 1), None, "非本进程窗口不应作为父窗口");
+            assert_eq!(dialog_owner_for(overlay, pid), None, "置顶浮层窗口不应作为文件框父窗口");
+
+            let _ = ShowWindow(normal, SW_SHOWMINNOACTIVE);
+            assert_eq!(dialog_owner_for(normal, pid), None, "最小化窗口不应作为文件框父窗口");
+
+            let _ = DestroyWindow(overlay);
+            let _ = DestroyWindow(normal);
         }
     }
 }

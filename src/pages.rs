@@ -101,8 +101,14 @@ impl App {
     // ================= 音乐 =================
     pub(crate) fn page_music(&mut self, c: &Card, _env: &Env, cmds: &mut Vec<Cmd>) {
         let np=self.media.clone();
-        let has=!np.title.is_empty();
-        let with_lyrics=has && self.show_lyrics;
+        if np.title.is_empty() {
+            if self.music_launcher.draw(c,&self.settings,cmds) {
+                self.open_page_settings(crate::app::MUSIC_PAGE);
+                self.music_picker.show(c.ui.ctx());
+            }
+            return;
+        }
+        let with_lyrics=self.show_lyrics;
         let glassy=self.glassy();
         let glass_gpu=c.live && self.glass_controls_ready();
         let ctx=c.ui.ctx().clone();
@@ -114,34 +120,27 @@ impl App {
             let (uw,vh)=if w>h {(h as f32/w as f32,1.0)}else{(1.0,w as f32/h as f32)};
             let uv=Rect::from_center_size(Pos2::new(0.5,0.5),egui::vec2(uw,vh));
             c.painter.add(egui::epaint::RectShape::filled(c.rect(44.0,art_y,art_size,art_size),10.0*c.s,Color32::WHITE).with_texture(texture.id(),uv));
-        } else if has {
+        } else {
             let (a,b)=cover_colors(&np.title);
             let cc=c.clipped(44.0,art_y,art_size,art_size);
             cc.vgrad(44.0,art_y,art_size,art_size,10.0,a,b);
             paint::note(&cc,44.0+art_size/2.0,art_y+art_size/2.0,art_size*0.39,Color32::from_white_alpha(235));
-        } else {
-            c.fill(44.0,13.0,62.0,62.0,13.0,Color32::from_rgb(25,25,27));
-            paint::note(c,75.0,44.0,26.0,Color32::from_rgb(110,110,114));
         }
-        if glassy && has {
+        if glassy {
             c.stroke(44.0,art_y,art_size,art_size,10.0,1.2,Color32::from_white_alpha(70));
         }
 
-        if !has {
-            c.text(121.0,47.0,crate::tr!("暂无音乐", "No music playing"),14.0,W::Bold,theme::WHITE,H::Left);
-        } else {
-            let text_x=if with_lyrics {99.0}else{121.0};
-            let text_width=if with_lyrics {123.0}else{220.0};
-            let title_size=if with_lyrics {12.0}else{14.0};
-            c.text(text_x,if with_lyrics {41.0}else{53.0},&c.fit(&np.title,title_size,W::Bold,text_width),title_size,W::Bold,theme::WHITE,H::Left);
-            c.text(text_x,if with_lyrics {57.0}else{67.0},&c.fit(&np.artist,size::BODY,W::Regular,text_width),size::BODY,W::Regular,theme::GRAY,H::Left);
-            if with_lyrics {self.draw_music_lyrics(c);}
-        }
+        let text_x=if with_lyrics {99.0}else{121.0};
+        let text_width=if with_lyrics {123.0}else{220.0};
+        let title_size=if with_lyrics {12.0}else{14.0};
+        c.text(text_x,if with_lyrics {41.0}else{53.0},&c.fit(&np.title,title_size,W::Bold,text_width),title_size,W::Bold,theme::WHITE,H::Left);
+        c.text(text_x,if with_lyrics {57.0}else{67.0},&c.fit(&np.artist,size::BODY,W::Regular,text_width),size::BODY,W::Regular,theme::GRAY,H::Left);
+        if with_lyrics {self.draw_music_lyrics(c);}
 
-        let tc=if has {theme::WHITE}else{Color32::from_rgb(78,78,82)};
+        let tc=theme::WHITE;
         let (bx,bw,by)=if with_lyrics {(44.0,176.0,82.0)}else{(96.0,221.0,92.6)};
         let bar=c.hit_drag(bx-4.0,by-7.0,bw+8.0,14.0,"m-seek");
-        let seek_position=if has && np.duration>0.0 && (bar.is_pointer_button_down_on() || bar.clicked() || bar.drag_stopped()) {
+        let seek_position=if np.duration>0.0 && (bar.is_pointer_button_down_on() || bar.clicked() || bar.drag_stopped()) {
             bar.interact_pointer_pos().or_else(||ctx.input(|i|i.pointer.interact_pos()))
                 .map(|pointer|((c.to_local(pointer).x-bx)/bw).clamp(0.0,1.0) as f64*np.duration)
         }else{None};
@@ -155,7 +154,7 @@ impl App {
         });
         let frac=if np.duration>0.0 {(position/np.duration).clamp(0.0,1.0) as f32}else{0.0};
         #[cfg(all(windows, feature = "sdk-material"))]
-        if has && np.duration>0.0 {
+        if np.duration>0.0 {
             let x=bx+bw*frac;
             if glass_gpu {
                 c.material_control(&bar,c.rect(x-14.0,by-10.0,28.0,20.0),10.0,ControlRole::Seek);
@@ -165,26 +164,25 @@ impl App {
         }
         let (time_y,time_size,right)=if with_lyrics {(100.0,10.0,220.0)}else{(97.0,15.0,375.0)};
         c.text(44.0,time_y,&mmss(position),time_size,W::Regular,tc,H::Left);
-        let remaining=if has && np.duration<=0.0{"--:--".into()}else{format!("-{}",mmss((np.duration-position).max(0.0)))};
+        let remaining=if np.duration<=0.0{"--:--".into()}else{format!("-{}",mmss((np.duration-position).max(0.0)))};
         c.text(right,time_y,&remaining,time_size,W::Regular,tc,H::Right);
         let (bh,_)=c.hover_t(&bar);
-        let bh=if has {bh}else{0.0};
         let th=lerp(3.5,5.0,bh);
-        if glassy && has {
+        if glassy {
             paint::glass_groove(c,bx,by-th/2.0,bw,th);
         } else {
-            c.fill(bx,by-th/2.0,bw,th,th/2.0,if has {Color32::from_gray(90)}else{theme::TRACK});
+            c.fill(bx,by-th/2.0,bw,th,th/2.0,Color32::from_gray(90));
         }
         if !glassy && self.effective_skin()==crate::model::Skin::Fluid {
             let head=bx+bw*frac;
             let hot=if bar.is_pointer_button_down_on(){1.0}else if np.playing{0.62}else{0.45};
-            if has && frac>0.0 {
+            if frac>0.0 {
                 c.fill(bx,by-th/2.0,bw*frac,th,th/2.0,self.fluid.tint_color(0.78));
                 paint::chase(c,bx,head,by,th,self.fluid.tint_color(0.30),hot);
             }
             if c.live {
                 let pos=c.pos(head,by)-self.fluid_origin;
-                self.fluid.set_seek((has && frac>0.0).then_some((pos.x,pos.y)),hot);
+                self.fluid.set_seek((frac>0.0).then_some((pos.x,pos.y)),hot);
             }
         }else{
         if frac>0.0 {c.fill(bx,by-th/2.0,(bw*frac).max(th),th,th/2.0,theme::WHITE);}
@@ -199,11 +197,11 @@ impl App {
         }
 
         let y=118.0;
-        let ic=if has {theme::WHITE}else{Color32::from_rgb(88,88,92)};
+        let ic=theme::WHITE;
         let btn=|x:f32,w:f32,id:&str,enabled:bool,#[cfg(all(windows, feature = "sdk-material"))] role:ControlRole| {
             let response=c.hit(x-w/2.0,y-12.0,w,24.0,id);
             let (hover,pressed)=c.hover_t(&response);
-            let lens_enabled=enabled || (glassy && has);
+            let lens_enabled=enabled || glassy;
             let radius=if glassy {11.5}else{12.5};
             #[cfg(all(windows, feature = "sdk-material"))]
             if lens_enabled && (!glassy || glass_gpu) {
@@ -212,27 +210,27 @@ impl App {
             let card=c.scaled(x,y,if glassy {self.glass_control_scale(&response,pressed)}else{1.0-0.1*pressed});
             if lens_enabled && glassy && !glass_gpu {
                 paint::glass_disc(&card,x,y,radius,0.16+hover*0.74);
-            } else if has && hover>0.01 {
+            } else if hover>0.01 {
                 let from=glass_gpu.then(||paint::chrome_mark(c));
                 c.faded(hover).circle(x,y,radius,Color32::from_white_alpha(if glass_gpu {14}else{20}));
                 if let Some(from)=from {paint::chrome_since(c,from);}
             }
             (response,card)
         };
-        let (lyrics_button,lyrics_card)=btn(74.0,26.0,"m-lyr",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Lyric);
-        lyrics_card.text(74.0,y+5.0,crate::tr!("词", "Lyrics"),14.0,W::Semibold,if !has {ic}else if self.show_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
-        let (previous,previous_card)=btn(162.0,30.0,"m-prev",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Prev);
+        let (lyrics_button,lyrics_card)=btn(74.0,26.0,"m-lyr",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Lyric);
+        lyrics_card.text(74.0,y+5.0,crate::tr!("词", "Lyrics"),14.0,W::Semibold,if self.show_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
+        let (previous,previous_card)=btn(162.0,30.0,"m-prev",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Prev);
         paint::skip(&previous_card,162.0,y,-1.0,ic);
-        let (play,play_card)=btn(210.5,30.0,"m-play",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Play);
+        let (play,play_card)=btn(210.5,30.0,"m-play",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Play);
         paint::play_pause(&play_card,211.0,y,if glassy {12.5}else{15.0},playing_t,ic);
-        let (next,next_card)=btn(258.0,30.0,"m-next",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Next);
+        let (next,next_card)=btn(258.0,30.0,"m-next",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Next);
         paint::skip(&next_card,258.0,y,1.0,ic);
-        let (volume_button,volume_card)=btn(367.0,26.0,"m-volume",has&&self.music_volume_ui.is_some(),#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Volume);
+        let (volume_button,volume_card)=btn(367.0,26.0,"m-volume",self.music_volume_ui.is_some(),#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Volume);
         let (volume,muted)=self.music_volume_ui.unwrap_or((0,false));
         paint::speaker(&volume_card,367.0,y,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
         let hint=if self.music_volume_ui.is_some(){crate::tr!("音乐应用音量 {volume}%{mute} · 点击展开 · 滚轮调节", "Music volume {volume}%{mute} · Click for controls · Scroll to adjust"; mute=if muted{crate::tr!("（已静音）", " (muted)")}else{""})}else{crate::tr!("暂无可调节的音乐音频会话", "No music session to adjust").into()};
         let volume_button=volume_button.on_hover_text(hint);
-        if c.live && has && self.music_volume_ui.is_some() {
+        if c.live && self.music_volume_ui.is_some() {
             if volume_button.clicked(){self.music_volume_open=!self.music_volume_open;}
             if volume_button.hovered(){
                     let delta=c.ui.ctx().input(|i|i.raw_scroll_delta.y);
@@ -241,21 +239,16 @@ impl App {
                     }
             }
         }
-        if has {
-            if previous.clicked() {self.music_restart_at=Some(self.t);self.music_seek_ui=None;cmds.push(Cmd::Media(Transport::Prev));}
-            if play.clicked() {cmds.push(Cmd::Media(Transport::Toggle));}
-            if next.clicked() {self.music_restart_at=Some(self.t);self.music_seek_ui=None;cmds.push(Cmd::Media(Transport::Next));}
-        }
+        if previous.clicked() {self.music_restart_at=Some(self.t);self.music_seek_ui=None;cmds.push(Cmd::Media(Transport::Prev));}
+        if play.clicked() {cmds.push(Cmd::Media(Transport::Toggle));}
+        if next.clicked() {self.music_restart_at=Some(self.t);self.music_seek_ui=None;cmds.push(Cmd::Media(Transport::Next));}
         if lyrics_button.on_hover_text(if self.show_lyrics {crate::tr!("隐藏歌词", "Hide lyrics")}else{crate::tr!("显示歌词", "Show lyrics")}).clicked() {
-            if !has {self.say(crate::tr!("先放一首歌吧", "Play a song first"));}
-            else {
-                self.show_lyrics=!self.show_lyrics;
-                self.settings.lyrics_enabled=self.show_lyrics;
-                self.settings.save();
-            }
+            self.show_lyrics=!self.show_lyrics;
+            self.settings.lyrics_enabled=self.show_lyrics;
+            self.settings.save();
         }
         // 岛上歌词是横向的，只在顶部停靠时提供。
-        if has && !self.side() {
+        if !self.side() {
             let on=self.settings.island_lyrics;
             let (button,button_card)=paint::material_capsule(c,279.0,108.0,68.0,20.0,"m-island-lyrics",
                 if on {Color32::from_gray(39)}else{Color32::from_gray(22)},Color32::from_gray(47),

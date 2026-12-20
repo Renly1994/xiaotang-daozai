@@ -200,11 +200,23 @@ class FeedbackReceiversTests(unittest.TestCase):
                 opened.assert_called_once_with(b"receiver", read_only=True)
                 self.assertEqual(device.writes, [])
 
+    def test_falcon3_rejects_wrong_report_id_length_or_command(self):
+        provider = readers.VgnFalcon3Provider
+        for prefix, size in (("A0 02 25 63", 64), ("A1 02 25 63", 33),
+                             ("A1 02 B4 63", 64), ("A1 02 25 65", 64)):
+            dev = FakeDevice((64, 64, 0), [report(prefix, size)])
+            self.assertEqual(self.poll(provider, dev, row(provider)), [])
+        for caps in ((33, 64, 0), (64, 33, 0), (65, 65, 0)):
+            dev = FakeDevice(caps)
+            self.assertEqual(self.poll(provider, dev, row(provider)), [])
+            self.assertEqual(dev.writes, [])
+
     def test_new_receiver_protocols_require_matching_collection_and_reply(self):
         cases = [
             (readers.EweadnS9Pro103dProvider, (0, 0, 64), "feature", "03 22 50 00 02 4F 81",
              "03 50 00 0B 02 01 49", 64, 73, False),
             (readers.VgnFalcon3Provider, (33, 33, 0), "output", "A0 02 25", "A0 02 25 3D", 33, 61, None),
+            (readers.VgnFalcon3Provider, (64, 64, 0), "output", "A0 02 25", "A1 02 25 63", 64, 99, None),
             (readers.HecateG5MaxProvider, (16, 8, 0), "output", "D0 35 BB 01 00",
              "D0 35 BB 04 00 01 46 01", 16, 70, True),
             (readers.DarkrimShadowProvider, (65, 65, 0), "output", "00 FE 00 10 00 02 00 00 03 00 09 01 00 E2 3C",

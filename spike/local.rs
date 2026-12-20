@@ -60,6 +60,9 @@ mod source_read;
 #[cfg(windows)]
 #[path = "source_write.rs"]
 mod source_write;
+#[path = "wireless.rs"]
+mod wireless_output;
+pub(crate) use wireless_output::PluginWirelessDevice;
 #[path = "script_settings.rs"]
 mod script_settings;
 #[path = "settings_info.rs"]
@@ -69,6 +72,9 @@ mod package_data;
 #[cfg(windows)]
 #[path = "plugin_storage_backup.rs"]
 mod storage_backup;
+#[cfg(windows)]
+#[path = "wireless_match.rs"]
+mod wireless_match;
 #[path = "local_ui.rs"]
 mod ui;
 pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, sidebar_plugin_tag, SettingsNavigation};
@@ -254,6 +260,34 @@ struct MailViewEntry {
     start_date_setting: Option<String>,
     aliases_setting: Option<String>,
 }
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MusicBarSpectrumEntry {
+    style: Option<String>,
+    color: Option<String>,
+    bars: Option<u8>,
+    custom_color: Option<String>,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MusicBarControlsEntry {
+    mode: Option<String>,
+    visibility: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MusicBarEntry {
+    version: u32,
+    #[serde(default)]
+    spectrum: MusicBarSpectrumEntry,
+    #[serde(default)]
+    controls: MusicBarControlsEntry,
+    spectrum_style_setting: Option<String>,
+    spectrum_color_setting: Option<String>,
+    bar_count_setting: Option<String>,
+    quick_controls_setting: Option<String>,
+    controls_visibility_setting: Option<String>,
+}
 
 #[cfg(windows)]
 fn loopback_secret(plugin: &str, bearer: bool) -> std::io::Result<Option<String>> {
@@ -396,6 +430,7 @@ impl Record {
                 && (package.canvas_images.is_empty()
                     || manifest.supports_canvas_images() && canvas_images::valid_snapshot(&package.canvas_images))
                 && package.validate_mail_view().is_ok()
+                && package.validate_music_bar().is_ok()
                 && package.validate_page_shortcut_colors().is_ok()
                 && package.validate_appearance().is_ok()
                 && package.valid_font_assets()
@@ -456,6 +491,8 @@ struct Output {
     #[serde(default)]
     quota: Option<PluginQuota>,
     #[serde(default)]
+    wireless: Option<Vec<PluginWirelessDevice>>,
+    #[serde(default)]
     status: Option<PluginStatus>,
     #[serde(default)]
     canvas: Option<Value>,
@@ -479,6 +516,9 @@ struct Output {
     #[cfg(windows)]
     #[serde(rename = "launchApp")]
     launch_app: Option<String>,
+    #[cfg(windows)]
+    #[serde(default, rename = "removeLocalApps")]
+    remove_local_apps: Vec<String>,
 }
 
 #[cfg(windows)]
@@ -584,6 +624,10 @@ impl Manifest {
         self.runtime == "assets" && self.has_capability("mail.view")
     }
 
+    fn is_music_bar(&self) -> bool {
+        self.runtime == "assets" && self.has_capability("music.bar")
+    }
+
     fn is_page_shortcuts(&self) -> bool {
         self.runtime == "assets" && self.capabilities.as_slice() == ["navigation.shortcuts"]
     }
@@ -669,7 +713,7 @@ impl Manifest {
     fn source_limit(&self) -> u64 {
         if self.is_material() {
             MATERIAL_SOURCE_LIMIT
-        } else if self.is_mail_view() {
+        } else if self.is_mail_view() || self.is_music_bar() {
             4096
         } else if self.is_page_shortcuts() {
             PAGE_SHORTCUT_SOURCE_LIMIT
@@ -724,6 +768,10 @@ impl Manifest {
             || christmas && (!cfg!(windows) || m.owner != "status" || !m.permissions.is_empty())
         {
             return Err(fail("圣诞桌面能力仅适用于 Windows 上的官方圣诞桌面插件"));
+        }
+        if m.has_capability("wireless.devices") && (m.permissions.len() != 1
+            || !matches!(m.permissions.get(SOURCE_PERMISSION).and_then(Value::as_str), Some("file" | "loopback"))) {
+            return Err(fail("无线设备来源需要用户授权的 file 或 loopback 只读数据源"));
         }
         if m.navigation_icon.is_some() && (m.owner != "status" || !m.has_capability("status.page")) {
             return Err(fail("navigationIcon 只适用于声明了 status.page 的独立功能插件"));
@@ -848,6 +896,12 @@ impl Manifest {
                 || !m.permissions.is_empty() || m.material.is_some()
             {
                 return Err(fail("邮箱视图只支持无权限的 mail-view.json 资源入口"));
+            }
+        } else if m.is_music_bar() {
+            if m.entry != "music-bar.json" || m.refresh_seconds != default_refresh()
+                || !m.permissions.is_empty() || m.material.is_some()
+            {
+                return Err(fail("音乐歌词条插件只支持无权限的 music-bar.json 资源入口"));
             }
         } else if m.runtime == "assets" {
             if !m.is_page_shortcuts()
@@ -1062,6 +1116,7 @@ impl Package {
             settings_info: OnceLock::new(),
         };
         package.validate_mail_view()?;
+        package.validate_music_bar()?;
         package.validate_page_shortcut_colors()?;
         if package.manifest.appearance_kind() != Some(appearance_assets::Kind::PetBody) {
             package.validate_appearance()?;
@@ -1176,6 +1231,112 @@ impl Package {
             }
         }
         Ok(view)
+    }
+
+    fn validate_music_bar(&self) -> Result<()> {
+        if self.manifest.is_music_bar() {
+            self.music_bar(&Values::new())?;
+        }
+        Ok(())
+    }
+
+    fn music_bar(&self, values: &Values) -> Result<crate::music_bar::MusicBarConfig> {
+        use crate::music_bar::{
+            ControlsVisibility, MusicBarConfig, QuickControls, SpectrumColor, SpectrumStyle,
+            parse_hex_rgb,
+        };
+        let entry: MusicBarEntry = serde_json::from_str(&self.source)
+            .map_err(|_| fail("无效的音乐歌词条入口"))?;
+        if entry.version != 1 {
+            return Err(fail("不支持的音乐歌词条版本"));
+        }
+        let custom_rgb = match entry.spectrum.custom_color.as_deref() {
+            Some(hex) => Some(parse_hex_rgb(hex).ok_or_else(|| fail("自定义频谱颜色须为 #RRGGBB"))?),
+            None => None,
+        };
+        let mut style = match entry.spectrum.style.as_deref() {
+            Some(s) => SpectrumStyle::parse(s).ok_or_else(|| fail("不支持的频谱样式"))?,
+            None => SpectrumStyle::Bars,
+        };
+        let parse_color = |raw: &str, rgb: Option<[u8; 3]>| -> Result<SpectrumColor> {
+            match raw {
+                "theme" => Ok(SpectrumColor::Theme),
+                "accent" => Ok(SpectrumColor::Accent),
+                "artwork" => Ok(SpectrumColor::Artwork),
+                "custom" => rgb
+                    .map(SpectrumColor::Custom)
+                    .ok_or_else(|| fail("使用 custom 颜色时须提供 customColor")),
+                _ => Err(fail("不支持的频谱颜色模式")),
+            }
+        };
+        let mut color = match entry.spectrum.color.as_deref() {
+            Some(c) => parse_color(c, custom_rgb)?,
+            None => SpectrumColor::Theme,
+        };
+        let mut bars = entry.spectrum.bars.unwrap_or(5);
+        if !(5..=9).contains(&bars) {
+            return Err(fail("频谱密度须在 5 至 9 之间"));
+        }
+        let mut controls = match entry.controls.mode.as_deref() {
+            Some(m) => QuickControls::parse(m).ok_or_else(|| fail("不支持的快捷控制模式"))?,
+            None => QuickControls::PrevPlayNext,
+        };
+        let mut visibility = match entry.controls.visibility.as_deref() {
+            Some(v) => ControlsVisibility::parse(v).ok_or_else(|| fail("不支持的控制栏显示时机"))?,
+            None => ControlsVisibility::Always,
+        };
+
+        let mut used_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut bind = |slot: Option<&str>, expected_kind: &str| -> Result<Option<(&Field, String)>> {
+            let Some(key) = slot else { return Ok(None); };
+            if !used_keys.insert(key.to_owned()) {
+                return Err(fail("音乐歌词条不能重复绑定同一个设置键"));
+            }
+            let Some(field) = self.manifest.settings.iter().find(|f| f.key == key && f.kind == expected_kind) else {
+                return Err(fail("音乐歌词条引用了不存在或类型不符的设置"));
+            };
+            let value = values.get(key).unwrap_or(&field.default);
+            if !valid_field(field, value) {
+                return Err(fail("音乐歌词条设置值无效"));
+            }
+            Ok(Some((field, value.clone())))
+        };
+
+        if let Some((field, value)) = bind(entry.spectrum_style_setting.as_deref(), "choice")? {
+            if !field.choices.as_ref().is_some_and(|list| list.iter().all(|c| SpectrumStyle::parse(&c.value).is_some())) {
+                return Err(fail("频谱样式设置包含无效选项"));
+            }
+            style = SpectrumStyle::parse(&value).ok_or_else(|| fail("频谱样式设置值无效"))?;
+        }
+        if let Some((field, value)) = bind(entry.spectrum_color_setting.as_deref(), "choice")? {
+            if !field.choices.as_ref().is_some_and(|list| list.iter().all(|c| parse_color(&c.value, custom_rgb).is_ok())) {
+                return Err(fail("频谱颜色设置包含无效选项或缺少 customColor"));
+            }
+            color = parse_color(&value, custom_rgb)?;
+        }
+        if let Some((field, value)) = bind(entry.bar_count_setting.as_deref(), "number")? {
+            let min = field.min.unwrap_or(0.0);
+            let max = field.max.unwrap_or(0.0);
+            if min < 5.0 || max > 9.0 {
+                return Err(fail("频谱密度设置范围须在 5 至 9 之间"));
+            }
+            let parsed = value.trim().parse::<f32>().map_err(|_| fail("频谱密度设置值无效"))?;
+            bars = parsed.round().clamp(5.0, 9.0) as u8;
+        }
+        if let Some((field, value)) = bind(entry.quick_controls_setting.as_deref(), "choice")? {
+            if !field.choices.as_ref().is_some_and(|list| list.iter().all(|c| QuickControls::parse(&c.value).is_some())) {
+                return Err(fail("快捷控制设置包含无效选项"));
+            }
+            controls = QuickControls::parse(&value).ok_or_else(|| fail("快捷控制设置值无效"))?;
+        }
+        if let Some((field, value)) = bind(entry.controls_visibility_setting.as_deref(), "choice")? {
+            if !field.choices.as_ref().is_some_and(|list| list.iter().all(|c| ControlsVisibility::parse(&c.value).is_some())) {
+                return Err(fail("控制栏显示时机设置包含无效选项"));
+            }
+            visibility = ControlsVisibility::parse(&value).ok_or_else(|| fail("控制栏显示时机设置值无效"))?;
+        }
+
+        Ok(MusicBarConfig { style, color, bars, controls, visibility })
     }
 
     fn validate_page_shortcut_colors(&self) -> Result<()> {
@@ -1296,13 +1457,24 @@ impl Package {
         if self.manifest.has_capability("quota.source") {
             input["quota_max_windows"] = json!(crate::quota_plugin::MAX_WINDOWS);
         }
+        if self.manifest.has_capability("status.canvas") && self.manifest.has_capability("action") {
+            input["supportsCanvasReorder"] = Value::Bool(true);
+        }
         let launch_apps = launch_apps.filter(|_| self.manifest.has_capability("apps.launch"));
         if self.manifest.has_capability("apps.launch") {
             input["localApps"] = Value::Array(launch_apps.into_iter().flatten()
                 .map(|(id, grant)| json!({"id":id, "name":grant.name, "image":format!("app:{id}")})).collect());
+            #[cfg(windows)]
+            {
+                input["localAppsLimit"] = json!(plugin_apps::MAX_LAUNCH_APPS);
+                input["supportsAppDrop"] = Value::Bool(true);
+                input["supportsAppRemoval"] = Value::Bool(true);
+            }
         }
         #[cfg(windows)]
         let can_request_host_launch = call.can_request_host_launch();
+        #[cfg(windows)]
+        let can_remove_local_apps = can_request_host_launch || matches!(&call, Call::Refresh);
         let now = match mock.and_then(|mock| mock.now) {
             Some(millis) => chrono::DateTime::from_timestamp_millis(millis)
                 .ok_or_else(|| fail("模拟输入 now 超出 Unix 毫秒时间戳的范围"))?,
@@ -1388,6 +1560,15 @@ impl Package {
         }) {
             return Err(fail("启动本机应用需要用户点击及已授权的应用 ID"));
         }
+        #[cfg(windows)]
+        if !output.remove_local_apps.is_empty() && (!can_remove_local_apps
+            || output.remove_local_apps.len() > plugin_apps::MAX_LAUNCH_APPS
+            || !launch_apps.is_some_and(|apps| output.remove_local_apps.iter().all(|id| apps.contains_key(id)))
+            || output.launch_app.is_some() || output.open_codex_task.is_some()
+            || output.request.is_some() || output.https_post.is_some())
+        {
+            return Err(fail("只能移除当前插件已授权的本机应用，且不能同时执行启动或提交"));
+        }
         let surfaces = self.manifest.surfaces();
         let has = |surface| surfaces.contains(&surface);
         if self.manifest.legacy_calendar_card() {
@@ -1445,6 +1626,12 @@ impl Package {
                 return Err(fail("额度来源需要返回格式有效的 quota 或 null"));
             }
         }
+        if let Some(devices) = &output.wireless {
+            if !has(Surface::WirelessDevices) {
+                return Err(fail("此插件未声明 wireless.devices 能力"));
+            }
+            wireless_output::validate(devices, now).map_err(fail)?;
+        }
         if let Some(notice) = &mut output.notice {
             if !self.manifest.has_capability("notice") {
                 return Err(fail("插件提醒需要声明 notice 能力"));
@@ -1462,6 +1649,7 @@ impl Package {
             output.status = None;
             output.quota = None;
             output.pinned = None;
+            output.wireless = None;
         }
         if has(Surface::TasksCard) {
             // 只有卡片一种输出时必须有字；同时有其他输出时，空字表示这次不显示卡片。
@@ -1584,6 +1772,8 @@ pub struct LocalPlugins {
     #[cfg(windows)]
     wireless: crate::bt::compat::Store,
     #[cfg(windows)]
+    smart_match: wireless_match::Session,
+    #[cfg(windows)]
     market_catalog: Option<std::sync::Arc<market::Catalog>>,
     #[cfg(windows)]
     official_market: market_state::OfficialMarket,
@@ -1609,6 +1799,7 @@ pub struct LocalPlugins {
     quota: BTreeMap<String, PluginQuota>,
     quota_accounts: Vec<plugin_quota_read::Share>,
     quota_shares_updated: Option<(Instant, bool)>,
+    wireless_outputs: BTreeMap<String, Vec<PluginWirelessDevice>>,
     status: BTreeMap<String, std::result::Result<(u64, PluginStatus), StatusHealth>>,
     interactions: InteractionState,
     keyboard_jump: Option<(String, String)>,
@@ -1645,6 +1836,8 @@ impl LocalPlugins {
             #[cfg(windows)]
             wireless: Default::default(),
             #[cfg(windows)]
+            smart_match: Default::default(),
+            #[cfg(windows)]
             market_catalog: None,
             #[cfg(windows)]
             official_market: Default::default(),
@@ -1671,6 +1864,7 @@ impl LocalPlugins {
             quota: BTreeMap::new(),
             quota_accounts: Vec::new(),
             quota_shares_updated: None,
+            wireless_outputs: BTreeMap::new(),
             status: BTreeMap::new(),
             interactions: InteractionState::default(),
             keyboard_jump: None,
@@ -1770,6 +1964,12 @@ impl LocalPlugins {
         {
             return Err(fail("只能启用一个邮箱视图，请先停用当前使用的插件"));
         }
+        if r.enabled && r.package.as_ref().is_some_and(|p| p.manifest.is_music_bar())
+            && self.records.iter().any(|(other, record)| other != id && record.enabled
+                && record.package.as_ref().is_some_and(|p| p.manifest.is_music_bar()))
+        {
+            return Err(fail("只能启用一个音乐歌词条插件，请先停用当前使用的插件"));
+        }
         let shortcuts_changed = r.is_page_shortcuts()
             || self.records.get(id).is_some_and(Record::is_page_shortcuts);
         if r.enabled
@@ -1852,6 +2052,12 @@ impl LocalPlugins {
         values.insert("desktop-snow".into(), desktop.to_string());
         values.insert("island-snow".into(), island.to_string());
         self.save(CHRISTMAS_PLUGIN, values)
+    }
+
+    pub(crate) fn active_music_bar(&self) -> Option<(&str, crate::music_bar::MusicBarConfig)> {
+        let (id, record) = self.records.iter().find(|(_, record)| record.enabled && !record.market_revoked
+            && record.package.as_ref().is_some_and(|package| package.manifest.is_music_bar()))?;
+        Some((id.as_str(), record.package.as_ref()?.music_bar(&record.values).ok()?))
     }
 
     pub(crate) fn active_page_shortcut_colors(&self) -> Option<&BTreeMap<String, [u8; 3]>> {
@@ -1980,6 +2186,7 @@ impl LocalPlugins {
         self.cards.remove(id);
         self.markers.remove(id);
         self.quota.remove(id);
+        self.wireless_outputs.remove(id);
         self.status.remove(id);
         self.interactions.forget(id);
         self.pinned.set_output(id, None);
@@ -2134,16 +2341,8 @@ impl LocalPlugins {
             }
             values
         };
-        if !r
-            .package
-            .as_ref()
-            .unwrap()
-            .manifest
-            .settings
-            .iter()
-            .all(|f| v.get(&f.key).is_some_and(|s| valid_field(f, s)))
-        {
-            return Err(fail("请检查设置格式和取值范围"));
+        if let Some((field, reason)) = script_settings::invalid_setting(&r.package.as_ref().unwrap().manifest.settings, &v) {
+            return Err(fail(&format!("「{}」{reason}", field.label)));
         }
         #[cfg(windows)]
         let keep_sources = matches!(r.source_grant(), Some(SourceGrant::HttpsSources { .. }))
@@ -2366,6 +2565,7 @@ impl LocalPlugins {
                 self.quota.clear();
                 self.live.retain(|surface| *surface != Surface::Quota);
             }
+            "wireless" => self.wireless_outputs.clear(),
             "status" => self.status.clear(),
             _ => {}
         }
@@ -2392,6 +2592,20 @@ impl LocalPlugins {
     #[cfg(test)]
     fn tick(&mut self, tasks_on: bool, calendar_on: bool, today: &str) {
         self.tick_features(tasks_on, calendar_on, false, today);
+    }
+
+    /// 跟随无线设备模块开关，授权仍由用户单独授予。
+    pub(crate) fn set_wireless_enabled(&mut self, enabled: bool) {
+        let was_on=self.live.contains(&Surface::WirelessDevices);
+        if was_on && !enabled {
+            self.pause_owner("wireless");
+            self.live.retain(|surface| *surface!=Surface::WirelessDevices);
+        } else if enabled && !was_on {
+            self.live.push(Surface::WirelessDevices);
+            let records=&self.records;
+            self.next.retain(|id,_| !records.get(id).and_then(|record|record.package.as_ref())
+                .is_some_and(|package|package.manifest.has_surface(Surface::WirelessDevices)));
+        }
     }
 
     #[cfg(test)]
@@ -2514,7 +2728,12 @@ impl LocalPlugins {
                     if let Some(staged) = staged {
                         crate::model::replace_file(&staged.0, &self.path(&id))
                             .map_err(|e| e.to_string())?;
-                        self.records.get_mut(&id).unwrap().storage = std::mem::take(&mut output.storage);
+                        let record = self.records.get_mut(&id).unwrap();
+                        record.storage = std::mem::take(&mut output.storage);
+                        #[cfg(windows)]
+                        for app in &output.remove_local_apps {
+                            record.launch_apps.remove(app);
+                        }
                     }
                     Ok(Some(output))
                 });
@@ -2528,7 +2747,7 @@ impl LocalPlugins {
                 Ok(Some(ref output)) if preserve_status && output.status.as_ref().is_none_or(|status| {
                     status.state == crate::plugin_status::StatusState::Offline
                 }) => {}
-                Ok(Some(Output { card, marker, quota, status, notice, next_refresh_at, pinned, goto, form_reads, .. })) => {
+                Ok(Some(Output { card, marker, quota, wireless, status, notice, next_refresh_at, pinned, goto, form_reads, .. })) => {
                     if let Some((event, page)) = job.keyboard_event.zip(goto) {
                         self.keyboard_jump = Some((event, page));
                     }
@@ -2572,6 +2791,10 @@ impl LocalPlugins {
                         // 模块关着时这一位置的结果直接丢掉，重新打开时会补算。
                         let shown = surface == Surface::StatusPage || live.contains(&surface);
                         match surface {
+                            Surface::WirelessDevices => match &wireless {
+                                Some(devices) if shown => { self.wireless_outputs.insert(id.clone(),devices.clone()); }
+                                _ => { self.wireless_outputs.remove(&id); }
+                            },
                             Surface::IslandPinned => self.pinned.set_output(&id, pinned.as_ref()),
                             Surface::StatusPage => match &status {
                                 Some(status) => {
@@ -2610,6 +2833,7 @@ impl LocalPlugins {
                 _ if stale_view => {}
                 Ok(None) if preserve_status => {}
                 Ok(None) => {
+                    self.wireless_outputs.remove(&id);
                     self.errors.remove(&id);
                     if !job.background_refresh { self.interactions.forms.remove(&id); }
                     self.pinned.set_output(&id, None);
@@ -2630,6 +2854,7 @@ impl LocalPlugins {
                     self.cards.remove(&id);
                     self.markers.remove(&id);
                     self.quota.remove(&id);
+                    self.wireless_outputs.remove(&id);
                     self.status.remove(&id);
                     if !job.background_refresh { self.interactions.forms.remove(&id); }
                     self.pinned.set_output(&id, None);
@@ -2654,6 +2879,8 @@ impl LocalPlugins {
                     && r.enabled
                     && r.package.as_ref().is_some_and(|pkg| {
                         r.owner_on(tasks_on, calendar_on, quota_on)
+                            && (!pkg.manifest.has_surface(Surface::WirelessDevices)
+                                || self.live.contains(&Surface::WirelessDevices))
                             && (settings_due || self.interactions.has_call(id) || self.next.get(*id).is_none_or(|next| {
                                 pkg.manifest.has_capability("timer")
                                     && next.due(|| if visible(id) { r.refresh_interval() } else { standard_interval }) <= now
@@ -2845,7 +3072,11 @@ impl LocalPlugins {
                 if status_offline {
                     return Ok(Rendered::StatusOffline);
                 }
-                let staged = if r.storage != output.storage {
+                let record_changed = r.storage != output.storage;
+                #[cfg(windows)]
+                let record_changed = record_changed | output.remove_local_apps.iter()
+                    .fold(false, |removed, id| r.launch_apps.remove(id).is_some() || removed);
+                let staged = if record_changed {
                     r.storage = output.storage.clone();
                     let data = serde_json::to_vec(&r).map_err(|e| e.to_string())?;
                     crate::model::atomic_write(&stage, &data).map_err(|e| e.to_string())?;
@@ -2882,6 +3113,7 @@ impl LocalPlugins {
                     });
                 }
                 Err(_) => {
+                    self.wireless_outputs.remove(&id);
                     if let Some(next) = self.next.get_mut(&id) {
                         next.record_result(false);
                     }
@@ -2925,6 +3157,15 @@ impl LocalPlugins {
             let record = self.records.get(id).filter(|record| record.enabled)?;
             let package = record.package.as_ref()?;
             Some((id.as_str(), package.manifest.name.as_str(), quota))
+        })
+    }
+
+    pub(crate) fn wireless_sources(&self) -> impl Iterator<Item = (&str, &str, &[PluginWirelessDevice])> {
+        self.wireless_outputs.iter().filter_map(|(id,devices)| {
+            if !self.live.contains(&Surface::WirelessDevices) { return None; }
+            let record=self.records.get(id).filter(|record|record.enabled && !record.market_revoked && record.source_grant().is_some())?;
+            let package=record.package.as_ref().filter(|package|package.manifest.has_surface(Surface::WirelessDevices))?;
+            Some((id.as_str(),package.manifest.name.as_str(),devices.as_slice()))
         })
     }
 
@@ -3079,6 +3320,9 @@ mod quota_source_tests;
 #[cfg(all(test, windows))]
 #[path = "status_source_tests.rs"]
 mod status_source_tests;
+#[cfg(all(test, windows))]
+#[path = "wireless_source_tests.rs"]
+pub(crate) mod wireless_source_tests;
 #[cfg(test)]
 #[path = "script_input_tests.rs"]
 mod script_input_tests;

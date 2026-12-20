@@ -111,10 +111,15 @@ from feedback_receivers import (
     VgnV98ProV4Provider, VgnV98ProV4TimiProvider, XiaomiGamingMouse2Provider,
     XiaomiMouse4ProProvider, ZornherZh980Provider,
 )
-from mchose_a7 import PID as MC_PID, MchoseA7AlternateProvider, MchoseA7Provider, control_collections, product_name
+from receiver_status import ReceiverStatusProvider
+from mchose_a7 import (
+    PID as MC_PID, MchoseA7AlternateProvider, MchoseA7Provider, MchoseV7Provider,
+    control_collections, product_name,
+)
 from mchose_feedback import MchoseG3V2Provider, MchoseV9Pro2Provider
+from mouse_receivers import BloodyR72Provider
 from mouse_receivers import AlienwareAw610mProvider, AtkNanoReceiverProvider, DareuEm905Provider, RapooMt760MiniProvider, RapooVt9AirProvider, VgnF1MobaProvider
-from regional_receivers import EweadnX87Provider, MchoseG3AProvider, Wave75Provider
+from regional_receivers import EweadnX87Provider, MchoseG3AProvider, P75Provider, Wave75Provider
 
 
 class MchoseReceiverProvider(mchose.MchoseProvider):
@@ -211,6 +216,8 @@ PROVIDERS = (
     MchoseReceiverProvider,
     MchoseA7Provider,
     MchoseA7AlternateProvider,
+    MchoseV7Provider,
+    ReceiverStatusProvider,
     HyperXAlpha2Provider,
     HyperXCloud3Provider,
     HyperXCloudCoreProvider,
@@ -298,12 +305,14 @@ PROVIDERS = (
     LogitechG325Provider,
     JblQuantum350Provider,
     AlienwareAw610mProvider,
+    BloodyR72Provider,
     DareuEm905Provider,
     RapooMt760MiniProvider,
     RapooVt9AirProvider,
     VgnF1MobaProvider,
     AtkNanoReceiverProvider,
     Wave75Provider,
+    P75Provider,
     MchoseG3AProvider,
     EweadnX87Provider,
     EweadnX87V2Provider,

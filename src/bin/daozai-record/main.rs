@@ -439,6 +439,7 @@ fn main() {
             clock: format!("{:02}:{:02}", total / 3600, total / 60 % 60),
             today: "2026-10-28".into(),
             date: "10月28日 周三".into(),
+            shown: None,
             battery: Some(76),
             charging: true,
             network: None,

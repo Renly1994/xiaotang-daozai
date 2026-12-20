@@ -822,15 +822,22 @@ function action({action}) {
     let current = revision(&host);
     let ctx = egui::Context::default();
     crate::theme::load_fonts(&ctx);
+    let inactive = std::cell::Cell::new(false);
+    let focus_requested = std::cell::Cell::new(false);
     let mut draw = |ui: &mut egui::Ui| {
+        if inactive.get() { ui.input_mut(|input| input.focused = false); }
         let card = Card::new(ui, egui::Pos2::ZERO, ui.max_rect());
-        host.draw_status_controls(
+        let response = host.draw_status_controls(
             &card, ID,
             crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
             true,
             false,
             crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
         );
+        if response.gained_focus {
+            assert!(response.focused, "请求原生焦点的同一帧必须先允许窗口激活");
+            focus_requested.set(true);
+        }
     };
     let page = frame(&ctx, vec![], &mut draw);
     for label in ["新便签", "添加", "搜索"] {
@@ -844,7 +851,10 @@ function action({action}) {
     let search = rect("search");
     assert!(note.left() < search.left());
     assert!((note.top() - search.top() - 200.0 * crate::plugin_status_ui::STATUS_CANVAS_SCALE).abs() < 1.0);
+    inactive.set(true);
     click_at(&ctx, search.center(), &mut draw);
+    assert!(focus_requested.get());
+    inactive.set(false);
     frame(&ctx, vec![
         egui::Event::Ime(egui::ImeEvent::Enabled),
         egui::Event::Ime(egui::ImeEvent::Preedit("素材".into())),
@@ -1238,6 +1248,8 @@ function action(input) {
                 }
                 Err(error) => return Err(error),
             };
+            // Windows 会继承监听端的非阻塞模式，读请求时要等客户端发完数据。
+            stream.set_nonblocking(false)?;
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
