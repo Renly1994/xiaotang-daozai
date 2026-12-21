@@ -15029,6 +15029,12 @@ fn local_plugin_island_card_shares_todo_page_and_obeys_module_switch(){
     h.app.plugins.install(&sample).unwrap();h.app.plugins.enable("example.payday",true).unwrap();
     h.app.show_page(crate::app::TODO_PAGE);h.hover(H::local(250.,65.),1.);
     let has_text=|h:&H,word:&str|h.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(word)));
+    // 模拟帧不会等待后台插件任务完成，按实际绘制结果等待首张卡片。
+    let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+    while !has_text(&h,"距离发薪"){
+        assert!(std::time::Instant::now()<until,"倒计时插件卡片未就绪");
+        h.frame(vec![]);std::thread::yield_now();
+    }
     assert!(has_text(&h,"距离发薪"));assert!(has_text(&h,"记一条待办"));
     if let Some(dest)=std::env::var_os("DAOZAI_LOCAL_PREVIEW"){
         let dest=std::path::PathBuf::from(dest);std::fs::create_dir_all(&dest).unwrap();
