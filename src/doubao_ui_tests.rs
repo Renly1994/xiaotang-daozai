@@ -39,6 +39,26 @@ fn doubao_activity_is_visible_on_the_island_and_in_account_details() {
 }
 
 #[test]
+fn doubao_activity_with_concrete_amounts_shows_remaining_and_total() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());let mut h=H::new();
+    use crate::quota::{Account, Provider};
+    let account = Account { id:"doubao-amount".into(),provider:Provider::Doubao,alias:"豆包".into(),
+        source:Default::default(),slot:Some("0".repeat(64)),enabled:true,pinned:true };
+    h.app.quota.config.accounts=vec![account.clone()];h.app.quota.config.selected=account.id.clone();
+    let snapshot=crate::quota::parse(Provider::Doubao,&serde_json::json!({"code":0,"data":{
+        "current_subscription":{"display":{"short_name":"豆包 免费体验"}},
+        "window_limit_section":{"window_limit_groups":[{"window_limits":[{"window_type":1,"used_percent":28,"end_time":1900008000000i64}]}]},
+        "incentive_quota_section":{"window_limit_groups":[{"feature_group_name":"活动赠送额度","window_limits":[{"window_type":3,"total_amount":"1,000","used_amount":"250","end_time":1900000000000i64}]}]}
+    }})).unwrap();
+    h.app.quota.rows.insert(account.id,Ok(snapshot));
+    h.app.show_page(6);h.hover(H::local(260.0,60.0),1.0);
+    assert!(has_text(&h,"750 / 1000"),"接口给出具体数值时应显示剩余 / 总额");
+    super::open_quota_details(&h);
+    for _ in 0..5 { settings_frame(&mut h,vec![]); }
+    assert!(has_text(&h,"活动赠送额度 · 活动额度：剩余 750 / 1000"),"账号明细应显示具体数值");
+}
+
+#[test]
 fn doubao_closing_either_window_cancels_validation_and_clears_the_cookie() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());
     for (close_settings,ready) in [(false,false),(false,true),(true,false),(true,true)] {

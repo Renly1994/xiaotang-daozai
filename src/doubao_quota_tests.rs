@@ -30,6 +30,24 @@ fn parses_five_hour_week_and_bonus_windows() {
     assert_eq!(snapshot.rings()[0].reset, Some(1900008000));
     assert_eq!(snapshot.extra[0].remaining, 75.0);
     assert_eq!(snapshot.extra[0].reset, None, "活动结束时间不能冒充周期重置");
+    assert_eq!(snapshot.extra[0].amount, Some(Amount::new(750.0, 1000.0)), "接口给出总额与已用额时应保留具体数值");
+    assert_eq!(snapshot.extra[0].value_text(), "750 / 1000");
+    assert_eq!(snapshot.windows[0].amount, None, "只有百分比时不能臆造具体数值");
+}
+
+#[test]
+fn amount_is_kept_only_when_total_and_used_are_available() {
+    let with_amounts = parse(&one_limit(json!({"window_type":3,"total_amount":"1,000","used_amount":"250"}))).unwrap();
+    assert_eq!(with_amounts.windows[0].amount, Some(Amount::new(750.0, 1000.0)));
+    assert_eq!(with_amounts.windows[0].value_text(), "750 / 1000");
+    let percent_only = parse(&one_limit(json!({"window_type":1,"used_percent":34}))).unwrap();
+    assert_eq!(percent_only.windows[0].amount, None);
+    assert_eq!(percent_only.windows[0].value_text(), "66%");
+    let exhausted = parse(&one_limit(json!({"window_type":1,"total_amount":1000,"used_amount":1000,"usage_exhausted":true}))).unwrap();
+    assert_eq!(exhausted.windows[0].amount, None);
+    assert_eq!(exhausted.windows[0].remaining, 0.0);
+    let zero_total = parse(&one_limit(json!({"window_type":1,"total_amount":0,"used_amount":0,"usage_exhausted":true}))).unwrap();
+    assert_eq!(zero_total.windows[0].amount, None);
 }
 
 #[test]

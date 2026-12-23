@@ -1,5 +1,5 @@
 //! 豆包网页会员额度。基于 0011-joe 的 #42 实现，登录状态仅在本机加密保存。
-use super::{Account, Config, Provider, Snapshot, Window};
+use super::{Account, Amount, Config, Provider, Snapshot, Window};
 use serde_json::{json, Value};
 use std::{fs, io::Read, path::PathBuf, sync::{mpsc, Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -35,6 +35,14 @@ fn used_percent(limit: &Value) -> Option<f64> {
     }).filter(|used| used.is_finite())
 }
 
+/// 接口同时给出总额与已用额时保留具体数值，用于显示「剩余 / 总额」；只有百分比时返回 None。
+fn window_amount(limit: &Value) -> Option<Amount> {
+    if limit["usage_exhausted"].as_bool() == Some(true) { return None; }
+    let total = amount(&limit["total_amount"])?;
+    let used = amount(&limit["used_amount"])?;
+    (total > 0.0).then(|| Amount::new(total - used, total))
+}
+
 fn window(limit: &Value) -> Option<Window> {
     let seconds = match integer(&limit["window_type"])? {
         1 => Some(18000),
@@ -46,7 +54,7 @@ fn window(limit: &Value) -> Option<Window> {
     let reset = seconds.and_then(|_| integer(&limit["end_time"])).filter(|time| *time > 0)
         .map(|time| if time >= 100_000_000_000 { time / 1000 } else { time });
     let label = match seconds { Some(18000) => "5 小时", Some(604800) => "本周", _ => "其他额度" };
-    Some(Window { label: label.into(), seconds, remaining: (100.0 - used).clamp(0.0, 100.0) as f32, reset, amount: None })
+    Some(Window { label: label.into(), seconds, remaining: (100.0 - used).clamp(0.0, 100.0) as f32, reset, amount: window_amount(limit) })
 }
 
 pub fn parse(value: &Value) -> Result<Snapshot, String> {
