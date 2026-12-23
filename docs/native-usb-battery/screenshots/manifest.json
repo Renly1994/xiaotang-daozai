@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "source_commit": "c26376435dbcf3dfb407520cd697b928d34e2374",
+  "generation": "Headless actual application UI with fixed synthetic fixtures in a detached scratch worktree",
+  "real_device_data": false,
+  "visible_annotation": "合成数据 · 投稿界面示例 · 非实机读数",
+  "screenshots": [
+    {
+      "file": "01-device-list.png",
+      "width": 1280,
+      "height": 508,
+      "bytes": 88422,
+      "sha256": "7df551bc49c1da409a82b6f01aca4b545a3a1b820c6502af4e0de3fe0829a3a4",
+      "png_chunks": [
+        "IDAT",
+        "IEND",
+        "IHDR"
+      ],
+      "synthetic": true,
+      "visually_reviewed": true
+    },
+    {
+      "file": "02-hecate-detail.png",
+      "width": 1280,
+      "height": 508,
+      "bytes": 86197,
+      "sha256": "f999e15a9e6726ddc0c074829c6ab62b48e8f0c284f3578f1ef27fafd8ba0028",
+      "png_chunks": [
+        "IDAT",
+        "IEND",
+        "IHDR"
+      ],
+      "synthetic": true,
+      "visually_reviewed": true
+    },
+    {
+      "file": "03-rainy75-wireless-detail.png",
+      "width": 1280,
+      "height": 508,
+      "bytes": 91344,
+      "sha256": "427bf6aca7799f29dd8f29494e7c0a9ea89089dfb6e16aad73454d1e88b47071",
+      "png_chunks": [
+        "IDAT",
+        "IEND",
+        "IHDR"
+      ],
+      "synthetic": true,
+      "visually_reviewed": true
+    },
+    {
+      "file": "04-rainy75-wired-detail.png",
+      "width": 1280,
+      "height": 508,
+      "bytes": 94895,
+      "sha256": "0c7f198b6b9cda586883fbd31a0d6808fa68709b56abd4484b35d6ce93c1a508",
+      "png_chunks": [
+        "IDAT",
+        "IEND",
+        "IHDR"
+      ],
+      "synthetic": true,
+      "visually_reviewed": true
+    },
+    {
+      "file": "05-wireless-resident.png",
+      "width": 1280,
+      "height": 208,
+      "bytes": 30865,
+      "sha256": "a8ff46ce7099c3f2504b5d256d7b73432ebc8ca82c72ea975ac09671128a87c4",
+      "png_chunks": [
+        "IDAT",
+        "IEND",
+        "IHDR"
+      ],
+      "synthetic": true,
+      "visually_reviewed": true
+    },
+    {
+      "file": "06-matching-mixed.png",
+      "width": 1380,
+      "height": 1840,
+      "bytes": 353758,
+      "sha256": "1428e023faf1586bb8f873de16a0f9c0acf722b44270a920eab9df8976b90a36",
+      "png_chunks": [
+        "IDAT",
+        "IEND",
+        "IHDR"
+      ],
+      "synthetic": true,
+      "visually_reviewed": true
+    },
+    {
+      "file": "07-matching-wired-only.png",
+      "width": 1380,
+      "height": 1840,
+      "bytes": 319336,
+      "sha256": "7e58df937b31d63830409b83ab57d34c4ad913a4cf5420e17f8b1781d3c5362e",
+      "png_chunks": [
+        "IDAT",
+        "IEND",
+        "IHDR"
+      ],
+      "synthetic": true,
+      "visually_reviewed": true
+    }
+  ],
+  "source_tree": "3c0bc3be49ce5cc409aa34684f783692252b9c2b",
+  "identity_metadata_normalized": true,
+  "provenance_note": "Screenshots generated before commit identity normalization; validated runtime tree unchanged."
+}

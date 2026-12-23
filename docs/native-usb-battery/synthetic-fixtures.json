@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "kind": "synthetic-ui-data",
+  "source_commit": "c26376435dbcf3dfb407520cd697b928d34e2374",
+  "real_device_data": false,
+  "capture_method": "Headless application UI and existing software rasterizer",
+  "devices": [
+    {
+      "name": "HECATE EX7 Ultra",
+      "vid_pid": "35BB:D00E",
+      "usage_page_usage": "FF1C:0092",
+      "percent": 70,
+      "charging": false,
+      "source": "UsbReceiver",
+      "icon": "Mouse"
+    },
+    {
+      "name": "WOB 雨75 V2 2.4G",
+      "vid_pid": "36B0:3071",
+      "usage_page_usage": "FF60:0061",
+      "percent": 37,
+      "charging": false,
+      "source": "UsbReceiver",
+      "icon": "Keyboard"
+    },
+    {
+      "name": "WOB 雨75 V2 USB 键盘",
+      "vid_pid": "36B0:3075",
+      "usage_page_usage": "FF60:0061",
+      "percent": 38,
+      "charging": true,
+      "source": "UsbWired",
+      "icon": "Keyboard"
+    }
+  ],
+  "matching_scenarios": [
+    {
+      "name": "mixed",
+      "device_count": 3,
+      "receiver_candidate_count": 2,
+      "receivers_with_battery": 2
+    },
+    {
+      "name": "wired-only",
+      "device_count": 1,
+      "receiver_candidate_count": 0
+    }
+  ],
+  "matching_evidence_boundary": "The settings preview receives synthetic candidates. Existing production regression tests separately verify candidate filtering.",
+  "visible_annotation": "合成数据 · 投稿界面示例 · 非实机读数",
+  "source_tree": "3c0bc3be49ce5cc409aa34684f783692252b9c2b",
+  "identity_metadata_normalized": true,
+  "provenance_note": "Screenshots generated before commit identity normalization; validated runtime tree unchanged."
+}
