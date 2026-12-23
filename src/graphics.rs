@@ -154,7 +154,7 @@ pub fn run(options:eframe::NativeOptions,launch:impl FnMut(eframe::NativeOptions
 
 #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
 pub(crate) fn builtin_lens_selected(settings: &daozai::model::Settings) -> bool {
-    settings.skin == daozai::model::Skin::GlassLens
+    settings.skin.is_lens()
         && !daozai::sdk_spike::LocalPlugins::startup_has_selected_skin(
             &daozai::model::config_dir().join("local-plugins"),
         )

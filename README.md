@@ -254,8 +254,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package.ps1
 
 ## 感谢支持
 
-![感谢支持岛仔的朋友们](https://raw.githubusercontent.com/Renly1994/xiaotang-daozai/refs/heads/supporters-data/supporters/v1/wall.webp)
+![感谢支持小唐的朋友们](https://raw.githubusercontent.com/Renly1994/xiaotang-daozai/refs/heads/supporters-data/supporters/v1/wall.webp)
 
-喜欢岛仔的话，欢迎点一个 **Star**，也可以在 **设置 → 关于 → 支持作者** 请岛仔喝杯咖啡。
+喜欢岛仔的话，欢迎点一个 **Star**，也可以在 **设置 → 关于 → 支持作者** 请小唐喝杯咖啡。
 
-在 **设置 → 关于 → 支持作者 → 查看感谢墙** 也能看到最新的支持名单。
+小唐的几款软件共用这面感谢墙，按累计支持排序。在 **设置 → 关于 → 支持作者 → 查看感谢墙** 也能看到最新名单。

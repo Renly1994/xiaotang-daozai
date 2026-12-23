@@ -1387,6 +1387,32 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
 }
 
 #[test]
+fn office_settings_expand_only_when_enabled() {
+    use crate::{locale::Language::{Chinese, English}, settings_theme::SettingsTheme::{Dark, Light}};
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (language, theme, name) in [(Chinese, Light, "office-settings-zh.png"), (English, Dark, "office-settings-en.png")] {
+        let mut ui = SettingsSearchUi::at_size(language, theme, [690, 1500]);
+        ui.h.app.settings_tab = 0;
+        for _ in 0..3 { ui.frame(vec![]); }
+        let wrap = crate::tr!("下班前提醒收尾", "Remind me to wrap up");
+        assert!(ui.text(wrap, false).is_none());
+        ui.h.app.settings.visible_pages[crate::app::OFFICE_PAGE] = true;
+        ui.type_query("");
+        ui.h.app.settings_search_focus = Some(crate::settings_search_focus::Focus { page: 0, tab: 0, target: crate::settings_search_focus::Target::OfficeMode, phase: crate::settings_search_focus::Phase::Find });
+        for _ in 0..60 { ui.frame(vec![]); }
+        for _ in 0..3 { ui.frame(vec![]); }
+        assert!(ui.text(wrap, false).is_some());
+        ui.capture(name);
+        // 关着的时候，搜索里面的功能也能找到总开关。
+        ui.h.app.settings.visible_pages[crate::app::OFFICE_PAGE] = false;
+        ui.type_query(crate::tr!("演示保护", "Presentation guard"));
+        ui.click_result(crate::tr!("工作台", "Workbench"));
+        for _ in 0..3 { ui.frame(vec![]); }
+        assert_eq!(ui.h.app.settings_tab, 0);
+    }
+}
+
+#[test]
 fn settings_search_locates_new_rows_without_changing_settings_or_running_actions() {
     use crate::locale::Language::{Chinese, English};
     use crate::settings_search_focus::{Phase, Target};

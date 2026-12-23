@@ -67,6 +67,7 @@ struct Shell {
     taskbar_watch: Option<daozai::taskbar_lane::Watch>,
     #[cfg(windows)]
     placed_lane: Option<(i32, f32)>,
+    #[cfg(windows)] placed_canvas: Option<daozai::display_layout::Canvas>,
     /// OLED 像素偏移当前实际使用的位移；展开、拖拽、隐藏时保持不变。
     #[cfg(windows)]
     oled_shift: (i32, i32),
@@ -184,11 +185,19 @@ impl Shell {
     }
 
     #[cfg(windows)]
-    fn sync_capture_exclusion(app: &mut App, window: Option<&mut daozai::native::Window>) -> bool {
+    fn sync_capture_exclusion(app: &mut App, mut window: Option<&mut daozai::native::Window>) -> bool {
         #[cfg(feature = "sdk-material")]
         if app.material_capture_forced {
             app.capture_exclusion_request = None;
             return false;
+        }
+        // 演示保护只临时隐藏，不改动用户保存的「截图和录屏时隐藏」。
+        let protecting = app.office_protecting();
+        if let Some(window) = window.as_deref_mut().filter(|_| app.office_capture_changed(protecting)) {
+            window.set_capture_exclusion(protecting || app.settings.exclude_from_capture);
+            if window.take_capture_exclusion_error().is_some() && protecting {
+                app.say(daozai::tr!("消息已暂存，但岛仔仍会出现在共享画面里", "Messages are held, but Daozai is still visible in screen sharing"));
+            }
         }
         let was_enabled = app.settings.exclude_from_capture;
         let requested = app.capture_exclusion_request.take();
@@ -196,7 +205,7 @@ impl Shell {
         let error = match window {
             Some(window) => window.take_capture_exclusion_error().or_else(|| {
                 requested.and_then(|enabled| {
-                    window.set_capture_exclusion(enabled);
+                    window.set_capture_exclusion(enabled || protecting);
                     window.take_capture_exclusion_error()
                 })
             }),
@@ -221,7 +230,7 @@ impl Shell {
     fn restore_capture_preference(app: &mut App, window: Option<&mut daozai::native::Window>) {
         app.material_capture_forced = false;
         if let Some(window) = window {
-            window.restore_capture_exclusion(app.settings.exclude_from_capture);
+            window.restore_capture_exclusion(app.settings.exclude_from_capture || app.office_protecting());
             app.capture_exclusion_error = window.take_capture_exclusion_error();
         }
     }
@@ -364,7 +373,7 @@ impl Shell {
             window
         };
         #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
-        let builtin_lens = app.effective_skin() == daozai::model::Skin::GlassLens;
+        let builtin_lens = app.effective_skin().is_lens();
         #[cfg(all(windows, feature = "sdk-material"))]
         if let Some(error) = daozai::material::take_startup_failure() {
             #[cfg(feature = "sdk-js")]
@@ -449,6 +458,7 @@ impl Shell {
             taskbar_watch: None,
             #[cfg(windows)]
             placed_lane: None,
+            #[cfg(windows)] placed_canvas: None,
             #[cfg(windows)]
             oled_shift: (0, 0),
             win_x: 0.0,
@@ -643,6 +653,10 @@ impl Shell {
                 #[cfg(windows)] { self.native.as_ref().is_some_and(|window| window.take_island_hotkey()) }
                 #[cfg(not(windows))] { false }
             },
+            office_hotkey_pressed: {
+                #[cfg(windows)] { self.native.as_ref().is_some_and(|window| window.take_office_hotkey()) }
+                #[cfg(not(windows))] { false }
+            },
             fullscreen_hidden: {
                 #[cfg(windows)] {self.hidden && !self.app.touch_revealed()}
                 #[cfg(not(windows))] {false}
@@ -693,7 +707,8 @@ impl eframe::App for Shell {
         input.predicted_dt=self.interaction_interval.as_secs_f32();
         if self.native.is_none() {return;}
         let size=if self.app.settings.dock.is_side() {
-            egui::vec2(daozai::side_dock::SIDE_W,daozai::side_dock::SIDE_H)
+            let side = self.app.canvas(0.0).side;
+            egui::vec2(side.0, side.1)
         } else {
             let width = self.next_horizontal_width(ctx.pixels_per_point());
             if self.horizontal_width != width {
@@ -860,14 +875,15 @@ impl eframe::App for Shell {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
         #[cfg(windows)]
-        if !self.placed || refresh || self.placed_lane!=lane || self.placed_bounds!=bounds || self.placement_scale!=ctx.pixels_per_point() || self.placement_key!=placement_key {
+        if !self.placed || refresh || self.placed_lane!=lane || self.placed_canvas!=Some(self.app.canvas(self.horizontal_width)) || self.placed_bounds!=bounds || self.placement_scale!=ctx.pixels_per_point() || self.placement_key!=placement_key {
             self.placement_scale=ctx.pixels_per_point();
             let moving_display=self.placed && (self.app.dragging_position() || self.placement_key.0!=placement_key.0);
             self.placement_key=placement_key;
             let scale=display.filter(|_|moving_display).map_or(self.placement_scale,|d|d.scale(island_scale*ctx.zoom_factor()));
-            if bounds.is_some_and(|b|self.native.as_mut().is_some_and(|w|w.place_on_display(scale,b,offset,self.app.settings.dock,shift,self.horizontal_width,lane))) {
+            if bounds.is_some_and(|b|self.native.as_mut().is_some_and(|w|w.place_on_display(scale,b,offset,self.app.settings.dock,shift,self.app.canvas(self.horizontal_width),lane))) {
                 self.placed_bounds=bounds;
                 self.placed_lane=lane;
+                self.placed_canvas=Some(self.app.canvas(self.horizontal_width));
                 if !self.placed {
                     diagnostics::startup("目标屏幕物理坐标定位完成，已请求显示");
                     self.placed=true;
@@ -887,6 +903,8 @@ impl eframe::App for Shell {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         }
+        #[cfg(windows)]
+        let game_guard;
         #[cfg(windows)]
         {
             while let Ok(observation)=self.system_rx.try_recv(){
@@ -912,8 +930,7 @@ impl eframe::App for Shell {
                 self.system_ready=true;
             }
             let island = daozai::display_layout::selected(&self.app.displays,self.app.island_display_id()).map(|d|d.bounds);
-            self.hidden = daozai::system::fullscreen(foreground_changed)
-                .is_some_and(|active| active.hides_island(&self.app.settings, island, self.app.dragging_position()));
+            (self.hidden, game_guard) = self.app.update_fullscreen(daozai::system::fullscreen(foreground_changed), island);
             // 毛玻璃：在岛体左右两侧和画布底边（都在窗口区域之外）取样，估计岛背后的明暗。
             if self.app.effective_skin().is_glass() && !self.hidden {
                 let sampler=self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);
@@ -1115,7 +1132,7 @@ impl eframe::App for Shell {
         if !env.material_active {
             if let Some(material) = &mut self.material { material.suspend(); }
         }
-        // 全屏隐藏时窗口仍保留一小块不可见的触摸唤醒区：画面完全不绘制，鼠标照旧透传。
+        // 普通全屏允许触摸临时唤醒，游戏防误触期间始终隐藏。
         #[cfg(windows)]
         let hidden_now = self.hidden && !self.app.touch_revealed();
         #[cfg(not(windows))]
@@ -1129,7 +1146,7 @@ impl eframe::App for Shell {
                 let width = self.horizontal_width;
                 #[cfg(not(windows))]
                 let width = app::WIN_W;
-                let size=if self.app.settings.dock.is_side() {egui::vec2(daozai::side_dock::SIDE_W,daozai::side_dock::SIDE_H)} else {egui::vec2(width,self.app.canvas_height())};
+                let size=if self.app.settings.dock.is_side() {let side=self.app.canvas(0.0).side;egui::vec2(side.0,side.1)} else {egui::vec2(width,self.app.canvas_height())};
                 let win = egui::Rect::from_min_size(ui.max_rect().min,size);
                 let mut draw = || self.app.frame(ui, win, &env);
                 #[cfg(all(windows, feature = "sdk-material"))]
@@ -1189,7 +1206,7 @@ impl eframe::App for Shell {
             if shift!=self.oled_shift {
                 self.oled_shift=shift;
                 let display=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id());
-                if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()),self.app.placement_offset(),self.app.settings.dock,shift,self.horizontal_width,None))) {
+                if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()),self.app.placement_offset(),self.app.settings.dock,shift,self.app.canvas(self.horizontal_width),None))) {
                     self.placement_key.4=shift;
                 }
                 ctx.request_repaint();
@@ -1295,8 +1312,8 @@ impl eframe::App for Shell {
                 glass, out.blur, ppp, editing && interactive, interactive && out.expanded,
                 out.resident_clip.as_deref().filter(|_| !hidden_now),
             );
-            // 仅触摸屏需要保留唤醒区和临时监听，普通鼠标沿用系统穿透。
-            let touch_only = !out.handoff_hidden && (hidden_now || out.click_through && out.notice_hit.is_none());
+            // 游戏防误触时保持窗口区域为空，触摸唤醒区即使返回 HTTRANSPARENT 也会挡住其他进程的点击。
+            let touch_only = !game_guard && !out.handoff_hidden && (hidden_now || out.click_through && out.notice_hit.is_none());
             let watch_blank = !hidden_now && self.app.touch_blank_watch_active();
             let has_touch = (touch_only || watch_blank) && !env.screen_locked && unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_MAXIMUMTOUCHES};
@@ -1375,6 +1392,12 @@ impl eframe::App for Shell {
                     if self.media_control.is_none(){self.media_control=smtc::ControlWorker::start(ctx.clone());}
                     match self.media_control.as_ref().ok_or(()).and_then(|worker|worker.submit(t,source)){
                         Ok(Some(rx))=>self.seek_rx=Some((message,rx)),Ok(None)=>{},Err(())=>self.app.say(daozai::tr!("播放器正在响应，请稍后重试", "The music app is busy. Try again shortly.")),
+                    }
+                }
+                Cmd::OpenMusicPlayer(source)=>{
+                    #[cfg(windows)]
+                    if self.app.module_on(app::MUSIC_PAGE) && self.media.lock().is_ok_and(|m|m.source==source){
+                        self.app.open_music_player(ctx,source);
                     }
                 }
                 Cmd::MusicVolume(command,source)=>{
@@ -1473,6 +1496,15 @@ impl eframe::App for Shell {
                     self.volume_quiet=PollClock::now();
                 },
                 Cmd::Copy(text)=>{ctx.copy_text(text);self.app.say(daozai::tr!("已复制", "Copied"));},
+                Cmd::CopyCode(code)=>{
+                    #[cfg(windows)]
+                    let copied=clipboard_win::Clipboard::new_attempts(10)
+                        .and_then(|_clipboard|clipboard_win::raw::set_string(&code)).is_ok();
+                    #[cfg(not(windows))]
+                    let copied={ctx.copy_text(code);true};
+                    self.app.code_copy_result(copied);
+                    ctx.request_repaint();
+                }
                 Cmd::PlayReminderSound=>{
                     #[cfg(windows)] daozai::tray::play_health_sound();
                 },
@@ -1546,6 +1578,15 @@ impl eframe::App for Shell {
         #[cfg(windows)]
         daozai::native::set_mouse_passthrough_key(self.app.active_mouse_passthrough_key());
         let settings_cost=settings_start.elapsed();
+        #[cfg(windows)]
+        {
+            self.app.sync_office_watch(ctx);
+            if let Some(key) = self.app.office_hotkey_change() {
+                let applied = self.native.as_ref().is_some_and(|window| window.set_office_hotkey(key.as_deref()));
+                self.app.office_hotkey_result(applied);
+                ctx.request_repaint_of(App::settings_viewport_id());
+            }
+        }
         #[cfg(windows)]
         if Self::sync_capture_exclusion(&mut self.app, self.native.as_mut()) {
             ctx.request_repaint();

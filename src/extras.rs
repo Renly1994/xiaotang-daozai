@@ -572,7 +572,7 @@ impl App {
     }
     pub(crate) fn new_mail_alert(&mut self, body: String) {
         self.alert("新邮件",body,crate::app::MAIL_PAGE,false);
-        self.mail.bell_at=Some(self.t);
+        if !self.office_protecting() {self.mail.bell_at=Some(self.t);}
     }
     pub(crate) fn mail_code_alert(&mut self, account: String, uid: u32, body: String) {
         self.enqueue_alert(Alert {
@@ -598,6 +598,7 @@ impl App {
         self.enqueue_alert(a, false);
     }
     pub(crate) fn enqueue_alert(&mut self, a: Alert, system: bool) {
+        if self.office_hold_alert(&a) {return;}
         if a.source==AlertSource::Internal &&
             (reminder_module(&a.title).is_some_and(|page|!self.module_on(page))
                 || mail_invitation(&a.title,&a.body)&&!self.module_on(crate::app::MAIL_PAGE)) {return;}
@@ -636,8 +637,14 @@ impl App {
                 (Some((next,_)),Some((previous,_)))=>crate::calendar::dedupe_key(next)==crate::calendar::dedupe_key(previous),
                 _=>old.source==a.source && old.title==a.title && old.unread==a.unread && (a.is_hud() || old.body==a.body),
             };
+            // 后到的来源没有入会链接时，沿用同一场会议已识别的链接。
+            let known_join=self.alerts.iter().chain(&self.notice).filter(|old|same_event(old))
+                .find_map(|old|old.meeting.as_ref()?.0.join.clone());
             if a.source!=AlertSource::Internal || a.title != "蓝牙设备" { self.alerts.retain(|old| !same_event(old)); }
-            if (a.source!=AlertSource::Internal || a.title != "蓝牙设备") && self.notice.as_ref().is_some_and(same_event) {
+            let same_notice=(a.source!=AlertSource::Internal || a.title != "蓝牙设备") && self.notice.as_ref().is_some_and(same_event);
+            let mut a=a;
+            if let (Some((meeting,_)),Some(link))=(&mut a.meeting,known_join) {meeting.join.get_or_insert(link);}
+            if same_notice {
                 self.notice = Some(a);
                 return;
             }
@@ -834,8 +841,7 @@ impl App {
                 let copy_id=format!("mail-code-copy:{account}:{uid}");
                 if self.notice_button_clicked(&nc,204.0,20.0,52.0,crate::tr!("复制", "Copy"),&copy_id) {
                     self.notice=None;
-                    self.code_copied(&code);
-                    _cmds.push(Cmd::Copy(code.clone()));
+                    _cmds.push(Cmd::CopyCode(code));
                 }
             }
             return;
@@ -881,15 +887,31 @@ impl App {
             nc.seg((16.0,84.0),(344.0,84.0),0.6,Color32::from_gray(36));
             let date=format!("{}{}",if start.date_naive()==now.date_naive(){crate::tr!("今天 · ", "Today · ")}else{""},start.format(crate::tr!("%-m月%-d日", "%b %-d")));
             nc.centered_text(16.0,110.0,&date,11.0,W::Regular,secondary,H::Left);
-            let (dismiss,dc)=crate::paint::capsule(&nc,188.0,98.0,72.0,24.0,"meeting-dismiss",Color32::from_gray(32),Color32::from_gray(48));
-            dc.centered_text(224.0,110.0,crate::tr!("关闭", "Dismiss"),10.5,W::Semibold,theme::WHITE,H::Center);
+            // 有入会链接时，「加入」占主按钮，关闭和查看让到左侧。
+            let join=meeting.join.as_deref().and_then(|link|Some((link,crate::meeting_link::service(link)?)));
+            let join_label=join.map(|(_,service)|service.join_label());
+            let join_w=join_label.as_ref().map_or(0.0,|label|nc.text_w(label,10.5,W::Semibold)+24.0);
+            let (small_w,view_x)=if join.is_some(){(48.0,344.0-join_w-56.0)}else{(72.0,272.0)};
+            let dismiss_x=if join.is_some(){view_x-56.0}else{188.0};
+            if let (Some((link,_)),Some(label))=(join,&join_label) {
+                let (button,bc)=crate::paint::capsule(&nc,344.0-join_w,98.0,join_w,24.0,"meeting-join",crate::calendar_ui::JOIN_BLUE,crate::calendar_ui::JOIN_BLUE_HOVER);
+                bc.centered_text(344.0-join_w/2.0,110.0,label,10.5,W::Semibold,theme::WHITE,H::Center);
+                if button.clicked() {
+                    self.touch_consume_notice_click();
+                    self.notice=None;
+                    self.pending.push(Cmd::OpenUrl(link.to_owned()));
+                    return;
+                }
+            }
+            let (dismiss,dc)=crate::paint::capsule(&nc,dismiss_x,98.0,small_w,24.0,"meeting-dismiss",Color32::from_gray(32),Color32::from_gray(48));
+            dc.centered_text(dismiss_x+small_w/2.0,110.0,crate::tr!("关闭", "Dismiss"),10.5,W::Semibold,theme::WHITE,H::Center);
             if dismiss.on_hover_text(crate::tr!("关闭本次提醒，日程仍保留", "Dismiss this alert and keep the event")).clicked(){
                 self.touch_consume_notice_click();
                 self.notice=None;
                 return;
             }
-            let (button,bc)=crate::paint::capsule(&nc,272.0,98.0,72.0,24.0,"meeting-action",Color32::from_gray(42),Color32::from_gray(56));
-            bc.centered_text(308.0,110.0,crate::tr!("查看", "View"),10.5,W::Semibold,theme::WHITE,H::Center);
+            let (button,bc)=crate::paint::capsule(&nc,view_x,98.0,small_w,24.0,"meeting-action",Color32::from_gray(42),Color32::from_gray(56));
+            bc.centered_text(view_x+small_w/2.0,110.0,crate::tr!("查看", "View"),10.5,W::Semibold,theme::WHITE,H::Center);
             if button.clicked() {
                 self.touch_consume_notice_click();
                 self.notice=None;
@@ -975,6 +997,9 @@ impl App {
                     self.notice=None;if is_power{return;}if is_focus{
                         self.pomo.completion_pending=false;
                         self.pomo.running=true;
+                    }else if a.title==crate::office::RECAP_TITLE {self.office_open(crate::office::View::Recap);
+                    }else if a.title==crate::office::WRAP_TITLE {self.office_open(crate::office::View::Wrap);
+                    }else if a.title==crate::office::ENDING_TITLE {self.show_page(crate::app::CALENDAR_PAGE);
                     }else if a.page<6{
                         self.show_page(a.page);
                         if a.page==4 {
@@ -1258,13 +1283,13 @@ impl App {
     #[cfg(windows)]
     pub(crate) fn review_shelf_task(&mut self,text:String,due:Option<String>,source_image:Option<std::path::PathBuf>){
         let picker=crate::task_picker::ReminderPicker::new(due.as_deref());
-        self.show_page(4);
+        if self.page!=crate::app::OFFICE_PAGE {self.show_page(4);}
         self.task_dialog=Some(TaskDraft{index:None,source_image,original:String::new(),text,due:due.unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:0,picker});
     }
     pub(crate) fn open_task_dialog(&mut self,index:usize){
         if let Some(task)=self.todos.items.get(index){
             let draft=TaskDraft{index:Some(index),source_image:None,original:task.text.clone(),text:task.text.clone(),due:task.due.clone().unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:task.repeat,picker:crate::task_picker::ReminderPicker::new(task.due.as_deref())};
-            self.show_page(4);self.task_dialog=Some(draft);
+            if self.page!=crate::app::OFFICE_PAGE {self.show_page(4);}self.task_dialog=Some(draft);
         }
     }
     pub(crate) fn open_task_reminder(&mut self,index:usize){
@@ -1808,9 +1833,9 @@ pub(crate) fn settings_label(ui:&mut egui::Ui,text:&str){
     ui.label(egui::RichText::new(text).size(11.5).color(settings_color(ctx,Color32::from_gray(185),Color32::from_gray(70))));
     ui.add_space(2.0);
 }
-const SUPPORT_RECENT_URI: &str = "support-recent-uri";
-const SUPPORT_WALL_URI: &str = "support-wall-uri";
-const BUNDLED_SUPPORTERS: usize = 108;
+const SUPPORT_RECENT: &str = "support-recent";
+const SUPPORT_WALL: &str = "support-wall";
+const BUNDLED_SUPPORTERS: usize = 277;
 
 fn about_sponsor(ui:&mut egui::Ui){
     let accent=settings_color(ui.ctx(),Color32::from_rgb(204,188,255),Color32::from_rgb(99,67,168));
@@ -1851,7 +1876,7 @@ fn support_author(ui:&mut egui::Ui, supporters: &mut crate::supporters::State){
     settings_card(ui,|ui|{
     let snapshot = supporters.snapshot();
     if wall {
-        release_support_image(ui.ctx(), SUPPORT_RECENT_URI);
+        release_support_image(ui.ctx(), SUPPORT_RECENT);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::tr!("感谢墙", "Supporters")).size(17.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1860,16 +1885,17 @@ fn support_author(ui:&mut egui::Ui, supporters: &mut crate::supporters::State){
                 }
             });
         });
-        ui.label(egui::RichText::new(crate::tr!("按累计支持排序", "Ranked by total contributions")).size(11.0).weak());
+        ui.label(egui::RichText::new(crate::tr!("小唐的几款软件共用这面墙，按累计支持排序", "Ranked by total contributions across all apps")).size(11.0).weak());
         ui.add_space(4.0);
-        let image = match snapshot {
-            Some(data) => egui::Image::from_bytes(format!("bytes://supporters/wall-{}.webp", data.version), data.wall.clone()),
-            None => egui::Image::new(egui::include_image!("../assets/support/wall.webp")),
-        }.fit_to_original_size(1.0).max_width(ui.available_width()).alt_text(crate::tr!("岛仔感谢墙", "Daozai supporters"));
-        add_support_image(ui, image, SUPPORT_WALL_URI);
+        let (version, bytes) = match snapshot {
+            Some(data) => (data.version.as_str(), data.wall.as_ref()),
+            None => ("bundled", include_bytes!("../assets/support/wall.webp").as_slice()),
+        };
+        add_support_image(ui, SUPPORT_WALL, version, bytes, egui::vec2(ui.available_width(), f32::INFINITY),
+            crate::tr!("小唐的感谢墙", "Xiaotang supporters"));
         return;
     }
-    release_support_image(ui.ctx(), SUPPORT_WALL_URI);
+    release_support_image(ui.ctx(), SUPPORT_WALL);
     if !open {
         release_support_codes(ui.ctx());
         ui.spacing_mut().item_spacing.y=6.0;
@@ -1927,14 +1953,15 @@ fn support_author(ui:&mut egui::Ui, supporters: &mut crate::supporters::State){
     if !open {
         ui.separator();
         let count = snapshot.map_or(BUNDLED_SUPPORTERS, |data| data.count);
-        ui.label(crate::tr!("已有 {count} 位朋友请岛仔喝过咖啡", "{count} people have supported Daozai";));
+        ui.label(crate::tr!("已有 {count} 位朋友请小唐喝过咖啡", "{count} people have supported Xiaotang";));
         let view_wall = ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(crate::tr!("最近支持", "Recent Supporters")).size(11.0).weak());
-            let image = match snapshot {
-                Some(data) => egui::Image::from_bytes(format!("bytes://supporters/recent-{}.webp", data.version), data.recent.clone()),
-                None => egui::Image::new(egui::include_image!("../assets/support/recent.webp")),
-            }.max_size(egui::vec2(190.0, 29.0)).alt_text(crate::tr!("最近支持的朋友", "Recent Daozai supporters"));
-            add_support_image(ui, image, SUPPORT_RECENT_URI);
+            let (version, bytes) = match snapshot {
+                Some(data) => (data.version.as_str(), data.recent.as_ref()),
+                None => ("bundled", include_bytes!("../assets/support/recent.webp").as_slice()),
+            };
+            add_support_image(ui, SUPPORT_RECENT, version, bytes, egui::vec2(190.0, 29.0),
+                crate::tr!("最近支持的朋友", "Recent supporters"));
             ui.link(crate::tr!("查看感谢墙 →", "View supporters →")).clicked()
         }).inner;
         if view_wall {
@@ -1942,33 +1969,42 @@ fn support_author(ui:&mut egui::Ui, supporters: &mut crate::supporters::State){
             supporters.refresh_on_open(ui.ctx());
         }
     } else {
-        release_support_image(ui.ctx(), SUPPORT_RECENT_URI);
+        release_support_image(ui.ctx(), SUPPORT_RECENT);
     }
     });
 }
 
-fn add_support_image(ui: &mut egui::Ui, image: egui::Image<'_>, key: &str) {
-    if let Some(uri) = image.uri() {
-        let previous = ui.ctx().data_mut(|data| {
-            let slot = data.get_temp_mut_or_default::<String>(egui::Id::new(key));
-            (slot.as_str() != uri).then(|| std::mem::replace(slot, uri.to_owned()))
-        });
-        if let Some(previous) = previous.filter(|old| !old.is_empty()) {
-            ui.ctx().forget_image(&previous);
+type SupportTexture = (String, usize, egui::TextureHandle);
+
+fn add_support_image(ui: &mut egui::Ui, key: &str, version: &str, bytes: &[u8], size: egui::Vec2, alt: &str) {
+    let id = egui::Id::new(key);
+    let limit = ui.input(|input| input.max_texture_side);
+    let cached = ui.ctx().data(|data| data.get_temp::<SupportTexture>(id));
+    let texture = match cached {
+        Some((v, side, texture)) if v == version && side == limit => texture,
+        _ => {
+            let Ok(mut image) = image::load_from_memory(bytes) else { return };
+            // 名单较长时只缩小显示用的贴图，保留原始缓存。
+            if image.width().max(image.height()) as usize > limit {
+                image = image.thumbnail(limit as u32, limit as u32);
+            }
+            let rgba = image.into_rgba8();
+            let pixels = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba);
+            let texture = ui.ctx().load_texture(key, pixels, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|data| data.insert_temp(id, (version.to_owned(), limit, texture.clone())));
+            texture
         }
-    }
-    ui.add(image);
+    };
+    ui.add(egui::Image::new(&texture).fit_to_original_size(1.0).max_size(size).alt_text(alt));
 }
 
 fn release_support_image(ctx: &egui::Context, key: &str) {
-    if let Some(uri) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::new(key))) {
-        ctx.forget_image(&uri);
-    }
+    ctx.data_mut(|data| data.remove::<SupportTexture>(egui::Id::new(key)));
 }
 
 fn release_support_images(ctx: &egui::Context) {
-    let uris = ctx.data_mut(|data| [SUPPORT_RECENT_URI, SUPPORT_WALL_URI].map(|key| data.remove_temp::<String>(egui::Id::new(key))));
-    for uri in uris.into_iter().flatten() { ctx.forget_image(&uri); }
+    release_support_image(ctx, SUPPORT_RECENT);
+    release_support_image(ctx, SUPPORT_WALL);
 }
 pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,controls:impl FnOnce(&mut egui::Ui)->egui::Response)->egui::Response{
     ui.horizontal(|ui|{
@@ -2226,6 +2262,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::Language, ("界面语言", "Language"), NO_SEARCH_ALIAS),
             #[cfg(windows)]
             (Target::TrayButton, ("在岛上显示托盘按钮", "Show tray button on the island"), NO_SEARCH_ALIAS),
+            (Target::OfficeMode, ("工作台", "Workbench"), ("办公模式|办公|快捷输入|演示保护|共享屏幕|下班收尾|下班时间|日报", "Office mode|Quick input|Presentation guard|Screen sharing|Wrap up|Off work|Daily report")),
             #[cfg(windows)]
             (Target::OpenIsland, ("呼出岛仔", "Open Daozai"), ("快捷键|临时细线|临时隐藏", "Shortcut|Shortcuts|Toggle strip")),
             #[cfg(windows)]
@@ -3606,7 +3643,7 @@ impl App {
                             if self.plugins.page_shortcut_settings(ui,&mut self.settings.show_page_shortcuts,&mut self.settings.hide_page_arrows) {
                                 ui.separator();
                             }
-                            let descriptions:[&str;crate::app::PAGE_NAMES.len()]=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels"),crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans")];
+                            let descriptions:[&str;crate::app::PAGE_NAMES.len()]=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels"),crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),crate::tr!("日程、待办、文件和剪贴板放在一页", "Schedule, tasks, files and clipboard in one page")];
                             settings_hint(ui,crate::tr!("拖动左侧手柄调整岛上顺序。关闭后暂停后台运行，保留已有数据。选择「关闭并隐藏」可从设置左栏收起入口，合并入口需隐藏组内所有功能。", "Drag the handles to reorder pages. Turning a feature off pauses it and keeps its data. To hide a group from the sidebar, hide all its features."));
                             use crate::model::OrderedPage;
                             #[derive(Clone)]
@@ -3649,7 +3686,7 @@ impl App {
                                             setting_row_text(ui,self.navigation_page_name(page),descriptions[page],text_w);
                                             ui.add_enabled_ui(can_disable,|ui|switch(ui,&mut visible));
                                             let change_hidden=page_visibility_action(ui,visible,hidden,can_disable);
-                                            if ui.add_sized([jump_w,26.0],egui::Button::new(egui::RichText::new(crate::tr!("设置 ›", "Settings ›")).size(12.0)).frame(false)).on_hover_text(crate::tr!("打开「{}」设置", "Open {} settings"; self.navigation_page_name(page))).clicked(){jump=Some(crate::app::PAGE_SETTINGS_TABS[page]);}
+                                            if ui.add_sized([jump_w,26.0],egui::Button::new(egui::RichText::new(crate::tr!("设置 ›", "Settings ›")).size(12.0)).frame(false)).on_hover_text(crate::tr!("打开「{}」设置", "Open {} settings"; self.navigation_page_name(page))).clicked(){jump=Some(crate::app::PAGE_SETTINGS_TABS[page]);if page==crate::app::OFFICE_PAGE {self.focus_office_settings();}}
                                             if change_hidden {
                                                 self.set_page_settings_hidden(page,!hidden);
                                             } else if visible!=self.settings.visible_pages[page] {
@@ -3925,6 +3962,63 @@ impl App {
                         self.avoidance.settings(ui,&mut self.settings);
                         #[cfg(windows)]
                         self.mcp_settings(ui);
+                        settings_label(ui, crate::tr!("工作台", "Workbench"));
+                        settings_card(ui, |ui| {
+                            use crate::office::Size;
+                            let before = (self.settings.office_merged, self.settings.office_size, self.settings.office_auto_protect, self.settings.office_wrap, self.settings.office_off_work, self.settings.office_hotkey.clone());
+                            let mut on = self.office_on();
+                            settings_search_focus::row(ui, Target::OfficeMode, |ui| setting_row(ui, crate::tr!("工作台", "Workbench"),
+                                crate::tr!("多一个独立的页面，日程、待办、文件和剪贴板都能在里面直接用。", "Adds a page for your schedule, tasks, files and clipboard."), &mut on));
+                            if on != self.office_on() {
+                                self.set_page_visible(crate::app::OFFICE_PAGE, on);
+                                if on { self.go(crate::app::OFFICE_PAGE, 1.0); }
+                                self.settings.save();
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                            if self.office_on() {
+                                settings_control_row_right(ui, crate::tr!("页面大小", "Size"), |ui| {
+                                    settings_segmented(ui, &mut self.settings.office_size, &[(Size::Standard, crate::tr!("标准", "Standard")), (Size::Full, crate::tr!("加大", "Large"))], 62.0);
+                                });
+                                ui.separator();
+                                settings_hint(ui, crate::tr!("这些功能工作台里都有。打开后不再单独占一页，提醒和同步照常。", "These are already in the workbench. Turn on to hide their separate pages. Alerts and sync keep working."));
+                                for (slot, page, label) in [
+                                    (0, crate::app::TODO_PAGE, crate::tr!("隐藏「待办」页面", "Hide the Tasks page")),
+                                    (1, crate::app::CALENDAR_PAGE, crate::tr!("隐藏「日程」页面", "Hide the Calendar page")),
+                                    (2, crate::app::SHELF_PAGE, crate::tr!("隐藏「置物架」页面", "Hide the Shelf page")),
+                                ] {
+                                    if self.module_on(page) { setting_row(ui, label, "", &mut self.settings.office_merged[slot]); }
+                                }
+                                ui.separator();
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(crate::tr!("快捷输入", "Quick input")).size(13.0));
+                                    settings_hint(ui, crate::tr!("在任何程序里按下快捷键，直接记待办或搜索。", "Add a task or search from any app."));
+                                });
+                                let draft_id = ui.id().with("office-hotkey-draft");
+                                let mut key = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| self.settings.office_hotkey.clone());
+                                shortcut_control(ui, &mut key, crate::office::DEFAULT_HOTKEY, None);
+                                let key = key.trim().to_owned();
+                                let valid = crate::model::KeyCombination::parse(&key).is_some_and(|parsed| Some(parsed) != crate::model::KeyCombination::parse(&self.settings.island_hotkey).filter(|_| self.settings.island_hotkey_enabled));
+                                if key == self.settings.office_hotkey { ui.data_mut(|data| data.remove::<String>(draft_id)); }
+                                else {
+                                    ui.data_mut(|data| data.insert_temp(draft_id, key.clone()));
+                                    if ui.add_enabled(valid, egui::Button::new(crate::tr!("应用组合键", "Apply shortcut"))).clicked() { self.settings.office_hotkey = key; }
+                                }
+                                if self.office.hotkey_error { settings_hint(ui, crate::tr!("这组快捷键无法注册，可能已被其他应用占用，换一组试试。", "This shortcut is already in use. Try another one.")); }
+                                ui.separator();
+                                setting_row(ui, crate::tr!("开会时自动开启演示保护", "Guard presentations automatically"),
+                                    crate::tr!("腾讯会议、飞书、钉钉、Teams、Zoom 等使用麦克风时，截图和共享屏幕里看不到岛仔，消息先存着，结束后一起给你看。只检查麦克风是否被占用，不会录音。", "While a meeting app uses the microphone, Daozai is hidden from screen sharing and messages are held until you finish. Audio is never recorded."), &mut self.settings.office_auto_protect);
+                                ui.separator();
+                                setting_row(ui, crate::tr!("下班前提醒收尾", "Remind me to wrap up"),
+                                    crate::tr!("工作日到点提醒一次。", "Once each weekday."), &mut self.settings.office_wrap);
+                                if self.settings.office_wrap {
+                                    settings_control_row_right(ui, crate::tr!("下班时间", "Off work at"), |ui| { time_stepper(ui, &mut self.settings.office_off_work, "office-off-work"); });
+                                }
+                            }
+                            if before != (self.settings.office_merged, self.settings.office_size, self.settings.office_auto_protect, self.settings.office_wrap, self.settings.office_off_work, self.settings.office_hotkey.clone()) {
+                                self.settings.save();
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                        });
                         ui.add_space(8.0);
                         settings_card(ui,|ui|{
                             settings_advanced(ui,"settings-general-advanced",|ui|{
@@ -3937,7 +4031,7 @@ impl App {
                             // 待重启的提示不折叠，收起「高级」也能看到。
                             let needs_restart = self.settings.render_compat != self.render_compat_running;
                             #[cfg(all(windows, feature="sdk-js", feature="sdk-material"))]
-                            let needs_restart = needs_restart && self.effective_skin() != crate::model::Skin::GlassLens;
+                            let needs_restart = needs_restart && !self.effective_skin().is_lens();
                             if needs_restart {
                                 ui.horizontal(|ui|{
                                     ui.label(egui::RichText::new(crate::tr!("兼容渲染重启岛仔后生效", "Restart Daozai to apply compatibility rendering.")).size(12.0).color(Color32::from_rgb(230,150,40)));
@@ -3951,7 +4045,7 @@ impl App {
                         settings_card(ui,|ui|{
                             use crate::model::{self as model,Skin};
                             #[cfg(all(windows, feature="sdk-js", feature="sdk-material"))]
-                            let was_lens = self.effective_skin() == Skin::GlassLens;
+                            let was_lens = self.effective_skin().is_lens();
                             let skin = settings_search_focus::row(ui, Target::Skin, |ui| {
                                 #[cfg(feature="sdk-js")]
                                 let plugin_picker=self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Skin,Some(&mut self.settings.skin));
@@ -3967,7 +4061,7 @@ impl App {
                             });
                             #[cfg(all(windows, feature="sdk-js", feature="sdk-material"))]
                             {
-                                let lens = skin == Skin::GlassLens;
+                                let lens = skin.is_lens();
                                 if lens != was_lens {
                                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 }
@@ -4071,7 +4165,7 @@ impl App {
                             }));
                             if self.settings.dock.is_side() {settings_hint(ui,crate::tr!("左右停靠时竖向排列；吉祥物和岛上歌词在顶部或底部停靠时显示。", "Side docking uses a vertical layout. Dock at the top or bottom for the mascot and lyrics."));}
                             let taskbar=self.settings.in_taskbar();
-                            if taskbar {settings_hint(ui,crate::tr!("收起时放进任务栏的空位，展开后停在任务栏上方。展开后按住日期时间可以拖进或拖出任务栏。空位不够时，从排在最后的常驻组件开始收起；完全放不下或任务栏设为自动隐藏时，按底部停靠显示。", "Sits in a free area of the taskbar and opens above it. Drag the date and time in the expanded view to move it in or out of the taskbar. When space is tight, items are hidden starting from the last one. If nothing fits or the taskbar auto-hides, the island docks at the bottom."));}
+                            if taskbar {settings_hint(ui,crate::tr!("仅支持底部横向任务栏。竖向任务栏可改选左侧或右侧停靠。展开后岛仔停在任务栏上方，按住日期时间可拖进或拖出任务栏。空位不足时从末尾收起常驻组件，放不下或任务栏自动隐藏时改为底部停靠。", "Only bottom taskbars are supported. For a vertical taskbar, choose Left or Right. The island opens above the taskbar. Drag the date and time to move it in or out. Items hide from the end as space runs out. If nothing fits or the taskbar auto-hides, the island docks at the bottom."));}
                             if taskbar {
                                 settings_control_row_right(ui,crate::tr!("任务栏位置", "Taskbar Spot"),|ui|{
                                     let spots=crate::model::TaskbarSpot::ALL.map(|spot|(spot,spot.label()));
@@ -4428,7 +4522,7 @@ impl App {
                                 if i>0{ui.separator();}
                                 ui.label(egui::RichText::new(&email).size(13.0).color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
                                 ui.label(egui::RichText::new(format!("{} · {}",provider.label(),status)).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
-                                if provider == crate::mail::Provider::Gmail
+                                if provider != crate::mail::Provider::Microsoft
                                     && mail_connection_choice(ui, ("mail-account-connection", email.as_str()), &mut self.mail.accounts[i].use_windows_proxy)
                                 {
                                     changed = true;
@@ -4500,16 +4594,18 @@ impl App {
                             settings_control_row(ui,crate::tr!("邮箱", "Email"),56.0,|ui|{
                                 ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.mail.form.email).vertical_align(egui::Align::Center).hint_text(crate::tr!("输入邮箱地址", "Enter email address")))
                             });
-                            let gmail = self.mail.form.provider == crate::mail::Provider::Gmail;
-                            if gmail {
-                                mail_connection_choice(ui, "mail-form-connection", &mut self.mail.form.use_windows_proxy);
-                            }
+                            mail_connection_choice(ui, "mail-form-connection", &mut self.mail.form.use_windows_proxy);
+                            settings_hint(ui,if self.mail.form.use_windows_proxy{
+                                crate::tr!("仅支持无需认证的手动 HTTP 代理。代理需允许连接 IMAP 端口，暂不支持 PAC 自动配置。","Requires a manual HTTP proxy that allows IMAP without authentication. PAC is unsupported.")
+                            }else{
+                                crate::tr!("收信需要 IMAP 加密连接（通常为 993 端口）。公司或校园网络可能限制访问。","Mail uses IMAP over TLS, usually on port 993. Your network may restrict IMAP.")
+                            });
                             let target = crate::mail::Account {
                                 custom: (self.mail.form.provider == crate::mail::Provider::Custom).then(|| self.mail.form.custom.clone()),
                                 email: self.mail.form.email.trim().to_owned(),
                                 provider: self.mail.form.provider,
                                 enabled: true,
-                                use_windows_proxy: gmail && self.mail.form.use_windows_proxy,
+                                use_windows_proxy: self.mail.form.use_windows_proxy,
                             };
                             let unsupported=target.requires_microsoft_oauth();
                             if unsupported{ui.add(egui::Label::new(crate::mail::Provider::Microsoft.hint()).wrap());}

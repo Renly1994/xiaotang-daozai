@@ -604,9 +604,9 @@ fn paint_forecast(c: &Card, snapshot: &weather::Snapshot, t: f32, lift: f32, pre
         let Some(day) = days.get(index) else { c.text(x, 172.0, "—", 12.0, W::Regular, theme::DIM, H::Center); continue; };
         c.text(x, 135.0, day.display_label(), 9.5, if index == 0 { W::Semibold } else { W::Regular }, if index == 0 { theme::WHITE } else { theme::GRAY }, H::Center);
         let date = day.date.get(5..10).map(|date| date.replace('-', "/")).unwrap_or_else(|| "--/--".into());
-        c.text(x, 146.0, &date, 8.5, W::Regular, theme::DIM, H::Center);
-        icon(c, x, 159.0, 17.0, weather::kind(day.code, true));
-        if day.rain >= 20 { c.text(x, 177.0, &format!("{}%", day.rain), 8.5, W::Semibold, RAIN, H::Center); }
+        c.text(x, 145.0, &date, 8.5, W::Regular, theme::DIM, H::Center);
+        icon(c, x, 156.5, 16.0, weather::kind(day.code, true));
+        if day.rain >= 20 { c.text(x, 173.5, &format!("{}%", day.rain), 8.5, W::Semibold, RAIN, H::Center); }
         paint_temp(c, x, 187.0, &temp_text(day.high), 11.0, W::Semibold, theme::WHITE, H::Center);
         paint_temp(c, x, 216.0, &temp_text(day.low), 10.0, W::Regular, theme::GRAY, H::Center);
     }

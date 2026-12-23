@@ -223,7 +223,7 @@ impl Catalog {
         if !bounded(&catalog.path, CATALOG_LIMIT)
             .is_ok_and(|cached| cached.as_bytes() == bytes)
         {
-            crate::model::atomic_write(&catalog.path, &bytes)?;
+            crate::model::atomic_write(&catalog.path, &bytes).map_err(|e| super::plugin_file_error(&e))?;
         }
         if official_channel(&index).is_some()
             && catalog.entries.iter().any(|entry| catalog.published_at(&entry.id).is_none())
