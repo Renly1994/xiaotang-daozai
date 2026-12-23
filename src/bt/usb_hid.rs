@@ -1,11 +1,11 @@
 //! Windows USB 接收器的 HID 报告传输。
 use super::DeviceKind;
-use std::{ffi::c_void, time::Instant};
+use std::{cell::UnsafeCell, ffi::c_void, time::Instant};
 use windows::{
     core::{Owned, HRESULT, PCWSTR},
     Win32::{
         Devices::{DeviceAndDriverInstallation::*, HumanInterfaceDevice::*, Properties::*},
-        Foundation::{ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_TIMEOUT},
+        Foundation::{ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE},
         Storage::FileSystem::{
             CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
             FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -13,11 +13,14 @@ use windows::{
         System::{
             Threading::{CreateEventW, ResetEvent},
             IO::{
-                CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+                DeviceIoControl, OVERLAPPED,
             },
         },
     },
 };
+
+#[path = "usb_hid_overlapped.rs"]
+mod overlapped;
 
 // Windows SDK hidclass.h：FILE_DEVICE_KEYBOARD，功能号 100，分别为 IN/OUT_DIRECT。
 const IOCTL_HID_SET_FEATURE: u32 = 0x000b_0191;
@@ -444,17 +447,17 @@ impl Handle {
             return Err(TransferError::Timeout);
         }
         unsafe { ResetEvent(*self.event) }.map_err(|_| TransferError::Failed)?;
-        let mut operation = OVERLAPPED {
+        let operation = UnsafeCell::new(OVERLAPPED {
             hEvent: *self.event,
             ..Default::default()
-        };
+        });
         let file = *self.file;
         let buffer: *mut c_void = report.as_mut_ptr().cast();
         let len = report.len() as u32;
         let submitted = unsafe {
             match kind {
-                Operation::Read => ReadFile(file, Some(report), None, Some(&mut operation)),
-                Operation::Write => WriteFile(file, Some(report), None, Some(&mut operation)),
+                Operation::Read => ReadFile(file, Some(report), None, Some(operation.get())),
+                Operation::Write => WriteFile(file, Some(report), None, Some(operation.get())),
                 Operation::SetFeature => DeviceIoControl(
                     file,
                     IOCTL_HID_SET_FEATURE,
@@ -463,7 +466,7 @@ impl Handle {
                     None,
                     0,
                     None,
-                    Some(&mut operation),
+                    Some(operation.get()),
                 ),
                 Operation::GetFeature => DeviceIoControl(
                     file,
@@ -473,29 +476,14 @@ impl Handle {
                     Some(buffer),
                     len,
                     None,
-                    Some(&mut operation),
+                    Some(operation.get()),
                 ),
             }
         };
         if submitted.is_err_and(|err| err.code() != HRESULT::from_win32(ERROR_IO_PENDING.0)) {
             return Err(TransferError::Failed);
         }
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(u128::from(u32::MAX - 1)) as u32;
-        let mut bytes = 0;
-        let result = unsafe { GetOverlappedResultEx(file, &operation, &mut bytes, timeout, false) };
-        if result.is_ok() {
-            return (Instant::now() <= deadline).then_some(bytes as usize).ok_or(TransferError::Timeout);
-        }
-        let timed_out = result.unwrap_err().code() == HRESULT::from_win32(WAIT_TIMEOUT.0);
-        // 取消只提交请求。确认 I/O 已退出后，才能释放栈上的操作结构和报告缓冲区。
-        unsafe {
-            let _ = CancelIoEx(file, Some(&operation));
-            let _ = GetOverlappedResult(file, &operation, &mut bytes, true);
-        }
-        Err(if timed_out { TransferError::Timeout } else { TransferError::Failed })
+        overlapped::complete(file, &operation, deadline)
     }
 }
 
