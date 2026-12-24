@@ -1,9 +1,10 @@
-//! Trae CN 桌面客户端的积分额度：本机登录只读解密，手工粘贴的凭据用 Windows 加密保存。
+//! Trae CN 桌面客户端的积分额度：可以由「登录并连接」打开客户端等登录完成，
+//! 也可以直接读取本机登录；本机登录只读解密，手工粘贴的凭据用 Windows 加密保存。
 use super::{Account, Amount, Config, Provider, Snapshot, Window};
 use base64::Engine;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use serde_json::Value;
-use std::{fs, io::Read, path::PathBuf, sync::mpsc};
+use std::{fs, io::Read, path::PathBuf, sync::{mpsc, atomic::{AtomicBool, Ordering}, Arc}, time::{Duration, Instant}};
 
 const ENDPOINT: &str = "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage";
 /// 客户端登录信息保存在 globalStorage 的这个键下，值是下面信封的 base64。
@@ -288,6 +289,8 @@ pub enum LoginSource {
     Local,
     /// 粘贴 storage.json 的加密登录值、登录信息 JSON 或登录令牌。
     Pasted(String),
+    /// 打开 Trae CN 客户端，等待用户在里面完成登录后自动连接。
+    Wait,
 }
 
 /// 验证结果不立即落盘；只有仍打开的连接窗口才提交保存。
@@ -360,13 +363,96 @@ impl Validated {
     }
 }
 
+/// 打开 Trae CN 客户端，让用户在里面完成登录。
+#[cfg(windows)]
+fn open_client() -> Result<(), String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let mut candidates: Vec<PathBuf> = crate::smtc::player_process::pids_named("Trae CN.exe").into_iter()
+        .filter_map(crate::smtc::player_process::image_path).map(PathBuf::from).collect();
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(base).join("Programs").join("Trae CN").join("Trae CN.exe"));
+    }
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(key) {
+            candidates.push(PathBuf::from(base).join("Trae CN").join("Trae CN.exe"));
+        }
+    }
+    let path = candidates.into_iter().find(|path| path.is_file())
+        .ok_or("未找到 Trae CN 客户端，请手动打开客户端登录")?;
+    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if result.0 as isize <= 32 {
+        return Err("无法打开 Trae CN 客户端，请手动打开后重试".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_client() -> Result<(), String> {
+    Err("Trae CN 登录暂仅支持 Windows".into())
+}
+
+/// 打开客户端后每秒读取一次本机登录，登录完成即验证并返回；取消或超时会结束等待。
+fn wait_for_login(alias: &str, expected: Option<&str>, cancel: &AtomicBool) -> Result<Validated, String> {
+    if storage_path().is_none_or(|path| !path.is_file()) {
+        return Err("未找到 Trae CN 客户端数据目录，请先安装并登录客户端".into());
+    }
+    let _ = open_client();
+    let started = Instant::now();
+    let mut reason = String::new();
+    while started.elapsed() < Duration::from_secs(600) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消 Trae CN 登录".into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let (source, login) = match local() {
+            Ok(found) => found,
+            Err(error) => { reason = error; continue; }
+        };
+        let Some(user) = login.user else { reason = FORMAT_ERROR.to_owned(); continue; };
+        let reference = slot(&user);
+        if expected.is_some_and(|slot| slot != reference) {
+            reason = "Trae CN 客户端已登录另一个账号，请切换到原账号".into();
+            continue;
+        }
+        // 刚登录时客户端可能还没写完凭据，验证不通过就继续等下一次。
+        match request(&super::http_agent(), &login.token).map_err(|error| error.0).and_then(|value| parse(&value)) {
+            Ok(snapshot) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("已取消 Trae CN 登录".into());
+                }
+                return Ok(Validated {
+                    alias: alias.to_owned(), token: login.token, slot: reference, source, snapshot,
+                    expected: expected.map(str::to_owned),
+                });
+            }
+            Err(error) => reason = error,
+        }
+    }
+    Err(if reason.is_empty() {
+        "等待 Trae CN 登录超时，请确认客户端已登录后重试".into()
+    } else {
+        format!("等待 Trae CN 登录超时：{reason}")
+    })
+}
+
 pub struct Connect {
     rx: mpsc::Receiver<Result<Validated, String>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Connect {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Connect {
     pub fn start(alias: String, source: LoginSource, expected: Option<String>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = cancel.clone();
         std::thread::spawn(move || {
             let result = (|| match source {
                 LoginSource::Local => {
@@ -391,10 +477,11 @@ impl Connect {
                     }
                     Ok(Validated { alias, token: login.token, slot: reference, source: PathBuf::new(), snapshot, expected })
                 }
+                LoginSource::Wait => wait_for_login(&alias, expected.as_deref(), &worker),
             })();
             let _ = tx.send(result);
         });
-        Self { rx }
+        Self { rx, cancel }
     }
 
     pub fn poll(&self) -> Option<Result<Validated, String>> {
@@ -519,5 +606,19 @@ mod tests {
         let window = windows[0];
         println!("Trae CN 剩余 {:?}，比例 {}%", window.amount, window.remaining);
         assert!(window.amount.is_some());
+    }
+
+    #[test]
+    #[ignore="只读验证“登录并连接”的等待逻辑：本机已登录时应自动接上"]
+    fn trae_wait_for_login_connects_existing_local_login() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let validated = wait_for_login("Trae CN", None, &cancel).expect("本机已登录时应自动连接");
+        println!("等待 {} 毫秒后自动连接", started.elapsed().as_millis());
+        assert!(validated.snapshot.windows[0].amount.is_some());
+        assert_eq!(validated.slot.len(), 64);
+        assert!(validated.source.is_file());
+        cancel.store(true, Ordering::Relaxed);
     }
 }
