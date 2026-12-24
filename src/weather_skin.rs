@@ -155,14 +155,33 @@ fn falling(seed: u32, speed: f32, time: f64) -> Pos2 {
 }
 
 fn snowfall(mesh: &mut Mesh, rect: Rect, radius: f32, time: f64) {
-    for i in 0..(FIELD.area() / 700.0) as u32 {
+    for i in 0..(FIELD.area() / 820.0) as u32 {
         let seed = i * 6 + 1301;
-        let mut center = falling(seed, 7.0 + 7.0 * noise(seed + 1), time);
-        center.x += ((time * 0.6) as f32 + noise(seed + 2) * 6.3).sin() * 4.0;
+        let depth = noise(seed + 4);
+        let near = depth * depth;
+        let speed = 5.5 + 8.5 * (0.35 + 0.65 * near);
+        let mut center = falling(seed, speed, time);
+        let freq = 0.45 + 0.55 * noise(seed + 1);
+        let sway = 3.0 + 4.5 * near;
+        center.x += ((time * f64::from(freq)) as f32 + noise(seed + 2) * std::f32::consts::TAU).sin() * sway;
         if !rect.contains(center) { continue; }
-        let size = 0.5 + 0.8 * noise(seed + 4);
-        let cover = halo_coverage(rect, radius, center, size + 0.6);
-        if cover > 0.05 { soft_dot(mesh, center, Vec2::splat(size + 0.4), 0.5, tint([235, 243, 255], 0.5 * cover)); }
+        let size = 0.45 + 1.15 * near;
+        let halo_r = size * if near > 0.45 { 2.0 } else { 1.45 } + 0.35;
+        let cover = halo_coverage(rect, radius, center, halo_r);
+        if cover <= 0.05 { continue; }
+        let twinkle = 0.86 + 0.14 * ((time * 0.9) as f32 + noise(seed + 3) * std::f32::consts::TAU).sin();
+        let shade = (0.20 + 0.24 * noise(seed + 5)) * twinkle * cover;
+        if near > 0.45 {
+            // 较大雪花分柔焦外晕、轻微偏移雪团与亮芯，避免硬边平顶圆点。
+            let angle = noise(seed + 3) * std::f32::consts::TAU + (time * 0.35) as f32;
+            let (sin, cos) = angle.sin_cos();
+            let puff = vec2(cos, sin) * (size * 0.34);
+            soft_dot(mesh, center, Vec2::splat(halo_r), 0.12, tint([214, 230, 252], shade * 0.42));
+            soft_dot(mesh, center + puff, Vec2::splat(size * 0.95), 0.18, tint([234, 243, 255], shade * 0.55));
+            soft_dot(mesh, center - puff * 0.7, Vec2::splat(size * 0.85), 0.18, tint([245, 250, 255], shade * 0.68));
+        } else {
+            soft_dot(mesh, center, Vec2::splat(halo_r), 0.22, tint([224, 237, 255], shade * 0.88));
+        }
     }
 }
 
