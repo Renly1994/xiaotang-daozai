@@ -100,6 +100,8 @@ fn leading(text: &str, now: NaiveDateTime, strict: bool) -> Option<(NaiveDateTim
         Some((mut hour, minute)) => {
             match part {
                 Some("下午" | "傍晚" | "晚上") if hour < 12 => hour += 12,
+                // 凌晨、傍晚和晚上的 12 点是午夜，不是正午。
+                Some("凌晨" | "傍晚" | "晚上") if hour == 12 => hour = 0,
                 Some("中午") if hour < 3 => hour += 12,
                 // 只说「三点」时，办公场景默认指下午。
                 None if found.name("ch").is_some() && (1..7).contains(&hour) => hour += 12,
@@ -174,6 +176,11 @@ mod tests {
             ("三点二十开会", "开会", "12-22 15:20"),
             ("三点二十 开会", "开会", "12-22 15:20"),
             ("周一 复盘", "复盘", "12-28 09:00"),
+            ("凌晨12点 开会", "开会", "12-23 00:00"),
+            ("晚上12点 收工", "收工", "12-23 00:00"),
+            ("晚上12点半 复盘", "复盘", "12-23 00:30"),
+            ("明天凌晨12点 喝水", "喝水", "12-23 00:00"),
+            ("明天晚上12点 收工", "收工", "12-23 00:00"),
         ] {
             assert_eq!(at(text), (title.into(), due.into()), "{text}");
         }
