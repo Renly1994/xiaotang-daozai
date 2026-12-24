@@ -386,7 +386,7 @@ fn snapshot_details(snapshot:&Snapshot)->String{
     let mut lines=Vec::new();let now=chrono::Local::now();
     if snapshot.antigravity.as_ref().is_none_or(|details| details.groups.is_empty()) {
         for w in snapshot.windows.iter().chain(snapshot.extra.iter()){
-            let value=if snapshot.antigravity.is_some(){w.value_text()}else{format!("{:.1}%",w.remaining)};
+            let value=if snapshot.antigravity.is_some()||w.amount.is_some(){w.value_text()}else{format!("{:.1}%",w.remaining)};
             lines.push(crate::tr!("{}：剩余 {} · {}", "{}: {} left · {}";w.display_label(),value,reset_text(w.reset,&now)));
         }
     }
@@ -821,8 +821,9 @@ impl App {
                     let y=83.0+i as f32*23.0;let color=if w.remaining<=0.0{Color32::from_rgb(255,166,77)}else{displayed.iter().position(|v|**v==**w).map(|slot|colors[slot]).unwrap_or(theme::GRAY)};
                     c.circle(159.0,y-4.0,2.5,color);
                     c.text(168.0,y,&c.fit(&w.display_label(),11.0,W::Semibold,114.0),11.0,W::Semibold,theme::WHITE,H::Left);
-                    let value=if antigravity{w.value_text()}else{format!("{:.0}%",w.remaining)};
-                    c.text(355.0,y,&value,17.0,W::Semibold,if w.remaining<=0.0{color}else{theme::WHITE},H::Right);
+                    let value=if antigravity||w.amount.is_some(){w.value_text()}else{format!("{:.0}%",w.remaining)};
+                    let value_size=if w.amount.is_some(){13.0}else{17.0};
+                    c.text(355.0,y,&value,value_size,W::Semibold,if w.remaining<=0.0{color}else{theme::WHITE},H::Right);
                     c.text(168.0,y+12.0,&c.fit(&reset_text(w.reset,&now),9.0,W::Regular,187.0),9.0,W::Regular,theme::GRAY,H::Left);
                 }
                 let details=c.hit(309.0,51.0,48.0,20.0,("api-quota-details",&a.id)).on_hover_text(snapshot_details(snapshot)).clicked();
