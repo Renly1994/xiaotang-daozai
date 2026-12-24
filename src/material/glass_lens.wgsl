@@ -100,31 +100,127 @@ fn studio_reflections(uv: vec2<f32>, size: vec2<f32>, phase: f32, open: f32, dis
 }
 
 // ---------- 落雪：同一块透镜，边缘结霜，雪花落到下沿积起来 ----------
-fn snow_hash(q: vec2<f32>) -> f32 {
-    var v = fract(q * vec2<f32>(123.34, 456.21));
-    v += dot(v, v + 45.32);
-    return fract(v.x * v.y);
-}
-fn snow_hash3(q: vec2<f32>) -> vec3<f32> {
-    return vec3<f32>(snow_hash(q), snow_hash(q + 17.1), snow_hash(q + 41.7));
+// 使用位精确的整数 PCG 哈希，避免各显卡/编译器 FMA 舍入差异在噪声格边界撕出拼接缝。
+fn snow_pcg4(p: vec2<i32>, layer: i32) -> vec4<f32> {
+    let ux = bitcast<u32>(p.x);
+    let uy = bitcast<u32>(p.y);
+    let uz = bitcast<u32>(layer);
+    var v = vec4<u32>(ux, uy, uz, ux * 19u + uy * 37u + uz * 101u + 7u);
+    v = v * 1664525u + vec4<u32>(1013904223u);
+    v.x += v.y * v.w;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v.w += v.y * v.z;
+    v ^= v >> vec4<u32>(16u);
+    v.x += v.y * v.w;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v.w += v.y * v.z;
+    return vec4<f32>(v >> vec4<u32>(8u)) * (1.0 / 16777216.0);
 }
 fn snow_noise(q: vec2<f32>) -> f32 {
-    let i = floor(q);
-    let f = fract(q);
-    let s = f * f * (3.0 - 2.0 * f);
-    return mix(mix(snow_hash(i), snow_hash(i + vec2<f32>(1.0, 0.0)), s.x),
-        mix(snow_hash(i + vec2<f32>(0.0, 1.0)), snow_hash(i + 1.0), s.x), s.y);
+    let cell = floor(q);
+    let i = vec2<i32>(cell);
+    let f = q - cell;
+    // 五次 Hermite 曲线保证一阶与二阶导数在格边界都为零，消除马赫带格纹。
+    let s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = snow_pcg4(i, 11).x;
+    let b = snow_pcg4(i + vec2<i32>(1, 0), 11).x;
+    let c = snow_pcg4(i + vec2<i32>(0, 1), 11).x;
+    let d = snow_pcg4(i + vec2<i32>(1, 1), 11).x;
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+fn snow_frost(q: vec2<f32>) -> f32 {
+    let r = vec2<f32>(0.8 * q.x - 0.6 * q.y, 0.6 * q.x + 0.8 * q.y);
+    return 0.62 * snow_noise(q) + 0.38 * snow_noise(r * 2.13 + vec2<f32>(13.7, -9.2));
 }
 fn fall(high: f32, low: f32, v: f32) -> f32 {
     return 1.0 - smoothstep(low, high, v);
 }
 fn snow_blur(p: vec2<f32>, r: f32) -> vec3<f32> {
-    var sum = sample_backdrop(p) * 2.0;
+    // 双环高斯加权模糊，避免背景窗边和文字在磨砂里出现重影拼接台阶。
+    var sum = sample_backdrop(p) * 0.16;
+    for (var i = 0; i < 6; i += 1) {
+        let a = f32(i) * 1.0471976 + 0.2617994;
+        sum += sample_backdrop(p + vec2<f32>(cos(a), sin(a)) * (r * 0.44)) * 0.08;
+    }
     for (var i = 0; i < 8; i += 1) {
         let a = f32(i) * 0.7853982;
-        sum += sample_backdrop(p + vec2<f32>(cos(a), sin(a)) * r * (0.55 + 0.45 * f32(i % 2)));
+        sum += sample_backdrop(p + vec2<f32>(cos(a), sin(a)) * (r * 0.92)) * 0.045;
     }
-    return sum * 0.1;
+    return sum;
+}
+fn snow_layer(
+    local: vec2<f32>,
+    t: f32,
+    cell_size: f32,
+    fall_speed: f32,
+    r_min: f32,
+    r_max: f32,
+    density: f32,
+    alpha_scale: f32,
+    organic: f32,
+    layer_id: i32,
+) -> vec2<f32> {
+    let q = local + vec2<f32>(-t * (fall_speed * 0.14), -t * fall_speed);
+    let u = q / cell_size;
+    let base = vec2<i32>(floor(u - vec2<f32>(0.5)));
+    var total_alpha = 0.0;
+    var total_core = 0.0;
+    // 遍历 2×2 邻域，雪花独立摆动与柔焦光晕跨过格边时不会被裁断，也消除规则网格感。
+    for (var oy = 0; oy < 2; oy += 1) {
+        for (var ox = 0; ox < 2; ox += 1) {
+            let cell = base + vec2<i32>(ox, oy);
+            let h = snow_pcg4(cell, layer_id);
+            if (h.w > density) {
+                continue;
+            }
+            let h2 = snow_pcg4(cell, layer_id + 97);
+            let freq = 0.42 + 0.48 * h2.x;
+            let phase = h2.y * 6.2831853;
+            let sway = sin(t * freq + phase) * (cell_size * 0.11);
+            let bob = cos(t * (freq * 0.7) + phase) * (cell_size * 0.03);
+            let center = (vec2<f32>(cell) + vec2<f32>(0.16) + 0.68 * h.xy) * cell_size + vec2<f32>(sway, bob);
+            let delta = q - center;
+            let r = mix(r_min, r_max, h.z * h.z);
+            let max_r = r * 3.1;
+            let dist2 = dot(delta, delta);
+            if (dist2 > max_r * max_r) {
+                continue;
+            }
+            var shape = 0.0;
+            var core = 0.0;
+            if (organic > 0.5) {
+                // 近景较大雪花：缓慢翻滚的多瓣不规则柔团 + 柔和虚焦光晕，避免生硬平顶圆片。
+                let spin = h2.z * 6.2831853 + t * (0.28 + 0.35 * h2.w) * select(-1.0, 1.0, h2.x > 0.5);
+                let cs = cos(spin);
+                let sn = sin(spin);
+                let rot = vec2<f32>(delta.x * cs - delta.y * sn, delta.x * sn + delta.y * cs) / r;
+                let p0 = exp(-2.3 * dot(rot, rot));
+                let d1 = rot - vec2<f32>(0.34, 0.14);
+                let d2 = rot - vec2<f32>(-0.26, 0.30);
+                let d3 = rot - vec2<f32>(-0.12, -0.34);
+                let lobes = 0.52 * exp(-3.4 * dot(d1, d1))
+                    + 0.44 * exp(-3.6 * dot(d2, d2))
+                    + 0.38 * exp(-3.8 * dot(d3, d3));
+                let halo = 0.34 * exp(-0.72 * dot(rot, rot));
+                shape = clamp(p0 * 0.62 + lobes * 0.38 + halo * 0.42, 0.0, 1.0);
+                core = p0;
+            } else {
+                // 远中景细雪：自然高斯亮芯配淡柔边。
+                let u2 = dist2 / (r * r);
+                let c = exp(-2.6 * u2);
+                let h_glow = 0.28 * exp(-0.85 * u2);
+                shape = clamp(c * 0.85 + h_glow, 0.0, 1.0);
+                core = c;
+            }
+            let twinkle = 0.86 + 0.14 * sin(t * (0.9 + h2.w * 0.8) + h2.z * 6.2831853);
+            let strength = alpha_scale * (0.50 + 0.50 * h2.w) * twinkle * shape;
+            total_alpha = total_alpha + strength * (1.0 - total_alpha);
+            total_core = max(total_core, core * strength);
+        }
+    }
+    return vec2<f32>(total_alpha, total_core);
 }
 fn snowfall(p: vec2<f32>, distance: f32, normal: vec2<f32>, ppp: f32, seam: f32) -> vec4<f32> {
     let t = frame.env.x * param(0u);
@@ -137,47 +233,80 @@ fn snowfall(p: vec2<f32>, distance: f32, normal: vec2<f32>, ppp: f32, seam: f32)
     let local = (p - frame.body.xy - anchor) / ppp;
     let depth = max(-distance, 0.0) / ppp;
     let middle = min(half_size.x, half_size.y) / ppp;
-    // 法线在中轴处会突变，宽光在到达中轴前收完。
-    let inward = 1.0 - smoothstep(middle * 0.15, middle * 0.92, depth);
-    let edge = exp(-depth / 6.0) * seam * inward;
+    let open = smoothstep(0.0, 1.0, frame.shape.y);
+    let size_pt = max(frame.body.zw / ppp, vec2<f32>(1.0));
+    let pos_pt = (p - frame.body.xy) / ppp;
+    let d_l = max(pos_pt.x, 0.0);
+    let d_r = max(size_pt.x - pos_pt.x, 0.0);
+    let d_t = max(pos_pt.y, 0.0);
+    let d_b = max(size_pt.y - pos_pt.y, 0.0);
+    let docked = frame.notch.z > 0.5;
+    let dock = frame.count.y;
+    let seam_d = select(1e6, vec4<f32>(d_t, d_l, d_r, d_b)[dock], docked);
+    let dock_fade = select(1.0, smoothstep(0.0, min(28.0, middle * 0.48), seam_d), docked);
+    let eff_seam = min(seam, dock_fade);
+    // 用各条自由边的指数衰减合成处处光滑的内部法线，彻底消除四角与中轴的 45° 折痕。
+    let spread = clamp(middle * 0.34, 6.0, 22.0);
+    let wl = exp(-d_l / spread) * select(1.0, 0.0, docked && dock == 1u);
+    let wr = exp(-d_r / spread) * select(1.0, 0.0, docked && dock == 2u);
+    let wt = exp(-d_t / spread) * select(1.0, 0.0, docked && dock == 0u);
+    let wb = exp(-d_b / spread) * select(1.0, 0.0, docked && dock == 3u);
+    let raw_n = vec2<f32>(wr - wl, wb - wt);
+    let smooth_n = raw_n / sqrt(dot(raw_n, raw_n) + 0.06);
+    let edge = exp(-depth / 6.5) * eff_seam;
     let base = mix(vec3<f32>(0.050, 0.060, 0.088), vec3<f32>(param(10u), param(11u), param(12u)), 0.09);
     let alpha = 1.0 - smoothstep(-0.65, 0.65, distance);
     let plate = param(1u) < 0.5;
 
     var color = base;
     if (plate) {
-        let bent = snow_blur(p - normal * edge * 15.0 * ppp, 7.0 * ppp);
+        let bent = snow_blur(p - smooth_n * edge * 13.0 * ppp, 7.5 * ppp);
         let bright = dot(bent, vec3<f32>(0.2126, 0.7152, 0.0722));
-        color = mix(bent, base, clamp(0.70 + 0.14 * smoothstep(0.3, 1.0, bright) - edge * 0.16, 0.0, 1.0));
+        color = mix(bent, base, clamp(0.70 + 0.14 * smoothstep(0.3, 1.0, bright) - edge * 0.15, 0.0, 1.0));
     }
-    let lit = max(dot(normal, toward), 0.0);
-    let back = max(-dot(normal, toward), 0.0);
+    let rim_lit = max(dot(normal, toward), 0.0);
+    let rim_back = max(-dot(normal, toward), 0.0);
+    let body_lit = max(dot(smooth_n, toward), 0.0);
+    let body_back = max(-dot(smooth_n, toward), 0.0);
     let along = dot(relative, toward) * 0.8;
-    color += sun * seam * (lit * lit * exp(-depth / 1.5) * 0.95 + lit * exp(-depth / 15.0) * inward * 0.30
-        + back * back * exp(-depth / 1.1) * 0.32 + 0.05 * exp(-depth));
+    color += sun * eff_seam * (
+        rim_lit * rim_lit * exp(-depth / 1.5) * 0.90
+        + body_lit * exp(-depth / 15.0) * 0.28
+        + rim_back * rim_back * exp(-depth / 1.1) * 0.28
+        + body_back * exp(-depth / 12.0) * 0.06
+        + 0.045 * exp(-depth)
+    );
     let glow = (along - 0.68 - 0.05 * sin(t * 0.35)) * 2.7;
     let sheen = (along + 0.12 + 0.05 * sin(t * 0.27)) * 9.0;
     color += sun * (0.13 * exp(-glow * glow) + 0.045 * exp(-sheen * sheen));
 
-    color = mix(color, vec3<f32>(0.86, 0.92, 1.0), 0.20 * snow_noise(local * 0.05 + t * 0.08) * exp(-depth / 26.0) * seam);
-    for (var i = 0; i < 2; i += 1) {
-        let f = f32(i);
-        let s = 30.0 + f * 22.0;
-        let q = local + vec2<f32>(sin(t * 0.5 + local.y * 0.02 + f) * 5.0, -t * (7.0 + f * 5.0));
-        let h = snow_hash3(floor(q / s) + f * 9.0);
-        let r = 0.7 + f * 0.5 + 0.5 * h.z;
-        color = mix(color, vec3<f32>(1.0), 0.42 * fall(r, r * 0.3, length(fract(q / s) * s - s * (0.2 + 0.6 * h.xy))) * smoothstep(1.0, 4.0, depth));
-    }
+    let frost = snow_frost(local * 0.044 + vec2<f32>(t * 0.014, -t * 0.009));
+    color = mix(color, vec3<f32>(0.85, 0.91, 0.99), 0.16 * smoothstep(0.24, 0.86, frost) * exp(-depth / 22.0) * eff_seam);
+
+    let flake_mask = smoothstep(1.2, 5.5, depth) * mix(1.0, 0.84, open);
+    let far_snow = snow_layer(local, t, 24.0, 5.5, 0.48, 0.90, 0.72, 0.36, 0.0, 17);
+    let mid_snow = snow_layer(local, t, 36.0, 8.5, 0.78, 1.38, 0.60, 0.54, 0.0, 43);
+    let near_snow = snow_layer(local, t, 62.0, 11.8, 1.30, 2.15, 0.36, 0.44, 1.0, 79);
+    color = mix(color, vec3<f32>(0.86, 0.92, 1.0), far_snow.x * flake_mask);
+    color = mix(color, vec3<f32>(0.93, 0.965, 1.0), mid_snow.x * flake_mask);
+    let near_tint = mix(vec3<f32>(0.85, 0.92, 1.0), vec3<f32>(0.98, 0.99, 1.0), clamp(near_snow.y * 2.5, 0.0, 1.0));
+    color = mix(color, near_tint, near_snow.x * flake_mask);
+
     // 雪总是积在下沿。下沿贴着屏幕时轮廓在屏幕外，改从岛体底部量起。
     let floor_depth = (frame.body.y + frame.body.w - p.y) / ppp;
     let docked_floor = param(9u);
-    let ledge = mix(smoothstep(0.35, 0.9, normal.y), 1.0, docked_floor);
-    let settled = mix(depth, floor_depth, docked_floor);
-    let height = 1.0 + 3.0 * snow_noise(vec2<f32>(local.x * 0.06, 2.0)) + 1.0 * snow_noise(vec2<f32>(local.x * 0.2, 5.0));
-    color = mix(color, mix(vec3<f32>(0.97, 0.98, 1.0), vec3<f32>(0.70, 0.80, 0.93), clamp(settled / height, 0.0, 1.0)),
-        ledge * fall(height + 0.7, height - 0.7, settled));
+    let side_dock = docked && (dock == 1u || dock == 2u);
+    let side_edge = select(0.0, 1.0 - smoothstep(4.0, 18.0, seam_d), side_dock);
+    let ledge_n = mix(normal.y, smooth_n.y, side_edge);
+    let ledge = mix(smoothstep(0.35, 0.9, ledge_n), 1.0, docked_floor);
+    let settled = mix(depth, floor_depth, max(docked_floor, side_edge));
+    let height = 1.2 + 2.6 * snow_noise(vec2<f32>(local.x * 0.045, 2.0)) + 0.9 * snow_noise(vec2<f32>(local.x * 0.14, 5.0));
+    let snow_t = clamp(settled / max(height, 0.001), 0.0, 1.0);
+    color = mix(color, mix(vec3<f32>(0.97, 0.985, 1.0), vec3<f32>(0.76, 0.85, 0.96), snow_t * snow_t),
+        ledge * fall(height + 0.85, height - 0.85, settled));
     // 细微颗粒避免暗部渐变出现色带。
-    color += (snow_hash(p + fract(t)) - 0.5) * 0.010;
+    let dither = snow_pcg4(vec2<i32>(floor(p)), i32(floor(t * 60.0)) & 63).x - 0.5;
+    color += dither * 0.008;
     color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
     let opacity = select(0.90, 1.0, plate) * alpha;
     return vec4<f32>(color * opacity, opacity);
