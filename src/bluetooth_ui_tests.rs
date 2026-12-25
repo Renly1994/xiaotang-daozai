@@ -888,9 +888,21 @@ fn wireless_compat_settings_follow_install_and_switch() {
         crate::bt::Candidate{id:"usb:OTHER".into(),usb:"1532:00B3".into(),name:"Razer HyperPolling".into(),
             known:true,route:"None".into(),hid:vec![]},
     ]).unwrap();
-    h.app.wireless_devices=vec![Device{id:format!("{id}#mouse"),..powered_receiver_fixture()}];
+    let mut keyboard=Device{id:format!("{id}#keyboard"),..powered_receiver_fixture()};
+    let reading=keyboard.reading.as_mut().unwrap();
+    reading.observed-=std::time::Duration::from_secs(60);
+    h.app.wireless_devices=vec![keyboard];
     for _ in 0..3 {frame(&mut h,wireless);}
-    assert!(texts(&h).iter().any(|s|s.contains("已识别 2 个接收器 · 1 个读到电量")));
+    let labels=texts(&h);
+    assert!(labels.iter().any(|s|s.contains("当前仅能识别型号，无法读取电量")));
+    assert!(labels.iter().any(|s|s=="上次读取 72%"));
+    assert!(labels.iter().any(|s|s.contains("已识别 2 个接收器 · 1 个有电量数据")));
+    assert!(!labels.iter().any(|s|s=="核对电量"));
+    assert_eq!(labels.iter().filter(|s|s.as_str()=="反馈型号").count(),1);
+    save_preview(&h,"wireless-smart-recent.png");
+    h.app.wireless_devices[0].reading.as_mut().unwrap().observed=std::time::Instant::now();
+    for _ in 0..3 {frame(&mut h,wireless);}
+    assert!(!texts(&h).iter().any(|s|s.contains("上次读取")));
     save_preview(&h,"wireless-smart-match.png");
     action(&mut h,"核对电量");
     action(&mut h,"电量不准");

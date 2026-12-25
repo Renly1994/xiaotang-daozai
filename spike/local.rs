@@ -553,6 +553,17 @@ impl SourceInput {
     }
 }
 
+fn plugin_file_error(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return crate::tr!("插件文件访问被拒绝，请检查文件占用、目录权限和系统防护记录。{error}", "Plugin file access denied. Check for file locks, folder permissions and protection history. {error}";);
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        return crate::tr!("插件文件正被占用，请稍后重试。{error}", "Plugin file in use. Please try again later. {error}";);
+    }
+    error.to_string()
+}
+
 fn bounded(path: &Path, max: u64) -> Result<String> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -563,6 +574,18 @@ fn bounded(path: &Path, max: u64) -> Result<String> {
     }
     Ok(String::from_utf8(bytes)?)
 }
+
+// 只有尚未保存的偏好和原来就不兼容的格式可以回退到默认值。临时读失败时，写入前需要重新加载。
+fn read_preference<T: serde::de::DeserializeOwned + Default>(path: &Path, max: u64) -> Result<T> {
+    match bounded(path, max) {
+        Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
+        Err(error) => match error.downcast_ref::<std::io::Error>() {
+            Some(e) if e.kind() != std::io::ErrorKind::NotFound => Err(plugin_file_error(e).into()),
+            _ => Ok(T::default()),
+        },
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() <= 64
         && id.contains('.')
@@ -1590,9 +1613,7 @@ impl Package {
             if !self.manifest.has_capability("action") && status.has_interactions() {
                 return Err(fail("此插件未声明状态页交互能力"));
             }
-            if !status.valid() {
-                return Err(fail("状态页需要返回格式有效的 status 或 null"));
-            }
+            status.validate()?;
             self.manifest.check_action_links(status)?;
         }
         if let Some(canvas) = output.canvas.take() {
@@ -1894,8 +1915,8 @@ impl LocalPlugins {
             card_index: 0,
         };
         let read = (|| -> Result<()> {
-            fs::create_dir_all(&s.dir)?;
-            for item in fs::read_dir(&s.dir)? {
+            fs::create_dir_all(&s.dir).map_err(|e| plugin_file_error(&e))?;
+            for item in fs::read_dir(&s.dir).map_err(|e| plugin_file_error(&e))? {
                 let p = item?.path();
                 if p.extension().and_then(|v| v.to_str()) != Some("json") {
                     continue;
@@ -1909,8 +1930,13 @@ impl LocalPlugins {
                     continue;
                 }
                 // 快照中的脚本、包数据和设置字符串在 JSON 中还会转义。
-                let parsed = bounded(&p, font_assets::SNAPSHOT_LIMIT)
-                    .ok()
+                let contents = bounded(&p, font_assets::SNAPSHOT_LIMIT);
+                if let Some(error) = contents.as_ref().err().and_then(|e| e.downcast_ref::<std::io::Error>()) {
+                    // 暂时读不到文件时保留原记录，不能按损坏处理或允许重装覆盖。
+                    s.notice = plugin_file_error(error);
+                    continue;
+                }
+                let parsed = contents.ok()
                     .and_then(|v| {
                         let record = serde_json::from_str::<Record>(&v).ok()?;
                         (v.len() <= 4 * 1024 * 1024 || record.package.as_ref().is_some_and(|package| {
@@ -1960,6 +1986,40 @@ impl LocalPlugins {
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("local-{id}.json"))
     }
+
+    // 未能读取的记录既不能被重装覆盖，也不能按已卸载清除外观和常驻位置。
+    fn unreadable_record(&self, id: &str) -> bool {
+        valid_id(id) && !self.records.contains_key(id) && !self.invalid.contains(id)
+            && self.path(id).try_exists().unwrap_or(true)
+    }
+
+    fn persist_record(&mut self, id: &str, record: Option<&Record>) -> Result<()> {
+        let encoded = record.map(serde_json::to_vec).transpose()?;
+        let removed = record.is_none_or(|r| r.package.is_none());
+        let appearance = if removed || record.is_some_and(|r| !r.enabled) {
+            self.forget_appearance(id)?
+        } else {
+            None
+        };
+        #[cfg(feature = "sdk-material")]
+        let material = removed && self.selected_material_id() == Some(id);
+        #[cfg(feature = "sdk-material")]
+        if material { self.activate_material(None, false)?; }
+        let path = self.path(id);
+        let result = match encoded {
+            Some(bytes) => crate::model::atomic_write(&path, &bytes),
+            None => fs::remove_file(path),
+        };
+        if let Err(error) = result {
+            // 外观选择和安装记录分开保存。写入或删除失败时恢复原来的选择。
+            if let Some(previous) = appearance { self.save_appearance(previous)?; }
+            #[cfg(feature = "sdk-material")]
+            if material { self.activate_material(Some(id), false)?; }
+            return Err(plugin_file_error(&error).into());
+        }
+        Ok(())
+    }
+
     fn put(&mut self, id: &str, r: Record) -> Result<()> {
         if r.enabled && r.package.as_ref().is_some_and(|p| p.manifest.is_mail_view())
             && self.records.iter().any(|(other, record)| other != id && record.enabled
@@ -1981,20 +2041,18 @@ impl LocalPlugins {
         {
             return Err(fail("只能启用一个快捷切换插件，请先停用当前使用的插件"));
         }
-        if !r.enabled || r.package.is_none() {
-            self.forget_appearance(id)?;
-        }
-        let encoded = serde_json::to_vec(&r)?;
-        let pin_on_install = r.package.as_ref().is_some_and(|pkg| pkg.manifest.is_pinned_component())
-            && !self.is_pinned_component(id) && !self.pinned.order.iter().any(|item| item == id);
+        let new_component = r.package.as_ref().is_some_and(|pkg| pkg.manifest.is_pinned_component())
+            && !self.is_pinned_component(id);
+        if new_component { self.pinned.ensure_order(&self.dir)?; }
+        let pin_on_install = new_component && !self.pinned.order.iter().any(|item| item == id);
         if pin_on_install {
             let mut order = self.pinned.order.clone();
             order.push(id.to_owned());
             self.pinned.save(&self.dir, order)?;
         }
-        if let Err(error) = crate::model::atomic_write(&self.path(id), &encoded) {
+        if let Err(error) = self.persist_record(id, Some(&r)) {
             if pin_on_install { self.set_pinned(id, false)?; }
-            return Err(error.into());
+            return Err(error);
         }
         self.records.insert(id.into(), r);
         self.restore_pins();
@@ -2131,7 +2189,7 @@ impl LocalPlugins {
             crate::model::atomic_write(
                 &self.dir.join("active-material.json"),
                 &serde_json::to_vec(&id)?,
-            )?;
+            ).map_err(|e| plugin_file_error(&e))?;
             self.selected_material = id.map(str::to_owned);
         }
         Ok(())
@@ -2205,6 +2263,9 @@ impl LocalPlugins {
     }
     pub(crate) fn install(&mut self, path: &Path) -> Result<()> {
         let path = path.canonicalize()?;
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+            return Err(fail(crate::tr!("请先解压插件 ZIP，再选择解压目录中的 plugin.json。", "Extract the plugin ZIP first, then select plugin.json in the extracted folder.")));
+        }
         let pkg = Package::read(&path)?;
         if pkg.manifest.is_wireless() {
             return Err(fail("请从插件集市安装无线设备兼容包"));
@@ -2251,7 +2312,7 @@ impl LocalPlugins {
             record.storage = old.storage.clone();
             record.notice_history = old.notice_history.clone();
             record.values = old.values.clone();
-        } else if self.path(&id).exists() && !self.invalid.contains(&id) {
+        } else if self.unreadable_record(&id) {
             return Err(fail("已有无法读取的插件记录"));
         }
         record.values = pkg.settings_values(&record.values);
@@ -2496,10 +2557,6 @@ impl LocalPlugins {
     }
 
     fn finish_uninstall(&mut self, id: &str, keep: bool, mut r: Record) -> Result<()> {
-        #[cfg(feature = "sdk-material")]
-        if self.selected_material.as_deref() == Some(id) {
-            self.activate_material(None, false)?;
-        }
         if keep {
             r.package = None;
             r.enabled = false;
@@ -2517,8 +2574,7 @@ impl LocalPlugins {
             r.status_page_settings_hidden = false;
             self.put(id, r)?
         } else {
-            self.forget_appearance(id)?;
-            fs::remove_file(self.path(id))?;
+            self.persist_record(id, None)?;
             self.records.remove(id);
             if r.is_page_shortcuts() {
                 self.refresh_page_shortcuts();

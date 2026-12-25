@@ -15,6 +15,8 @@ mod receivers;
 #[cfg(windows)]
 pub(crate) use receivers::Candidate;
 #[cfg(windows)]
+pub(crate) const MATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
+#[cfg(windows)]
 pub(crate) mod halo_component;
 #[cfg(windows)]
 mod halo_worker;

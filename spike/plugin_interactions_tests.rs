@@ -347,6 +347,17 @@ function refresh() {
 }
 
 #[test]
+fn notice_error_includes_path_and_length_without_title_text() -> Result<()> {
+    let mut notice: ScriptNotice = serde_json::from_value(json!({
+        "id":"one", "title":"私".repeat(41)
+    }))?;
+    let error = notice.validate(&mut Vec::new()).unwrap_err().to_string();
+    assert!(error.contains("notice.title") && error.contains("41") && error.contains("40"), "{error}");
+    assert!(!error.contains('私'));
+    Ok(())
+}
+
+#[test]
 fn failed_action_keeps_status_storage_and_draft_for_retry() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut manifest: Value = serde_json::from_str(MANIFEST)?;

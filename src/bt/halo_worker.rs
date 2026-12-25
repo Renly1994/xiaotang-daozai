@@ -105,9 +105,29 @@ pub(super) struct Snapshot {
     pub devices: Vec<Reading>,
 }
 
+impl Snapshot {
+    fn next_poll(&self, targets: &Targets, match_started: Option<Instant>) -> Instant {
+        // 组件在按键或设备唤醒后能自行采样，但要等本体下一次请求才会返回读数。
+        if let Some(start) = match_started {
+            let end = start + super::MATCH_WINDOW;
+            if self.observed < end && targets.receivers.iter().any(|receiver| {
+                !self.devices.iter().any(|r| {
+                    r.usb_instance.as_deref() == Some(receiver.usb_instance.as_str())
+                        && r.level.is_some() && r.online != Some(false)
+                        && r.sampled_at.is_some_and(|at| at >= start)
+                })
+            }) {
+                return (self.observed + Duration::from_secs(3)).min(end);
+            }
+        }
+        self.observed + POLL_INTERVAL
+    }
+}
+
 #[derive(Default)]
 struct State {
     stopped: bool,
+    match_started: Option<Instant>,
     targets: Option<Arc<Targets>>,
     latest: Option<Arc<Snapshot>>,
 }
@@ -246,17 +266,19 @@ impl Worker {
             })
         });
         state.latest = None;
+        state.match_started = None;
         self.shared.changed.notify_all();
     }
 
     /// 让轮询线程提前读取，保留上次快照，避免重扫时岛上电量闪空。
-    pub(super) fn refresh(&self) {
+    pub(super) fn refresh(&self, start: Instant) {
         let mut state = self.shared.state();
         if let Some(targets) = &state.targets {
             state.targets = Some(Arc::new(Targets {
                 generation: targets.generation,
                 receivers: targets.receivers.clone(),
             }));
+            state.match_started = Some(start);
             self.shared.changed.notify_all();
         }
     }
@@ -544,6 +566,7 @@ fn exchange(
             shared.wait(state, CHECK.min(next_poll - started));
             continue;
         }
+        let match_started = state.match_started;
         drop(state);
         tx.try_send((id, targets.clone()))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -551,13 +574,11 @@ fn exchange(
             return Err(invalid_response());
         };
         let observed = Instant::now();
-        shared.publish(
-            &targets,
-            validate_reply(reply, id, &targets, started, observed)?,
-        );
+        let snapshot = validate_reply(reply, id, &targets, started, observed)?;
+        next_poll = snapshot.next_poll(&targets, match_started);
+        shared.publish(&targets, snapshot);
         previous = Some(targets);
         id += 1;
-        next_poll = observed + POLL_INTERVAL;
     }
 }
 
@@ -850,6 +871,34 @@ mod tests {
                 assert_eq!(reading.is_recent_sample(now), age == seconds);
             }
         }
+    }
+
+    #[test]
+    fn smart_match_collects_late_levels_for_each_receiver_then_resumes_normal_polls() {
+        let start = Instant::now();
+        let targets = Targets { generation: 1, receivers: vec![receiver(FIRST), receiver(SECOND)] };
+        let mouse = reading(Some(FIRST), true, Some(0));
+        let poll = |at, devices| validate_reply(reply(devices), 4, &targets, at, at).unwrap();
+        let first = poll(start, vec![mouse.clone()]);
+        assert_eq!(first.next_poll(&targets, None), start + POLL_INTERVAL);
+        let retry = first.next_poll(&targets, Some(start));
+        assert!(retry > start && retry < start + super::super::MATCH_WINDOW);
+        for kind in ["keyboard", "headset", "mouse", "gamepad"] {
+            let mut late = reading(Some(SECOND), true, Some(0));
+            late["kind"] = json!(kind);
+            late["level"] = Value::Null;
+            let identity = poll(retry, vec![mouse.clone(), late.clone()]);
+            let next = identity.next_poll(&targets, Some(start));
+            assert!(next > retry && next < start + super::super::MATCH_WINDOW);
+            late["level"] = json!(83);
+            let ready = poll(next, vec![mouse.clone(), late.clone()]);
+            assert_eq!(ready.next_poll(&targets, Some(start)), next + POLL_INTERVAL);
+            late["age_ms"] = json!(60_000);
+            let cached = poll(next, vec![mouse.clone(), late]);
+            assert!(cached.next_poll(&targets, Some(start)) <= start + super::super::MATCH_WINDOW);
+        }
+        let end = start + super::super::MATCH_WINDOW;
+        assert_eq!(poll(end, vec![]).next_poll(&targets, Some(start)), end + POLL_INTERVAL);
     }
 
     #[test]

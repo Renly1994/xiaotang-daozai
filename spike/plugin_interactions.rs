@@ -5,7 +5,7 @@ use crate::{
     paint::Card,
     plugin_canvas::{live::Hit, Kind, Node},
     plugin_canvas_ui::{LiveOptions, LiveResult},
-    plugin_status::{valid_text, StatusState},
+    plugin_status::{validate_text, StatusState},
     plugin_status_ui::{self, ClickTarget, Interaction, InteractionResponse},
 };
 use eframe::egui;
@@ -206,12 +206,8 @@ pub(super) struct ScriptNotice {
 
 impl ScriptNotice {
     pub(super) fn validate(&mut self, logs: &mut Vec<String>) -> Result<()> {
-        if !valid_text(&self.id, 128) {
-            return Err(fail("notice.id 需要 1 至 128 个字符，不能只含空白或包含控制字符"));
-        }
-        if !valid_text(&self.title, 40) {
-            return Err(fail("notice.title 需要 1 至 40 个字符，不能只含空白或包含控制字符"));
-        }
+        validate_text("notice.id", &self.id, 128)?;
+        validate_text("notice.title", &self.title, 40)?;
         if self.icon.as_deref().is_some_and(|icon| crate::plugin_setting_catalog::icon_path(icon).is_none()) {
             return Err(fail("notice.icon 须使用内置画布图标名称"));
         }

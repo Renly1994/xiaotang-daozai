@@ -660,6 +660,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要本机 Direct3D 12，检查落雪在各个停靠位置都积在下沿"]
+    fn dx12_snow_settles_on_the_bottom_everywhere() {
+        let state = dx12_state();
+        let mut pipeline = Pipeline::new(&state, super::super::GLASS_LENS_SHADER).unwrap();
+        let blue_first = matches!(state.target_format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut revision = 0;
+        for dock in Dock::ALL { for pill in [false, true] {
+            for (name, size, open) in [("bar", if dock.is_side() { [64.0, 120.0] } else { [420.0, 60.0] }, 0.0), ("panel", [838.0, 380.0], 1.0)] {
+                let (width, height) = (1024_usize, 480_usize);
+                let gap = if pill { 12.0 } else { 0.0 };
+                let at = match dock {
+                    Dock::Top => [(1024.0 - size[0]) / 2.0, gap], Dock::Bottom => [(1024.0 - size[0]) / 2.0, 480.0 - size[1] - gap],
+                    Dock::Left => [gap, (480.0 - size[1]) / 2.0], Dock::Right => [1024.0 - size[0] - gap, (480.0 - size[1]) / 2.0],
+                };
+                let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+                let body = egui::Rect::from_min_size(egui::pos2(at[0], at[1]), egui::vec2(size[0], size[1]));
+                let geometry = super::super::Geometry::from_rects(body, capture, (0, 0), 1.0).unwrap();
+                let mut bgra = Vec::new();
+                for y in 0..height { for x in 0..width {
+                    let page = x > 90 && x < 700;
+                    let ink = page && y % 26 > 16 && x > 140 && x < 560 + (y / 26 * 37) % 90;
+                    bgra.extend_from_slice(&if ink { [92, 78, 70, 255] } else if page { [250, 249, 248, 255] } else { [178, 132, 74, 255] });
+                } }
+                revision += 1;
+                let plate = CleanPlate { geometry, bgra, brightness: 0.7, revision };
+                let params = crate::weather_skin::lens_params(true, dock, pill);
+                let mut frame = Frame {
+                    capture: [0.0, 0.0, width as f32, height as f32], body: geometry.body, shape: [if open > 0.0 { 52.0 } else { 24.0 }, open, -1.0, -1.0],
+                    notch: [0.0, 20.0, if pill { 0.0 } else { 1.0 }, 0.0], env: [7.3, 0.7, 2.0, 1.0], ..Default::default()
+                };
+                for (index, value) in params.into_iter().enumerate() { frame.params[index / 4][index % 4] = value; }
+                let shape = pipeline.callback(capture, frame, Some(&plate), dock).unwrap();
+                let mut pixels = render_pixels(&state, capture, shape);
+                let mean = |x0: f32, x1: f32, y0: f32, y1: f32| {
+                    let (mut total, mut count) = (0_u64, 0_u64);
+                    for y in y0 as usize..y1 as usize { for x in x0 as usize..x1 as usize { let i = (y * width + x) * 4; total += pixels[i..i + 3].iter().map(|&v| u64::from(v)).sum::<u64>(); count += 3; } }
+                    total / count.max(1)
+                };
+                let (left, right) = (body.center().x - body.width() * 0.2, body.center().x + body.width() * 0.2);
+                let bottom = mean(left, right, body.bottom() - 3.0, body.bottom() - 1.0);
+                let top = mean(left, right, body.top() + 3.0, body.top() + 6.0);
+                assert!(bottom > 170 && bottom > top + 40, "{dock:?} {pill} {name}：下沿 {bottom}，上沿 {top}");
+                if open > 0.0 {
+                    let middle = mean(body.left() + 80.0, body.right() - 80.0, body.top() + 60.0, body.bottom() - 60.0);
+                    assert!(middle < 105, "{dock:?} 底色过亮：{middle}");
+                }
+                if let Some(dir) = std::env::var_os("DAOZAI_SNOW_PREVIEW") {
+                    for (pixel, behind) in pixels.chunks_exact_mut(4).zip(plate.bgra.chunks_exact(4)) {
+                        if blue_first { pixel.swap(0, 2); }
+                        let keep = 255 - u16::from(pixel[3]);
+                        for index in 0..3 { pixel[index] = pixel[index].saturating_add((u16::from(behind[2 - index]) * keep / 255) as u8); }
+                        pixel[3] = 255;
+                    }
+                    image::save_buffer(std::path::Path::new(&dir).join(format!("snow-{dock:?}-{}-{name}.png", if pill { "pill" } else { "notch" })), &pixels, width as u32, height as u32, image::ColorType::Rgba8).unwrap();
+                }
+            }
+        } }
+    }
+
+    #[test]
     #[ignore = "需要本机 Direct3D 12，显式检查展开态光纹是否贴合岛体"]
     fn dx12_lens_expanded_reflections_follow_the_island() {
         let state = dx12_state();

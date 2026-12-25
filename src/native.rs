@@ -30,6 +30,9 @@ mod capture;
 
 const SUBCLASS_ID: usize = 0x4E55_5341; // "DAOZAI"
 const ISLAND_HOTKEY_IDS: [i32; 2] = [0x4440, 0x4441];
+const OFFICE_HOTKEY_IDS: [i32; 2] = [0x4450, 0x4451];
+type HotkeySlot = std::thread::LocalKey<std::cell::Cell<Option<(HWND, i32, KeyCombination)>>>;
+type HotkeyFlag = std::thread::LocalKey<std::cell::Cell<bool>>;
 #[allow(dead_code)]
 const WS_EX_NOREDIRECTIONBITMAP: isize = 0x0020_0000;
 
@@ -88,6 +91,8 @@ thread_local! {
     static CLICK_THROUGH_HOLD: std::cell::Cell<ClickThroughHold> = std::cell::Cell::new(ClickThroughHold::default());
     static ISLAND_HOTKEY: std::cell::Cell<Option<(HWND, i32, KeyCombination)>> = const { std::cell::Cell::new(None) };
     static ISLAND_HOTKEY_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OFFICE_HOTKEY: std::cell::Cell<Option<(HWND, i32, KeyCombination)>> = const { std::cell::Cell::new(None) };
+    static OFFICE_HOTKEY_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGE_WHEEL_TARGET: std::cell::Cell<Option<(HWND,RECT)>> = const { std::cell::Cell::new(None) };
     static RESIZING_CROP: std::cell::Cell<Option<(HWND,bool)>> = const { std::cell::Cell::new(None) };
     /// 触摸展开会话期间临时安装的空白点击监看钩子（只在会话内安装，避免常驻全局鼠标钩子）。
@@ -672,8 +677,10 @@ unsafe extern "system" fn subclass(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    if msg == WM_HOTKEY && ISLAND_HOTKEY.get().is_some_and(|(owner, id, _)| owner == hwnd && wp.0 == id as usize) {
-        ISLAND_HOTKEY_PRESSED.set(!ISLAND_HOTKEY_PRESSED.get());
+    let bound = |slot: &'static HotkeySlot| msg == WM_HOTKEY && slot.get().is_some_and(|(owner, id, _)| owner == hwnd && wp.0 == id as usize);
+    let pressed: Option<&'static HotkeyFlag> = if bound(&ISLAND_HOTKEY) { Some(&ISLAND_HOTKEY_PRESSED) } else if bound(&OFFICE_HOTKEY) { Some(&OFFICE_HOTKEY_PRESSED) } else { None };
+    if let Some(pressed) = pressed {
+        pressed.set(!pressed.get());
         FG_CONTEXT.with_borrow(|context| {
             if let Some(context) = context { context.request_repaint_of(eframe::egui::ViewportId::ROOT); }
         });
@@ -989,6 +996,17 @@ impl Window {
         ISLAND_HOTKEY_PRESSED.replace(false)
     }
 
+    /// 快捷输入的全局快捷键；`None` 表示注销。
+    pub fn set_office_hotkey(&self, value: Option<&str>) -> bool {
+        let shortcut = match value.map(KeyCombination::parse_island) {
+            Some(None) => return false,
+            shortcut => shortcut.flatten(),
+        };
+        bind_hotkey(self.hwnd, shortcut, &OFFICE_HOTKEY, &OFFICE_HOTKEY_PRESSED, OFFICE_HOTKEY_IDS)
+    }
+
+    pub fn take_office_hotkey(&self) -> bool { OFFICE_HOTKEY_PRESSED.replace(false) }
+
     pub fn capture_exclusion_supported() -> bool { capture::supported() }
 
     pub fn set_capture_exclusion(&mut self, desired: bool) {
@@ -1217,25 +1235,25 @@ impl Window {
     /// `scale` 是主窗口的实际像素比（系统 DPI × 岛体大小），画布按它同步调整物理尺寸。
     /// `lane` 是任务栏模式的画布中线（物理像素）和画布高度（逻辑点），给出时不使用 `offset` 和 `shift`。
     /// `shift` 是 OLED 像素偏移的位移（物理像素），按当前停靠画面的屏幕余量收窄后叠加。
-    pub fn place_on_display(&mut self, scale:f32, bounds:crate::display_layout::Bounds, offset:f32, dock:crate::model::Dock, shift:(i32,i32), horizontal_width:f32, lane:Option<(i32,f32)>)->bool {
+    pub fn place_on_display(&mut self, scale:f32, bounds:crate::display_layout::Bounds, offset:f32, dock:crate::model::Dock, shift:(i32,i32), canvas:crate::display_layout::Canvas, lane:Option<(i32,f32)>)->bool {
         unsafe {
-            let horizontal_width=horizontal_width.max(crate::app::WIN_W);
+            let horizontal_width=canvas.width;
             // 顶部：水平居中 + 水平偏移；左右：贴边 + 竖直偏移，画布换成竖向的大小。
             let origin=if dock.is_side() {
-                crate::display_layout::side_origin(bounds,dock,(crate::side_dock::SIDE_W,crate::side_dock::SIDE_H),crate::side_dock::SIDE_HALF_EXTENT,scale,offset)
-            } else {crate::display_layout::horizontal_origin_for_width(bounds,dock,scale,offset,horizontal_width)};
+                crate::display_layout::side_origin(bounds,dock,canvas.side,crate::side_dock::SIDE_HALF_EXTENT,scale,offset)
+            } else {crate::display_layout::canvas_origin(bounds,dock,scale,offset,&canvas)};
             let Some((x,y))=origin else{return false;};
             // OLED 像素偏移只沿不贴边的一轴让开。位置拉满或屏幕太窄时少挪、不挪，
             // 贴边的一侧也保持严丝合缝，刘海不会和屏幕边缘裂开。
             let half=if dock.is_side() {crate::side_dock::SIDE_HALF_EXTENT}
-                else {crate::display_layout::horizontal_half_extent(horizontal_width)};
+                else {canvas.half_extent};
             let (back,forth)=crate::display_layout::shift_slack(bounds,scale,half,offset,dock);
             let (dx,dy)=(shift.0.clamp(-back,forth),shift.1.clamp(-back,forth));
-            let canvas_height=lane.map_or(crate::app::WIN_H,|(_,height)|height);
+            let canvas_height=lane.map_or(canvas.height,|(_,height)|height);
             let (x,y)=if let Some((center,_))=lane {
                 (center-(horizontal_width*scale/2.0).round() as i32,bounds.bottom-(canvas_height*scale).round() as i32)
             } else if dock.is_side() {(x,y+dy)} else {(x+dx,y)};
-            let (canvas_w,canvas_h)=if dock.is_side() {(crate::side_dock::SIDE_W,crate::side_dock::SIDE_H)}
+            let (canvas_w,canvas_h)=if dock.is_side() {canvas.side}
                 else {(horizontal_width+crate::app::CANVAS_W-crate::app::WIN_W,canvas_height)};
             let (w,h)=((canvas_w*scale).round() as i32,(canvas_h*scale).round() as i32);
             let full=RECT{left:0,top:0,right:w,bottom:h};
@@ -1259,8 +1277,8 @@ impl Window {
             }
             self.crop.canvas_changed|=self.crop.full!=Some(full) && self.crop.applied.is_some();
             self.crop.full=Some(full);
-            self.crop.wide_placement=(!dock.is_side() && horizontal_width>crate::app::WIN_W)
-                .then_some((horizontal_width,scale));
+            self.crop.wide_placement=if dock.is_side() {(canvas.side.0>crate::side_dock::SIDE_W).then_some((canvas.side.0,scale))}
+                else {(horizontal_width>crate::app::WIN_W).then_some((horizontal_width,scale))};
             self.crop.drag_wake.lock().unwrap_or_else(|e|e.into_inner()).canvas=self.canvas_rect();
             true
         }
@@ -1572,6 +1590,15 @@ impl Window {
             let bounds=self.canvas_rect().map(|mut rect|{
                 if let Some((width,scale))=self.crop.wide_placement {
                     // 浏览器避让以原有面板宽度为判断区间，保持实际屏幕中心和 DPI。
+                    if settings.dock.is_side() {
+                        let (middle,half)=((rect.top+rect.bottom)/2,(crate::side_dock::SIDE_H*scale/2.0).round() as i32);
+                        (rect.top,rect.bottom)=(middle-half,middle+half);
+                    }
+                    match settings.dock {
+                        crate::model::Dock::Left=>{rect.right=rect.left+(crate::side_dock::SIDE_W*scale).round() as i32;return rect;}
+                        crate::model::Dock::Right=>{rect.left=rect.right-(crate::side_dock::SIDE_W*scale).round() as i32;return rect;}
+                        _=>{}
+                    }
                     rect.left+=((width-crate::app::WIN_W)*scale/2.0).round() as i32;
                     rect.right=rect.left+(crate::app::CANVAS_W*scale).round() as i32;
                 }
@@ -1851,10 +1878,14 @@ impl Window {
 }
 
 fn set_island_hotkey(hwnd: HWND, shortcut: Option<KeyCombination>) -> bool {
-    let previous = ISLAND_HOTKEY.get().filter(|(owner, _, _)| *owner == hwnd);
+    bind_hotkey(hwnd, shortcut, &ISLAND_HOTKEY, &ISLAND_HOTKEY_PRESSED, ISLAND_HOTKEY_IDS)
+}
+
+fn bind_hotkey(hwnd: HWND, shortcut: Option<KeyCombination>, slot: &'static HotkeySlot, pressed: &'static HotkeyFlag, ids: [i32; 2]) -> bool {
+    let previous = slot.get().filter(|(owner, _, _)| *owner == hwnd);
     if previous.map(|(_, _, key)| key) == shortcut { return true; }
     let next = shortcut.map(|shortcut| {
-        let [first, second] = ISLAND_HOTKEY_IDS;
+        let [first, second] = ids;
         let id = if previous.is_some_and(|(_, id, _)| id == first) { second } else { first };
         (hwnd, id, shortcut)
     });
@@ -1869,14 +1900,15 @@ fn set_island_hotkey(hwnd: HWND, shortcut: Option<KeyCombination>) -> bool {
             return false;
         }
     }
-    ISLAND_HOTKEY.set(next);
-    ISLAND_HOTKEY_PRESSED.set(false);
+    slot.set(next);
+    pressed.set(false);
     true
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
         set_island_hotkey(self.hwnd, None);
+        bind_hotkey(self.hwnd, None, &OFFICE_HOTKEY, &OFFICE_HOTKEY_PRESSED, OFFICE_HOTKEY_IDS);
         self.set_page_scroll_area(None,1.0);
         self.set_touch_blank_watch(false);
         if CLICK_THROUGH_HOLD.get().hwnd == self.hwnd {
