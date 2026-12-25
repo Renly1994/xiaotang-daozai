@@ -15,6 +15,9 @@ const MAX_READS: usize = 4;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(20);
 
+#[path = "usb_battery_session.rs"]
+mod session;
+
 type Read = fn(&str, BatteryProtocol) -> usb_battery_protocols::NativeRead;
 
 #[derive(Default)]
@@ -27,10 +30,11 @@ struct TargetUpdate {
 static ACTIVE_READS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub(super) fn is_reading(id: &str) -> bool {
-    ACTIVE_READS
+    let reading = ACTIVE_READS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .contains(id)
+        .contains(id);
+    reading || session::owns(id)
 }
 
 struct ReadSlot(String);
@@ -61,10 +65,10 @@ impl Drop for ReadSlot {
 fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
     use BatteryProtocol::*;
     match protocol {
-        CompXKeyboard | VgnV98Pro => Some(DeviceKind::Keyboard),
+        CompXKeyboard | VgnV98Pro | WobRainy75V2 => Some(DeviceKind::Keyboard),
         Haute4ds => Some(DeviceKind::Gamepad),
         InphicIn10 | InphicOm6239 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax
-        | AlienwareAw610m => {
+        | AlienwareAw610m | HecateEx7Ultra => {
             Some(DeviceKind::Mouse)
         }
         HyperXCloudIiCore | HyperXCloudIiiS | HyperXCloudAlpha2 | SteelSeriesNova7 | SteelSeriesNovaElite => {
@@ -84,6 +88,7 @@ struct Target {
     task: Option<Receiver<TargetUpdate>>,
     reading: Option<BatteryReading>,
     device_name: Option<&'static str>,
+    session: Option<session::Worker>,
 }
 
 impl Target {
@@ -94,6 +99,7 @@ impl Target {
             task: None,
             reading: None,
             device_name: None,
+            session: None,
         }
     }
 
@@ -148,7 +154,9 @@ impl Poller {
             else {
                 continue;
             };
-            let protocol = if hardware == "VID_054C&PID_0CE6" {
+            let protocol = if hardware == "VID_36B0&PID_3075" {
+                Some(BatteryProtocol::WobRainy75V2)
+            } else if hardware == "VID_054C&PID_0CE6" {
                 // 枚举已校验过该物理实例是 Haute 4DS，原装有线手柄不会进入此处。
                 Some(BatteryProtocol::Haute4ds)
             } else if hardware == "VID_320F&PID_5088" && device.name == super::receivers::V98_PRO_RECEIVER {
@@ -213,6 +221,17 @@ impl Poller {
                     .receiver_icon_kind
                     .or_else(|| native_icon_kind(target.protocol, &device.id));
                 if target.task.is_none() && now >= target.next_read && !blocked(&device.id) {
+                    if session::persistent(target.protocol) {
+                        if target.session.is_none() {
+                            target.session = session::Worker::start(&device.id, target.protocol);
+                            if target.session.is_none() {
+                                target.next_read = now + RETRY_INTERVAL;
+                                continue;
+                            }
+                        }
+                        target.task = target.session.as_ref().and_then(session::Worker::request);
+                        continue;
+                    }
                     let Some(slot) = ReadSlot::acquire(&device.id) else {
                         continue;
                     };
@@ -257,10 +276,11 @@ impl Poller {
 pub(crate) fn native_receiver_fixture(hardware: &str, level: u8) -> Device {
     let now = Instant::now();
     let id = format!(r"usb:USB\{hardware}\FIXTURE");
+    let wired = hardware == "VID_36B0&PID_3075";
     let mut device = Device {
-        name: builtin_receivers().receiver_name(hardware).unwrap().into(),
+        name: if wired { "WOB 雨75 V2 USB 键盘" } else { builtin_receivers().receiver_name(hardware).unwrap() }.into(),
         id: id.clone(),
-        kind: DeviceKind::Receiver24G,
+        kind: if wired { DeviceKind::Keyboard } else { DeviceKind::Receiver24G },
         ..Device::default()
     };
     let mut battery = Poller::new();
@@ -269,7 +289,7 @@ pub(crate) fn native_receiver_fixture(hardware: &str, level: u8) -> Device {
     battery.targets.get_mut(&id).unwrap().task = Some(rx);
     tx.send(TargetUpdate {
         reading: Some(BatteryReading::new(
-            level, BatterySource::UsbReceiver, now, Some(false),
+            level, if wired { BatterySource::UsbWired } else { BatterySource::UsbReceiver }, now, Some(false),
         )),
         device_name: None,
     }).unwrap();

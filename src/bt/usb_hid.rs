@@ -1,6 +1,6 @@
 //! Windows USB 接收器的 HID 报告传输。
 use super::DeviceKind;
-use std::{ffi::c_void, time::Instant};
+use std::{cell::UnsafeCell, ffi::c_void, time::Instant};
 use windows::{
     core::{Owned, HRESULT, PCWSTR},
     Win32::{
@@ -13,11 +13,14 @@ use windows::{
         System::{
             Threading::{CreateEventW, ResetEvent},
             IO::{
-                CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+                DeviceIoControl, OVERLAPPED,
             },
         },
     },
 };
+
+#[path = "usb_hid_overlapped.rs"]
+mod overlapped;
 
 // Windows SDK hidclass.h：FILE_DEVICE_KEYBOARD，功能号 100，分别为 IN/OUT_DIRECT。
 const IOCTL_HID_SET_FEATURE: u32 = 0x000b_0191;
@@ -79,6 +82,36 @@ pub(super) fn receiver_kind(instance: &str) -> Option<DeviceKind> {
     let mut usages = Vec::new();
     visit_hid_nodes(instance, |node, _, _| usages.extend(hardware_usages(node)));
     unambiguous_kind(usages)
+}
+
+/// 已验证的持久协议先按 PnP 集合筛选，只打开一次读写句柄。
+/// 描述符在同一句柄上校验，避免探测性 open/close 破坏设备的应答会话。
+pub(super) fn open_persistent(instance: &str, page: u16, usage: u16,
+    input_len: usize, output_len: usize) -> Option<Handle> {
+    if page < 0xff00 || !(1..=4096).contains(&input_len) || !(1..=4096).contains(&output_len) {
+        return None;
+    }
+    let mut paths = Vec::new();
+    visit_hid_nodes(instance, |node, id, _| {
+        if hardware_usages(node).contains(&(page, usage)) {
+            if let Some(found) = present_paths(id) {
+                paths.extend(found.split_inclusive(|&unit| unit == 0)
+                    .filter(|path| path.len() > 1 && path.last() == Some(&0)).map(<[u16]>::to_vec));
+            }
+        }
+    });
+    paths.sort();
+    paths.dedup();
+    if paths.len() != 1 { return None; }
+    let handle = open_handle(&paths[0], (GENERIC_READ | GENERIC_WRITE).0, input_len, output_len, 0)?;
+    let mut prepared = PHIDP_PREPARSED_DATA::default();
+    if !unsafe { HidD_GetPreparsedData(*handle.file, &mut prepared) }.as_bool() { return None; }
+    let prepared = Preparsed(prepared);
+    let mut caps = HIDP_CAPS::default();
+    if unsafe { HidP_GetCaps(prepared.0, &mut caps) } != HIDP_STATUS_SUCCESS
+        || (caps.UsagePage, caps.Usage, caps.InputReportByteLength as usize, caps.OutputReportByteLength as usize)
+            != (page, usage, input_len, output_len) { return None; }
+    Some(handle)
 }
 
 fn unambiguous_kind(usages: impl IntoIterator<Item = (u16, u16)>) -> Option<DeviceKind> {
@@ -329,16 +362,14 @@ impl Collection {
     }
 
     fn open_with_access(&self, access: u32) -> Option<Handle> {
-        let file = open_path(&self.path, access)?;
-        let event = unsafe { Owned::new(CreateEventW(None, true, false, PCWSTR::null()).ok()?) };
-        Some(Handle {
-            file,
-            event,
-            input_len: self.input_len,
-            output_len: self.output_len,
-            feature_len: self.feature_len,
-        })
+        open_handle(&self.path, access, self.input_len, self.output_len, self.feature_len)
     }
+}
+
+fn open_handle(path: &[u16], access: u32, input_len: usize, output_len: usize, feature_len: usize) -> Option<Handle> {
+    let file = open_path(path, access)?;
+    let event = unsafe { Owned::new(CreateEventW(None, true, false, PCWSTR::null()).ok()?) };
+    Some(Handle { file, event, input_len, output_len, feature_len })
 }
 
 enum Operation {
@@ -348,27 +379,42 @@ enum Operation {
     GetFeature,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TransferError {
+    Timeout,
+    Failed,
+}
+
 impl Handle {
     pub(super) fn write(&mut self, bytes: &[u8], deadline: Instant) -> bool {
+        self.write_status(bytes, deadline).is_ok()
+    }
+
+    pub(super) fn write_status(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), TransferError> {
         if bytes.is_empty() || bytes.len() > self.output_len {
-            return false;
+            return Err(TransferError::Failed);
         }
         let mut report = vec![0; self.output_len];
         report[..bytes.len()].copy_from_slice(bytes);
-        self.transfer(&mut report, deadline, Operation::Write) == Some(self.output_len)
+        (self.transfer(&mut report, deadline, Operation::Write)? == self.output_len)
+            .then_some(()).ok_or(TransferError::Failed)
     }
 
     pub(super) fn read(&mut self, deadline: Instant) -> Option<Vec<u8>> {
+        self.read_status(deadline).ok()
+    }
+
+    pub(super) fn read_status(&mut self, deadline: Instant) -> Result<Vec<u8>, TransferError> {
         if self.input_len == 0 {
-            return None;
+            return Err(TransferError::Failed);
         }
         let mut report = vec![0; self.input_len];
         let received = self.transfer(&mut report, deadline, Operation::Read)?;
         if received == 0 || received > report.len() {
-            return None;
+            return Err(TransferError::Failed);
         }
         report.truncate(received);
-        Some(report)
+        Ok(report)
     }
 
     pub(super) fn set_feature(&mut self, bytes: &[u8], deadline: Instant) -> bool {
@@ -378,7 +424,7 @@ impl Handle {
         let mut report = vec![0; self.feature_len];
         report[..bytes.len()].copy_from_slice(bytes);
         self.transfer(&mut report, deadline, Operation::SetFeature)
-            .is_some()
+            .is_ok()
     }
 
     pub(super) fn get_feature(&mut self, report_id: u8, deadline: Instant) -> Option<Vec<u8>> {
@@ -387,7 +433,7 @@ impl Handle {
         }
         let mut report = vec![0; self.feature_len];
         report[0] = report_id;
-        let received = self.transfer(&mut report, deadline, Operation::GetFeature)?;
+        let received = self.transfer(&mut report, deadline, Operation::GetFeature).ok()?;
         if received == 0 || received > report.len() || report[0] != report_id {
             return None;
         }
@@ -396,22 +442,22 @@ impl Handle {
         Some(report)
     }
 
-    fn transfer(&mut self, report: &mut [u8], deadline: Instant, kind: Operation) -> Option<usize> {
+    fn transfer(&mut self, report: &mut [u8], deadline: Instant, kind: Operation) -> Result<usize, TransferError> {
         if Instant::now() >= deadline {
-            return None;
+            return Err(TransferError::Timeout);
         }
-        unsafe { ResetEvent(*self.event) }.ok()?;
-        let mut operation = OVERLAPPED {
+        unsafe { ResetEvent(*self.event) }.map_err(|_| TransferError::Failed)?;
+        let operation = UnsafeCell::new(OVERLAPPED {
             hEvent: *self.event,
             ..Default::default()
-        };
+        });
         let file = *self.file;
         let buffer: *mut c_void = report.as_mut_ptr().cast();
         let len = report.len() as u32;
         let submitted = unsafe {
             match kind {
-                Operation::Read => ReadFile(file, Some(report), None, Some(&mut operation)),
-                Operation::Write => WriteFile(file, Some(report), None, Some(&mut operation)),
+                Operation::Read => ReadFile(file, Some(report), None, Some(operation.get())),
+                Operation::Write => WriteFile(file, Some(report), None, Some(operation.get())),
                 Operation::SetFeature => DeviceIoControl(
                     file,
                     IOCTL_HID_SET_FEATURE,
@@ -420,7 +466,7 @@ impl Handle {
                     None,
                     0,
                     None,
-                    Some(&mut operation),
+                    Some(operation.get()),
                 ),
                 Operation::GetFeature => DeviceIoControl(
                     file,
@@ -430,27 +476,14 @@ impl Handle {
                     Some(buffer),
                     len,
                     None,
-                    Some(&mut operation),
+                    Some(operation.get()),
                 ),
             }
         };
         if submitted.is_err_and(|err| err.code() != HRESULT::from_win32(ERROR_IO_PENDING.0)) {
-            return None;
+            return Err(TransferError::Failed);
         }
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(u128::from(u32::MAX - 1)) as u32;
-        let mut bytes = 0;
-        if unsafe { GetOverlappedResultEx(file, &operation, &mut bytes, timeout, false) }.is_ok() {
-            return (Instant::now() <= deadline).then_some(bytes as usize);
-        }
-        // 取消只提交请求。确认 I/O 已退出后，才能释放栈上的操作结构和报告缓冲区。
-        unsafe {
-            let _ = CancelIoEx(file, Some(&operation));
-            let _ = GetOverlappedResult(file, &operation, &mut bytes, true);
-        }
-        None
+        overlapped::complete(file, &operation, deadline)
     }
 }
 
