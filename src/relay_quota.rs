@@ -105,16 +105,17 @@ fn number(n:f64)->String {
     if raw.contains('e') { raw } else { raw.trim_end_matches('0').trim_end_matches('.').to_owned() }
 }
 
-/// 保留站点的部署路径；内置中转站模板始终要求 HTTPS。
-pub fn validate_base_url(raw:&str)->Result<String,String> {site_url(raw,false)}
+/// 保留站点的部署路径；默认要求 HTTPS，仅在用户显式允许 HTTP 时放行。
+pub fn validate_base_url(raw:&str)->Result<String,String> {site_url(raw,false,false)}
 
-pub(super) fn site_url(raw:&str,allow_loopback_http:bool)->Result<String,String> {
+pub(super) fn site_url(raw:&str,allow_loopback_http:bool,allow_http:bool)->Result<String,String> {
     let raw=raw.trim();
     if raw.is_empty() || raw.chars().any(char::is_whitespace) || raw.contains('\\') { return Err("请输入有效的站点地址".into()); }
     let url=url::Url::parse(raw).map_err(|_|"请输入完整的站点地址")?;
     let local_http=allow_loopback_http && url.scheme()=="http" && !script::loopback_ips(&url).is_empty();
-    if url.scheme()!="https" && !local_http {
-        return Err(if allow_loopback_http {"仅本机回环地址可以使用 HTTP，其他站点请使用 HTTPS"}else{"站点地址必须使用 HTTPS"}.into());
+    let explicit_http=allow_http && url.scheme()=="http";
+    if url.scheme()!="https" && !local_http && !explicit_http {
+        return Err((if allow_loopback_http {"仅本机回环地址可以使用 HTTP，其他站点请使用 HTTPS"}else{"站点地址必须使用 HTTPS；如需使用 HTTP，请在高级设置中允许 HTTP"}).into());
     }
     if url.host().is_none() || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
         return Err("站点地址需要有效主机，且不能包含账号、查询参数或片段".into());
@@ -311,9 +312,9 @@ fn read_response_result(response:Result<ureq::Response,ureq::Error>)->Result<Val
 }
 fn get(agent:&ureq::Agent,url:&str,key:&str)->Result<Value,(String,u64)>{query(agent,url,key,None).map_err(ProbeError::detail)}
 
-pub fn request_new_api_user(agent:&ureq::Agent,base_url:&str,token:&str,user_id:&str,cancelled:impl Fn()->bool)->Result<Snapshot,(String,u64)>{
+pub fn request_new_api_user(agent:&ureq::Agent,base_url:&str,token:&str,user_id:&str,cancelled:impl Fn()->bool,allow_http:bool)->Result<Snapshot,(String,u64)>{
     if cancelled(){return Err(("已取消连接".into(),0));}
-    let base=validate_base_url(base_url).map_err(|e|(e,0))?;let token=token.trim();let user_id=user_id.trim();
+    let base=site_url(base_url,false,allow_http).map_err(|e|(e,0))?;let token=token.trim();let user_id=user_id.trim();
     if token.is_empty()||token.len()>8192||token.chars().any(|c|c.is_whitespace()||c.is_control()){return Err(("请输入有效的用户 Access Token".into(),0));}
     let id=user_id.parse::<u64>().ok().filter(|id|*id>0).ok_or(("请输入有效的数字用户 ID".into(),0))?;
     let value=read_response(agent.get(&format!("{base}/api/user/self")).set("Authorization",&format!("Bearer {token}")).set("New-Api-User",&id.to_string()).set("Accept","application/json")).map_err(|e|{
@@ -357,15 +358,15 @@ fn detect_with(mut query:impl FnMut(&str,Duration)->Result<Value,ProbeError>,can
     }
     Err(("暂时无法自动识别额度接口，请核对站点地址或在高级设置中手动选择".into(),60))
 }
-pub fn detect_cancellable(agent:impl Fn(Duration)->ureq::Agent,base_url:&str,key:&str,cancelled:impl Fn()->bool)->Result<(Kind,Snapshot),(String,u64)>{
-    let base=validate_base_url(base_url).map_err(|e|(e,0))?;let key=key.trim();
+pub fn detect_cancellable(agent:impl Fn(Duration)->ureq::Agent,base_url:&str,key:&str,cancelled:impl Fn()->bool,allow_http:bool)->Result<(Kind,Snapshot),(String,u64)>{
+    let base=site_url(base_url,false,allow_http).map_err(|e|(e,0))?;let key=key.trim();
     if key.is_empty()||key.len()>8192||key.chars().any(|c|c.is_whitespace()||c.is_control()){return Err(("请输入有效的 API Key".into(),0));}
     detect_with(|path,timeout|query(&agent(timeout),&endpoint(&base,path),key,Some(timeout)),cancelled,AUTO_TIMEOUT)
 }
 /// 已保存的协议直接查询；刷新和手动指定类型均不自动切换协议。
-pub fn request_cancellable(agent:&ureq::Agent,kind:Kind,base_url:&str,key:&str,cancelled:impl Fn()->bool)->Result<Snapshot,(String,u64)> {
+pub fn request_cancellable(agent:&ureq::Agent,kind:Kind,base_url:&str,key:&str,cancelled:impl Fn()->bool,allow_http:bool)->Result<Snapshot,(String,u64)> {
     if cancelled(){return Err(("已取消连接".into(),0));}
-    let base=validate_base_url(base_url).map_err(|e|(e,0))?;
+    let base=site_url(base_url,false,allow_http).map_err(|e|(e,0))?;
     let key=key.trim();
     if key.is_empty() || key.len()>8192 || key.chars().any(|c|c.is_whitespace()||c.is_control()) {return Err(("请输入有效的 API Key".into(),0));}
     let result=match kind {
@@ -437,7 +438,7 @@ mod tests {
                 assert!(request.url().ends_with("/api/user/self"));count.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                 ureq::Response::new(status,"Error",r#"{"success":false,"message":"sensitive-body"}"#)
             }).build();
-            let error=request_new_api_user(&agent,"https://relay.example/prefix","synthetic-user-token","42",||false).unwrap_err().0;
+            let error=request_new_api_user(&agent,"https://relay.example/prefix","synthetic-user-token","42",||false,false).unwrap_err().0;
             assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed),1);assert!(!error.contains("sensitive-body")&&!error.contains("synthetic-user-token"));
             if status==401{assert!(error.contains("用户 ID"));}
         }
@@ -447,17 +448,17 @@ mod tests {
         let agent=ureq::AgentBuilder::new().middleware(|request:ureq::Request,_:ureq::MiddlewareNext|{
             if request.url().ends_with("/api/user/self"){ureq::Response::new(200,"OK",r#"{"success":true,"data":{"quota":550000,"used_quota":1000000}}"#)}else{ureq::Response::new(404,"Not Found","")}
         }).build();
-        assert_eq!(request_new_api_user(&agent,"https://relay.example","synthetic","42",||false).unwrap().relay.unwrap().compact(),"550000 站点配额");
+        assert_eq!(request_new_api_user(&agent,"https://relay.example","synthetic","42",||false,false).unwrap().relay.unwrap().compact(),"550000 站点配额");
     }
     #[test]
     fn new_api_user_rejects_bad_inputs_mismatched_identity_and_cancellation(){
         let agent=ureq::AgentBuilder::new().middleware(|_:ureq::Request,_:ureq::MiddlewareNext|panic!("无效输入不应发送请求")).build();
-        for (base,token,id) in [("http://relay.example","synthetic","42"),("https://relay.example","bad\nkey","42"),("https://relay.example","","42"),("https://relay.example","synthetic","0"),("https://relay.example","synthetic","invalid")]{assert!(request_new_api_user(&agent,base,token,id,||false).is_err());}
-        assert!(request_new_api_user(&agent,"https://relay.example","synthetic","42",||true).is_err());
+        for (base,token,id) in [("http://relay.example","synthetic","42"),("https://relay.example","bad\nkey","42"),("https://relay.example","","42"),("https://relay.example","synthetic","0"),("https://relay.example","synthetic","invalid")]{assert!(request_new_api_user(&agent,base,token,id,||false,false).is_err());}
+        assert!(request_new_api_user(&agent,"https://relay.example","synthetic","42",||true,false).is_err());
         let agent=ureq::AgentBuilder::new().middleware(|request:ureq::Request,_:ureq::MiddlewareNext|{
             assert!(request.url().ends_with("/api/user/self"));ureq::Response::new(200,"OK",r#"{"success":true,"data":{"id":43,"quota":1,"used_quota":0}}"#)
         }).build();
-        assert!(request_new_api_user(&agent,"https://relay.example","synthetic","42",||false).unwrap_err().0.contains("不一致"));
+        assert!(request_new_api_user(&agent,"https://relay.example","synthetic","42",||false,false).unwrap_err().0.contains("不一致"));
     }
     fn serve_once(response:Vec<u8>,delay:std::time::Duration)->(String,std::thread::JoinHandle<String>){
         use std::{io::{Read,Write},net::TcpListener};
@@ -493,7 +494,7 @@ mod tests {
     }
     #[test] fn cancelled_validation_makes_no_request(){
         let agent=ureq::AgentBuilder::new().redirects(0).build();
-        assert_eq!(request_cancellable(&agent,Kind::OneApi,"https://must-not-resolve.invalid","synthetic",||true).unwrap_err().0,"已取消连接");
+        assert_eq!(request_cancellable(&agent,Kind::OneApi,"https://must-not-resolve.invalid","synthetic",||true,false).unwrap_err().0,"已取消连接");
     }
     #[test] fn persisted_prefix_is_not_normalized_again(){
         let base=normalize_base_url("https://relay.example/v1/v1").unwrap();assert_eq!(base,"https://relay.example/v1/v1");
@@ -526,6 +527,15 @@ mod tests {
         for bad in ["http://example.com","http://localhost:8080","https://u:p@example.com","https://example.com?key=secret","https://example.com/#secret","file:///tmp/a","https://example.com\\evil","https://exa mple.com"] {assert!(normalize_base_url(bad).is_err(),"{bad}");}
         assert_eq!(normalize_base_url(" https://relay.example/prefix/v1/ ").unwrap(),"https://relay.example/prefix/v1");
         assert_eq!(normalize_base_url("https://relay.example/").unwrap(),"https://relay.example");
+    }
+    #[test] fn http_base_is_allowed_only_when_explicitly_permitted(){
+        assert!(site_url("http://relay.example",false,false).is_err());
+        assert!(site_url("http://relay.example",true,false).is_err());
+        assert!(validate_base_url("http://relay.example").is_err());
+        assert_eq!(site_url("http://relay.example/",false,true).unwrap(),"http://relay.example");
+        assert_eq!(site_url("http://192.168.1.5:8080/prefix",false,true).unwrap(),"http://192.168.1.5:8080/prefix");
+        assert!(site_url("http://u:p@relay.example",false,true).is_err());
+        assert_eq!(validate_base_url("https://relay.example").unwrap(),"https://relay.example");
     }
     fn new_fixture()->Value {json!({"code":true,"data":{"object":"token_usage","total_granted":500000,"total_available":250000,"total_used":250000,"unlimited_quota":false,"expires_at":1900000000}})}
     fn unsupported()->ProbeError{ProbeError::Unsupported(response_error(404))}
@@ -602,8 +612,8 @@ mod tests {
     #[test]
     fn auto_rejects_bad_addresses_and_keys_before_any_network_request(){
         let agent=ureq::AgentBuilder::new().redirects(0).build();
-        for base in ["http://must-not-resolve.invalid","https://u:p@must-not-resolve.invalid","https://must-not-resolve.invalid?key=secret"]{assert!(detect_cancellable(|_|agent.clone(),base,"synthetic",||false).is_err());}
-        for key in ["","bad\nkey"]{assert!(detect_cancellable(|_|agent.clone(),"https://must-not-resolve.invalid/prefix",key,||false).is_err());}
+        for base in ["http://must-not-resolve.invalid","https://u:p@must-not-resolve.invalid","https://must-not-resolve.invalid?key=secret"]{assert!(detect_cancellable(|_|agent.clone(),base,"synthetic",||false,false).is_err());}
+        for key in ["","bad\nkey"]{assert!(detect_cancellable(|_|agent.clone(),"https://must-not-resolve.invalid/prefix",key,||false,false).is_err());}
     }
     #[test]
     fn auto_http_flow_preserves_origin_prefix_and_bearer_with_bounded_clients(){
@@ -616,7 +626,7 @@ mod tests {
                 let body=if request.url().ends_with("/v1/usage"){r#"{"isValid":true,"mode":"unrestricted","unit":"USD","balance":7}"#}else{"<!doctype html>"};
                 ureq::Response::new(200,"OK",body)
             }).build()
-        },"https://relay.example/tenant/v1","synthetic-prefix-key",||false).unwrap();
+        },"https://relay.example/tenant/v1","synthetic-prefix-key",||false,false).unwrap();
         assert_eq!(kind,Kind::Sub2Api);assert_eq!(snapshot.relay.unwrap().compact(),"7 USD");
         assert_eq!(*calls.lock().unwrap(),["https://relay.example/tenant/v1/user/balance","https://relay.example/tenant/v1/api/usage/token/","https://relay.example/tenant/v1/usage"]);
     }

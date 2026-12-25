@@ -18,30 +18,30 @@ fn script_path(slot:&str)->Result<PathBuf,String>{
     Ok(crate::model::config_dir().join("credentials").join(format!("relay-script-{id}.bin")))
 }
 
-fn endpoint(provider:Provider,source:&str)->Result<String,String>{
-    if provider.relay(){return relay::site_url(source,provider==Provider::RelayCustom);}
+fn endpoint(provider:Provider,source:&str,allow_http:bool)->Result<String,String>{
+    if provider.relay(){return relay::site_url(source,provider==Provider::RelayCustom,allow_http);}
     match provider {
         Provider::OpenCodeGo=>Ok(String::new()),
         Provider::MiniMax|Provider::Glm=>match source {""|"cn"=>Ok("cn".into()),"global"=>Ok("global".into()),_=>Err("请选择中国区或国际区，密钥不会自动跨区重试".into())},
         _=>Err("该服务不使用此连接方式".into())
     }
 }
-fn request(agent:&ureq::Agent,provider:Provider,source:&str,key:&str,cancel:Option<&std::sync::atomic::AtomicBool>)->Result<Snapshot,(String,u64)>{
+fn request(agent:&ureq::Agent,provider:Provider,source:&str,key:&str,cancel:Option<&std::sync::atomic::AtomicBool>,allow_http:bool)->Result<Snapshot,(String,u64)>{
     if cancel.is_some_and(|c|c.load(std::sync::atomic::Ordering::Acquire)){return Err(("已取消连接".into(),0));}
-    let source=endpoint(provider,source).map_err(|e|(e,0))?;
+    let source=endpoint(provider,source,allow_http).map_err(|e|(e,0))?;
     match provider {
         Provider::OpenCodeGo=>plans::request(agent,PlanProvider::OpenCodeGo,key),
         Provider::MiniMax=>plans::request(agent,if source=="global"{PlanProvider::MiniMaxGlobal}else{PlanProvider::MiniMaxChina},key),
         Provider::Glm=>plans::request(agent,if source=="global"{PlanProvider::GlmGlobal}else{PlanProvider::GlmChina},key),
         Provider::RelayCustom=>{
             let c:relay::script::Credential=serde_json::from_str(key).map_err(|_|("查询脚本凭据无效，请重新连接".into(),0))?;
-            relay::script::request(agent,&source,&c,||cancel.is_some_and(|c|c.load(std::sync::atomic::Ordering::Acquire)))
+            relay::script::request(agent,&source,&c,||cancel.is_some_and(|c|c.load(std::sync::atomic::Ordering::Acquire)),allow_http)
         },
         Provider::NewApi if key.starts_with('{')=>{
             let c:NewApiUserToken=serde_json::from_str(key).map_err(|_|("用户 Token 凭据无效，请重新连接".into(),0))?;
-            relay::request_new_api_user(agent,&source,&c.access_token,&c.user_id,||cancel.is_some_and(|c|c.load(std::sync::atomic::Ordering::Acquire)))
+            relay::request_new_api_user(agent,&source,&c.access_token,&c.user_id,||cancel.is_some_and(|c|c.load(std::sync::atomic::Ordering::Acquire)),allow_http)
         },
-        Provider::NewApi|Provider::OneApi|Provider::Sub2Api|Provider::RelayGeneral=>relay::request_cancellable(agent,match provider{Provider::NewApi=>Kind::NewApi,Provider::OneApi=>Kind::OneApi,Provider::RelayGeneral=>Kind::General,_=>Kind::Sub2Api},&source,key,||cancel.is_some_and(|c|c.load(std::sync::atomic::Ordering::Acquire))),
+        Provider::NewApi|Provider::OneApi|Provider::Sub2Api|Provider::RelayGeneral=>relay::request_cancellable(agent,match provider{Provider::NewApi=>Kind::NewApi,Provider::OneApi=>Kind::OneApi,Provider::RelayGeneral=>Kind::General,_=>Kind::Sub2Api},&source,key,||cancel.is_some_and(|c|c.load(std::sync::atomic::Ordering::Acquire)),allow_http),
         _=>Err(("不支持的 API 服务".into(),0))
     }
 }
@@ -117,7 +117,10 @@ pub fn cleanup_pending(config:&Config)->Result<(),String>{
 }
 pub fn fetch(agent:&ureq::Agent,account:&Account)->Result<Snapshot,(String,u64)>{
     let slot=account.slot.as_deref().ok_or(("请连接 API Key".into(),0))?;
-    request(agent,account.provider,&account.source.to_string_lossy(),&load(slot).map_err(|e|(e,0))?,None)
+    let source=account.source.to_string_lossy();
+    // 已保存的账号地址是用户确认过的；http 地址仅在用户主动允许时才会被保存。
+    let allow_http=source.to_ascii_lowercase().starts_with("http://");
+    request(agent,account.provider,&source,&load(slot).map_err(|e|(e,0))?,None,allow_http)
 }
 
 // Validation never persists a credential. Closing the dialog drops this result and
@@ -147,31 +150,31 @@ impl Connect {
         let (_tx,rx)=mpsc::channel();let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         (Self{rx,cancel:cancel.clone(),deadline:None},cancel)
     }
-    pub fn start(provider:Provider,source:String,alias:String,key:String)->Self{
-        Self::start_inner(provider,source,alias,key,false)
+    pub fn start(provider:Provider,source:String,alias:String,key:String,allow_http:bool)->Self{
+        Self::start_inner(provider,source,alias,key,false,allow_http)
     }
-    pub fn start_auto(source:String,alias:String,key:String)->Self{
-        Self::start_inner(Provider::NewApi,source,alias,key,true)
+    pub fn start_auto(source:String,alias:String,key:String,allow_http:bool)->Self{
+        Self::start_inner(Provider::NewApi,source,alias,key,true,allow_http)
     }
-    pub fn start_new_api_user(source:String,alias:String,token:String,user_id:String)->Self{
+    pub fn start_new_api_user(source:String,alias:String,token:String,user_id:String,allow_http:bool)->Self{
         let credential=NewApiUserToken{access_token:token.trim().into(),user_id:user_id.trim().into()};
-        Self::start(Provider::NewApi,source,alias,serde_json::to_string(&credential).unwrap())
+        Self::start(Provider::NewApi,source,alias,serde_json::to_string(&credential).unwrap(),allow_http)
     }
-    pub fn start_custom(source:String,alias:String,credential:relay::script::Credential)->Self{
-        Self::start(Provider::RelayCustom,source,alias,serde_json::to_string(&credential).unwrap())
+    pub fn start_custom(source:String,alias:String,credential:relay::script::Credential,allow_http:bool)->Self{
+        Self::start(Provider::RelayCustom,source,alias,serde_json::to_string(&credential).unwrap(),allow_http)
     }
-    fn start_inner(provider:Provider,source:String,alias:String,key:String,automatic:bool)->Self{
+    fn start_inner(provider:Provider,source:String,alias:String,key:String,automatic:bool,allow_http:bool)->Self{
         let(tx,rx)=mpsc::channel();let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let worker_cancel=cancel.clone();
         let deadline=automatic.then(||std::time::Instant::now()+relay::AUTO_TIMEOUT);
         if VALIDATING.compare_exchange(false,true,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_err(){let _=tx.send(Err("上次验证仍在结束，请稍后重试".into()));return Self{rx,cancel,deadline};}
         std::thread::spawn(move||{let _slot=ValidationSlot;
             let result=(||{
-                let source=endpoint(provider,&source)?;
+                let source=endpoint(provider,&source,allow_http)?;
                 let key=key.trim();if !(provider==Provider::RelayCustom||(provider==Provider::NewApi&&!automatic&&key.starts_with('{')))&&(key.is_empty()||key.len()>8192||key.chars().any(char::is_whitespace)||key.chars().any(char::is_control)){return Err("请输入有效的 API Key".into());}
                 let (provider,snapshot)=if automatic{
-                    let (kind,snapshot)=relay::detect_cancellable(super::http_agent_with_connect_timeout,&source,key,||worker_cancel.load(std::sync::atomic::Ordering::Acquire)).map_err(|e|e.0)?;
+                    let (kind,snapshot)=relay::detect_cancellable(super::http_agent_with_connect_timeout,&source,key,||worker_cancel.load(std::sync::atomic::Ordering::Acquire),allow_http).map_err(|e|e.0)?;
                     (match kind{Kind::NewApi=>Provider::NewApi,Kind::OneApi=>Provider::OneApi,Kind::Sub2Api=>Provider::Sub2Api,Kind::General=>Provider::RelayGeneral},snapshot)
-                }else{(provider,request(&super::http_agent(),provider,&source,key,Some(&worker_cancel)).map_err(|e|e.0)?)};
+                }else{(provider,request(&super::http_agent(),provider,&source,key,Some(&worker_cancel),allow_http).map_err(|e|e.0)?)};
                 if worker_cancel.load(std::sync::atomic::Ordering::Acquire){return Err("已取消连接".into());}
                 let alias=if alias.trim().is_empty(){if automatic{url::Url::parse(&source).ok().and_then(|u|u.host_str().map(str::to_owned)).unwrap_or_else(||"中转站".into())}else{provider.name().into()}}else{alias.trim().to_owned()};
                 Ok(Validated{provider,source,alias,key:key.into(),snapshot})
@@ -236,7 +239,7 @@ impl Config {
             };ureq::Response::new(200,"OK",body)
         }).build();
         let credential=serde_json::json!({"access_token":"synthetic-user-token","user_id":"42"}).to_string();
-        let snapshot=request(&agent,Provider::NewApi,"https://relay.example/tenant",&credential,None).unwrap();
+        let snapshot=request(&agent,Provider::NewApi,"https://relay.example/tenant",&credential,None,false).unwrap();
         assert!(snapshot.windows.is_empty());let q=snapshot.relay.unwrap();
         assert_eq!(q.compact(),"1.1 USD");assert_eq!(q.primary().unwrap().used,Some(2.0));
         assert_eq!(*calls.lock().unwrap(),["https://relay.example/tenant/api/user/self","https://relay.example/tenant/api/status"]);
@@ -282,7 +285,7 @@ impl Config {
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"balance\":1.1}").unwrap();
             }
         });
-        let connection=Connect::start_custom(format!("{base}/"),"自定义中转".into(),c.clone());
+        let connection=Connect::start_custom(format!("{base}/"),"自定义中转".into(),c.clone(),false);
         let validated=connection.rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(validated.source,base);
         let connected=Connected{provider:validated.provider,source:validated.source,alias:validated.alias,slot:slot.clone(),snapshot:validated.snapshot};
@@ -297,14 +300,38 @@ impl Config {
     fn only_custom_scripts_accept_local_http(){
         for host in ["localhost","127.0.0.1","[::1]"] {
             let base=format!("http://{host}:8317/gateway");
-            assert_eq!(endpoint(Provider::RelayCustom,&format!("{base}/")).unwrap(),base);
+            assert_eq!(endpoint(Provider::RelayCustom,&format!("{base}/"),false).unwrap(),base);
             for p in [Provider::NewApi,Provider::OneApi,Provider::Sub2Api,Provider::RelayGeneral] {
-                assert!(endpoint(p,&base).is_err());
+                assert!(endpoint(p,&base,false).is_err());
             }
         }
         for bad in ["http://relay.example","http://192.168.1.1","http://localhost.example","http://127.0.0.2","ftp://localhost","http://user@localhost","http://localhost/?x=1","http://localhost/#x"] {
-            assert!(endpoint(Provider::RelayCustom,bad).is_err(),"{bad}");
+            assert!(endpoint(Provider::RelayCustom,bad,false).is_err(),"{bad}");
         }
+    }
+    #[test]
+    fn builtin_relays_accept_http_only_when_explicitly_allowed(){
+        for p in [Provider::NewApi,Provider::OneApi,Provider::Sub2Api,Provider::RelayGeneral,Provider::RelayCustom] {
+            for base in ["http://relay.example","http://192.168.1.5:8080/prefix","http://10.0.0.2"] {
+                assert!(endpoint(p,base,false).is_err(),"{base}");
+                assert_eq!(endpoint(p,base,true).unwrap(),base);
+            }
+            // 显式允许 HTTP 也不改变 URL 结构校验。
+            for bad in ["ftp://relay.example","http://user@relay.example","http://relay.example/?x=1","http://relay.example/#x","http://relay.example\\evil"] {
+                assert!(endpoint(p,bad,true).is_err(),"{bad}");
+            }
+            assert_eq!(endpoint(p,"https://relay.example/",true).unwrap(),"https://relay.example");
+        }
+    }
+    #[test]
+    fn explicit_http_allows_plain_relay_request_and_never_follows_redirects(){
+        let agent=ureq::AgentBuilder::new().redirects(0).middleware(|r:ureq::Request,_:ureq::MiddlewareNext|{
+            assert!(r.url().starts_with("http://relay.example/"));
+            ureq::Response::new(200,"OK",r#"{"isValid":true,"remaining":8,"unit":"USD"}"#)
+        }).build();
+        let snapshot=request(&agent,Provider::Sub2Api,"http://relay.example","synthetic-key",None,true).unwrap();
+        assert_eq!(snapshot.relay.unwrap().compact(),"8 USD");
+        assert!(request(&agent,Provider::Sub2Api,"http://relay.example","synthetic-key",None,false).is_err());
     }
     #[test]
     fn expired_detection_discards_even_a_ready_success_and_cancels_the_worker(){
@@ -329,7 +356,7 @@ impl Config {
     }
     #[test] fn overlapping_validation_is_rejected_without_spawning_a_request(){
         assert!(!VALIDATING.swap(true,std::sync::atomic::Ordering::AcqRel));let _guard=ValidationSlot;
-        let connection=Connect::start(Provider::OpenCodeGo,String::new(),String::new(),"synthetic".into());
+        let connection=Connect::start(Provider::OpenCodeGo,String::new(),String::new(),"synthetic".into(),false);
         assert!(connection.poll().unwrap().is_err());
     }
     #[test] fn cleanup_keeps_failed_refs_and_never_deletes_active_keys(){
@@ -337,8 +364,8 @@ impl Config {
         assert_eq!(calls,vec!["failed","done"]);assert_eq!(left,vec!["failed"]);
     }
     #[test] fn regions_are_explicit_and_never_guessed(){
-        assert_eq!(endpoint(Provider::MiniMax,"").unwrap(),"cn");assert_eq!(endpoint(Provider::Glm,"global").unwrap(),"global");
-        assert!(endpoint(Provider::Glm,"https://evil.example").is_err());assert!(endpoint(Provider::Kimi,"").is_err());
+        assert_eq!(endpoint(Provider::MiniMax,"",false).unwrap(),"cn");assert_eq!(endpoint(Provider::Glm,"global",false).unwrap(),"global");
+        assert!(endpoint(Provider::Glm,"https://evil.example",false).is_err());assert!(endpoint(Provider::Kimi,"",false).is_err());
     }
     #[test] fn config_has_only_opaque_reference_and_endpoint(){
         let c=Connected{provider:Provider::NewApi,source:"https://relay.example".into(),alias:"测试".into(),slot:"random-reference".into(),snapshot:Snapshot::default()};
