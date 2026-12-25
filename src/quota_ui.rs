@@ -30,6 +30,7 @@ pub(crate) struct State {
     pub stale:HashMap<String,String>,
     pub gemini_connecting:Option<quota::gemini::Connect>,pub gemini_email:String,pub gemini_cookie:String,
     pub doubao_connecting:Option<quota::doubao::Connect>,pub doubao_cookie:String,
+    pub trae_connecting:Option<quota::trae::Connect>,pub trae_token:String,pub trae_waiting:bool,
 }
 impl State {
     fn balance_text(&self,id:&str)->Option<String>{
@@ -165,7 +166,7 @@ fn logo_texture(ctx:&egui::Context,provider:Provider,pixels:u32)->Option<egui::T
         let bitmap=image::load_from_memory(include_bytes!("../assets/ai-icons/doubao.png")).ok()?.resize_exact(pixels,pixels,image::imageops::FilterType::Lanczos3).to_rgba8();
         egui::ColorImage::from_rgba_unmultiplied([pixels as usize,pixels as usize],bitmap.as_raw())
     }else{
-        let bytes:&[u8]=match provider{Provider::ZCode=>include_bytes!("../assets/ai-icons/zcode.svg"),Provider::Codex=>include_bytes!("../assets/ai-icons/codex.svg"),Provider::Claude=>include_bytes!("../assets/ai-icons/claude.svg"),Provider::Kimi=>include_bytes!("../assets/ai-icons/kimi.svg"),Provider::GrokBot=>include_bytes!("../assets/ai-icons/grokbot.svg"),Provider::Gemini=>include_bytes!("../assets/ai-icons/gemini.svg"),Provider::Antigravity=>include_bytes!("../assets/ai-icons/antigravity.svg"),Provider::WorkBuddy=>include_bytes!("../assets/ai-icons/workbuddy.svg"),Provider::DeepSeek=>include_bytes!("../assets/ai-icons/deepseek.svg"),Provider::Kiro=>include_bytes!("../assets/ai-icons/kiro.svg"),Provider::OpenCodeGo=>include_bytes!("../assets/ai-icons/opencode.svg"),Provider::MiniMax=>include_bytes!("../assets/ai-icons/minimax.svg"),Provider::Glm=>include_bytes!("../assets/ai-icons/glm.svg"),_=>include_bytes!("../assets/ai-icons/api-key.svg")};
+        let bytes:&[u8]=match provider{Provider::ZCode=>include_bytes!("../assets/ai-icons/zcode.svg"),Provider::Codex=>include_bytes!("../assets/ai-icons/codex.svg"),Provider::Claude=>include_bytes!("../assets/ai-icons/claude.svg"),Provider::Kimi=>include_bytes!("../assets/ai-icons/kimi.svg"),Provider::GrokBot=>include_bytes!("../assets/ai-icons/grokbot.svg"),Provider::Gemini=>include_bytes!("../assets/ai-icons/gemini.svg"),Provider::Antigravity=>include_bytes!("../assets/ai-icons/antigravity.svg"),Provider::WorkBuddy=>include_bytes!("../assets/ai-icons/workbuddy.svg"),Provider::DeepSeek=>include_bytes!("../assets/ai-icons/deepseek.svg"),Provider::Kiro=>include_bytes!("../assets/ai-icons/kiro.svg"),Provider::OpenCodeGo=>include_bytes!("../assets/ai-icons/opencode.svg"),Provider::MiniMax=>include_bytes!("../assets/ai-icons/minimax.svg"),Provider::Glm=>include_bytes!("../assets/ai-icons/glm.svg"),Provider::TraeCn=>include_bytes!("../assets/ai-icons/trae.svg"),_=>include_bytes!("../assets/ai-icons/api-key.svg")};
         egui_extras::image::load_svg_bytes_with_size(bytes,Some(egui::load::SizeHint::Size(pixels,pixels))).ok()?
     };
     // 白色标识使用矢量覆盖率，避免透明边缘再次变暗。
@@ -459,10 +460,12 @@ impl App {
         self.quota.gemini_connecting=None;
         self.quota.deepseek_key.clear();self.quota.gemini_cookie.clear();
         self.quota.doubao_connecting=None;self.quota.doubao_cookie.clear();
+        self.quota.trae_connecting=None;self.quota.trae_token.clear();self.quota.trae_waiting=false;
     }
     pub(crate) fn quota_tick(&mut self){
         if (!self.settings_open||!self.quota.connect_open)&&self.quota.gemini_connecting.is_some(){self.quota.gemini_connecting=None;self.quota.gemini_cookie.clear();}
         if (!self.settings_open||!self.quota.connect_open)&&self.quota.doubao_connecting.is_some(){self.quota_close_connection();}
+        if (!self.settings_open||!self.quota.connect_open)&&self.quota.trae_connecting.is_some(){self.quota_close_connection();}
         if !self.settings_open && self.quota.api_connecting.is_some(){self.quota_close_connection();}
         if let Some(result)=self.quota.api_connecting.as_ref().and_then(|c|c.poll()){
             self.quota.api_connecting=None;
@@ -525,6 +528,20 @@ impl App {
                         self.quota.stale.remove(&connected.id);self.quota.busy.remove(&connected.id);self.quota.rows.insert(connected.id,Ok(connected.snapshot));
                         self.quota.save_snapshots();self.quota.connect_target=None;self.quota.doubao_cookie.clear();
                         self.quota.note=connected.cleanup_error.map(|error|crate::tr!("豆包已连接；{error}", "Doubao connected · {error}";)).unwrap_or_else(||crate::tr!("豆包已连接", "Doubao connected").into());self.pending.push(Cmd::QuotaConnected);
+                    },Err(error)=>self.quota.note=error
+                }
+            }
+        }
+        if let Some(result)=self.quota.trae_connecting.as_ref().and_then(|connect|connect.poll()){
+            self.quota.trae_connecting=None;
+            self.quota.trae_waiting=false;
+            if self.settings_open&&self.quota.connect_open{
+                let target=self.quota.connect_target.clone();
+                match result.and_then(|validated|validated.finish(&mut self.quota.config,target.as_deref())){
+                    Ok(connected)=>{
+                        self.quota.stale.remove(&connected.id);self.quota.busy.remove(&connected.id);self.quota.rows.insert(connected.id,Ok(connected.snapshot));
+                        self.quota.save_snapshots();self.quota.connect_target=None;self.quota.trae_token.clear();self.quota.trae_waiting=false;
+                        self.quota.note=crate::tr!("Trae CN 已连接", "Trae CN connected").into();self.pending.push(Cmd::QuotaConnected);
                     },Err(error)=>self.quota.note=error
                 }
             }
@@ -848,7 +865,7 @@ impl App {
             let windows=s.rings();let now=chrono::Local::now();
             if windows.len()==1{
                 let w=windows[0];c.text(157.0,103.0,&crate::tr!("{}剩余", "{} remaining";w.display_label()),12.0,W::Semibold,theme::WHITE,H::Left);
-                if let Some(amount)=&w.amount{let text=crate::tr!("{} 点", "{} credits";amount.full());let available=355.0-157.0-c.text_w(&crate::tr!("{}剩余", "{} remaining";w.display_label()),12.0,W::Semibold)-8.0;let size=12.5*(available/c.text_w(&text,12.5,W::Semibold).max(available));c.text(355.0,103.0,&text,size,W::Semibold,theme::WHITE,H::Right);}
+                if let Some(amount)=&w.amount{let unit=if a.provider==Provider::TraeCn{crate::tr!("积分", "Credits")}else{crate::tr!("点", "credits")};let text=crate::tr!("{} {}", "{} {}";amount.full(),unit);let available=355.0-157.0-c.text_w(&crate::tr!("{}剩余", "{} remaining";w.display_label()),12.0,W::Semibold)-8.0;let size=12.5*(available/c.text_w(&text,12.5,W::Semibold).max(available));c.text(355.0,103.0,&text,size,W::Semibold,theme::WHITE,H::Right);}
                 let reset=quota_reset_text(s,w,&now);c.text(157.0,124.0,&c.fit(&reset,11.0,W::Regular,197.0),11.0,W::Regular,theme::GRAY,H::Left);
             }else{
                 c.text(355.0,64.0,crate::tr!("剩余", "Remaining"),10.5,W::Regular,theme::GRAY,H::Right);
@@ -863,8 +880,8 @@ impl App {
         }else{let message=if self.quota.busy.contains(&a.id){crate::tr!("正在更新额度…", "Updating quota…")}else{result.and_then(|r|r.as_ref().err()).map(String::as_str).unwrap_or(crate::tr!("等待更新额度", "Waiting for quota"))};for(i,line)in c.wrap(message,11.0,W::Regular,197.0,2).iter().enumerate(){c.text(157.0,103.0+i as f32*17.0,line,11.0,W::Regular,theme::GRAY,H::Left);}}
     }
     fn quota_open_connection(&mut self,id:Option<String>){
-        if self.quota.kiro_connecting.is_some()||self.quota.api_connecting.is_some()||self.quota.workbuddy_connecting.is_some()||self.quota.deepseek_connecting.is_some()||self.quota.gemini_connecting.is_some()||self.quota.doubao_connecting.is_some()||self.quota.login.is_some(){self.quota.connect_open=true;return;}
-        self.quota.note.clear();self.quota.api_key.clear();self.quota.deepseek_key.clear();self.quota.gemini_cookie.clear();self.quota.doubao_cookie.clear();self.quota.source.clear();self.quota.alias.clear();
+        if self.quota.kiro_connecting.is_some()||self.quota.api_connecting.is_some()||self.quota.workbuddy_connecting.is_some()||self.quota.deepseek_connecting.is_some()||self.quota.gemini_connecting.is_some()||self.quota.doubao_connecting.is_some()||self.quota.trae_connecting.is_some()||self.quota.login.is_some(){self.quota.connect_open=true;return;}
+        self.quota.note.clear();self.quota.api_key.clear();self.quota.deepseek_key.clear();self.quota.gemini_cookie.clear();self.quota.doubao_cookie.clear();self.quota.trae_token.clear();self.quota.source.clear();self.quota.alias.clear();
         self.quota.gemini_email.clear();
         self.quota.relay_manual=id.is_some();
         self.quota.relay_user_token=false;self.quota.relay_user_id.clear();
@@ -890,7 +907,7 @@ impl App {
             self.plugins.revoke_removed_quota_account(id);
             self.quota.note=match if a.provider==Provider::Doubao{quota::doubao::forget(&a)}else{quota::api::cleanup_pending(&self.quota.config)}{Ok(())=>crate::tr!("账号已移除", "Account removed").into(),Err(error)=>error};return;
         }
-        if let Some(a)=self.quota.config.accounts.iter().find(|a|a.id==id){match a.provider{Provider::GrokBot=>quota::grok::forget(a),Provider::Gemini=>quota::gemini::forget(a),Provider::DeepSeek=>quota::deepseek::forget(a),Provider::WorkBuddy=>quota::workbuddy::forget(a),_=>{}}}
+        if let Some(a)=self.quota.config.accounts.iter().find(|a|a.id==id){match a.provider{Provider::GrokBot=>quota::grok::forget(a),Provider::Gemini=>quota::gemini::forget(a),Provider::DeepSeek=>quota::deepseek::forget(a),Provider::WorkBuddy=>quota::workbuddy::forget(a),Provider::TraeCn=>quota::trae::forget(a),_=>{}}}
         self.quota.config.accounts.retain(|a|a.id!=id);self.quota.config.colors.remove(id);self.quota.rows.remove(id);self.quota.stale.remove(id);self.quota.busy.remove(id);self.quota.save_snapshots();
         #[cfg(feature = "sdk-js")]
         self.plugins.revoke_removed_quota_account(id);
@@ -954,7 +971,7 @@ impl App {
                         ui.label(egui::RichText::new(crate::tr!("名称", "Name")).size(12.0));
                         // 从右往左排：按钮先靠右放好，名称输入框占用剩余宽度，按钮再宽也不会顶出卡片。
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                            if ui.add_enabled(self.quota.api_connecting.is_none()&&self.quota.workbuddy_connecting.is_none()&&self.quota.deepseek_connecting.is_none()&&self.quota.gemini_connecting.is_none()&&self.quota.doubao_connecting.is_none()&&self.quota.login.is_none(),egui::Button::new(crate::tr!("移除", "Remove"))).clicked(){remove=Some(a.id.clone());}
+                            if ui.add_enabled(self.quota.api_connecting.is_none()&&self.quota.workbuddy_connecting.is_none()&&self.quota.deepseek_connecting.is_none()&&self.quota.gemini_connecting.is_none()&&self.quota.doubao_connecting.is_none()&&self.quota.trae_connecting.is_none()&&self.quota.login.is_none(),egui::Button::new(crate::tr!("移除", "Remove"))).clicked(){remove=Some(a.id.clone());}
                             if ui.selectable_label(self.quota.config.selected==a.id,crate::tr!("当前", "Current")).clicked(){
                                 #[cfg(feature = "sdk-js")]
                                 {self.quota.selected_plugin=None;}
@@ -1044,7 +1061,7 @@ impl App {
             egui::ScrollArea::vertical().max_height(if self.quota.provider==Provider::RelayCustom{(ctx.screen_rect().height()-140.0).clamp(260.0,640.0)}else{460.0}).show(ui,|ui|{
             let previous_provider=self.quota.provider;
             let mut group=connection_group(self.quota.provider);
-            ui.add_enabled_ui(self.quota.connect_target.is_none()&&self.quota.api_connecting.is_none()&&self.quota.kiro_connecting.is_none()&&self.quota.workbuddy_connecting.is_none()&&self.quota.deepseek_connecting.is_none()&&self.quota.gemini_connecting.is_none()&&self.quota.doubao_connecting.is_none()&&self.quota.login.is_none(),|ui|{
+            ui.add_enabled_ui(self.quota.connect_target.is_none()&&self.quota.api_connecting.is_none()&&self.quota.kiro_connecting.is_none()&&self.quota.workbuddy_connecting.is_none()&&self.quota.deepseek_connecting.is_none()&&self.quota.gemini_connecting.is_none()&&self.quota.doubao_connecting.is_none()&&self.quota.trae_connecting.is_none()&&self.quota.login.is_none(),|ui|{
                 settings_control_row(ui,crate::tr!("服务", "Service"),56.0,|ui|{egui::ComboBox::from_id_salt("quota-provider").selected_text(connection_name(group)).show_ui(ui,|ui|{
                     for p in Provider::ALL.into_iter().filter(|p|connection_group(*p)==*p){ui.selectable_value(&mut group,p,connection_name(p));}
                 }).response});
@@ -1064,6 +1081,8 @@ impl App {
                 self.quota.relay_user_token=false;self.quota.relay_user_id.clear();
                 self.quota.relay_script=if self.quota.provider==Provider::RelayCustom{quota::relay::script::DEFAULT_SCRIPT.into()}else{String::new()};self.quota.relay_access_token.clear();
                 self.quota.doubao_cookie.clear();
+                self.quota.trae_token.clear();
+                self.quota.trae_waiting=false;
                 self.quota.api_key.clear();self.quota.deepseek_key.clear();self.quota.note.clear();
                 if !(previous_provider.relay()&&self.quota.provider.relay()){self.quota.source.clear();}
             }
@@ -1166,6 +1185,32 @@ impl App {
                 });
                 if self.quota.doubao_connecting.is_some(){
                     ui.horizontal(|ui|{ui.spinner();ui.label(crate::tr!("正在连接豆包…", "Connecting to Doubao…"));if ui.button(crate::tr!("取消", "Cancel")).clicked(){self.quota.doubao_connecting=None;self.quota.doubao_cookie.clear();self.quota.note=crate::tr!("已取消，未保存豆包登录", "Canceled. The Doubao session was discarded.").into();}});
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }else if self.quota.provider==Provider::TraeCn{
+                ui.add(egui::Label::new(crate::tr!("读取 Trae CN 桌面客户端的积分额度，登录只在本机解密使用。", "Read Trae CN credits. The sign-in is decrypted on this device only.")).wrap());
+                let expected=self.quota.connect_target.as_ref().and_then(|id|self.quota.config.accounts.iter().find(|account|&account.id==id)).and_then(|account|account.slot.clone());
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(self.quota.trae_connecting.is_none(),egui::Button::new(crate::tr!("登录并连接", "Sign in and connect"))).clicked(){
+                        self.quota.note.clear();self.quota.trae_waiting=true;
+                        self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Wait,expected.clone()));
+                    }
+                    if ui.add_enabled(self.quota.trae_connecting.is_none(),egui::Button::new(crate::tr!("连接本机 Trae CN", "Connect local Trae CN"))).clicked(){
+                        self.quota.note.clear();self.quota.trae_waiting=false;
+                        self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Local,expected.clone()));
+                    }
+                });
+                ui.collapsing(crate::tr!("手动添加账号", "Add an account manually"),|ui|{
+                    ui.label(crate::tr!("登录 Trae CN 后，可粘贴客户端 storage.json 中 iCubeAuthInfo://icube.cloudide 的值，或直接粘贴登录令牌。", "After signing in, paste the iCubeAuthInfo://icube.cloudide value from storage.json, or the token itself."));
+                    ui.add_sized([ui.available_width(),27.0],egui::TextEdit::singleline(&mut self.quota.trae_token).password(true).hint_text(crate::tr!("粘贴加密登录值或登录令牌", "Paste the encrypted sign-in value or token")));
+                    if ui.add_enabled(self.quota.trae_connecting.is_none()&&!self.quota.trae_token.trim().is_empty(),egui::Button::new(crate::tr!("验证并连接", "Verify and connect"))).clicked(){
+                        self.quota.note.clear();self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Pasted(std::mem::take(&mut self.quota.trae_token)),expected.clone()));
+                    }
+                });
+                if self.quota.trae_connecting.is_some(){
+                    let waiting=crate::tr!("已打开 Trae CN，请在客户端完成登录，登录后会自动连接…", "Trae CN is open. Finish signing in there and this will connect automatically…");
+                    let verifying=crate::tr!("正在验证 Trae CN 额度…", "Verifying Trae CN credits…");
+                    ui.horizontal(|ui|{ui.spinner();ui.label(if self.quota.trae_waiting{waiting}else{verifying});if ui.button(crate::tr!("取消", "Cancel")).clicked(){self.quota.trae_connecting=None;self.quota.trae_token.clear();self.quota.trae_waiting=false;self.quota.note=crate::tr!("已取消，未保存 Trae CN 登录", "Canceled. The Trae CN sign-in was discarded.").into();}});
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
             }else if self.quota.provider==Provider::GrokBot{
