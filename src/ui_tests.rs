@@ -14246,7 +14246,7 @@ fn quota_acceptance_trae_cn_template_displays_remaining_credits(){
             assert_eq!(r.header("Authorization"),Some("Cloud-IDE-JWT synthetic-token"));
             ureq::Response::new(200,"OK",body)
         }).build();
-        script::request(&agent,source,&credential,||false)
+        script::request(&agent,source,&credential,||false,false)
     };
     let snapshot=fetch(r#"{"is_credits_billing":true,"usage_summary":{"total_amount":10000,"consumed_amount":2000.25}}"#).unwrap();
     assert_eq!(snapshot.relay.as_ref().unwrap().compact(),"7999.75 积分");

@@ -6,6 +6,9 @@ use eframe::egui::{self,Color32};
 use std::collections::{HashMap,HashSet};
 use chrono::Datelike;
 
+/// 中转站账号地址是否为未加密的 HTTP。
+fn is_insecure_source(source:&std::path::Path)->bool{source.to_string_lossy().to_ascii_lowercase().starts_with("http://")}
+
 fn claude_local_notice()->&'static str {
     crate::tr!("由于 Claude 对网络使用环境要求较高，岛仔不会使用登录凭证向 Claude 服务发送任何请求，只读取本机用量记录与缓存，自动显示其中的重置时间；缺少有效记录时，显示“重置时间未知”。", "Daozai reads local Claude usage records and cached reset times. It does not send requests to Claude using your credentials. Missing reset times are shown as unknown.")
 }
@@ -18,6 +21,8 @@ pub(crate) struct State {
     selected_plugin: Option<(String, String)>,
     pub provider:Provider,pub alias:String,pub source:String,pub note:String,
     pub relay_manual:bool,
+    /// 中转站地址允许使用 HTTP（需用户主动勾选，API Key 会明文传输）。
+    pub allow_http:bool,
     pub relay_user_token:bool,pub relay_user_id:String,
     pub relay_script:String,pub relay_access_token:String,
     pub connect_open:bool,pub connect_target:Option<String>,
@@ -867,11 +872,13 @@ impl App {
         self.quota.note.clear();self.quota.api_key.clear();self.quota.deepseek_key.clear();self.quota.gemini_cookie.clear();self.quota.doubao_cookie.clear();self.quota.source.clear();self.quota.alias.clear();
         self.quota.gemini_email.clear();
         self.quota.relay_manual=id.is_some();
+        self.quota.allow_http=false;
         self.quota.relay_user_token=false;self.quota.relay_user_id.clear();
         self.quota.relay_script.clear();self.quota.relay_access_token.clear();
         if let Some(a)=id.as_ref().and_then(|id|self.quota.config.accounts.iter().find(|a|&a.id==id)){
             self.quota.provider=a.provider;self.quota.alias=a.alias.clone();
             if a.provider==Provider::ZCode{self.quota.provider=Provider::Glm;}else{self.quota.source=a.source.to_string_lossy().into();}
+            self.quota.allow_http=is_insecure_source(&a.source);
             if let Some(user_id)=quota::api::new_api_user_id(a){self.quota.relay_user_token=true;self.quota.relay_user_id=user_id;}
             if let Some(c)=quota::api::custom_credentials(a){self.quota.relay_script=c.script;self.quota.api_key=c.api_key;self.quota.relay_access_token=c.access_token;self.quota.relay_user_id=c.user_id;}
             if a.provider==Provider::Gemini{self.quota.gemini_email=quota::gemini::address(a).unwrap_or_default();}
@@ -937,10 +944,11 @@ impl App {
                         else{c.circle(13.0,14.0,13.0,crate::paint::mix(accent_colors(&self.quota.config,&a)[0],Color32::BLACK,0.75));logo(&c,a.provider,13.0,14.0,20.0);}
                         ui.label(egui::RichText::new(if a.provider.relay(){crate::tr!("中转站", "API relay")}else{a.provider.display_name()}).strong());
                         if !a.alias.is_empty(){ui.label(egui::RichText::new(format!("· {}",a.alias)).color(ui.visuals().weak_text_color()));}
+                        let warn=crate::settings_theme::color(ui.ctx(),Color32::from_rgb(231,175,108),Color32::from_rgb(151,94,28));
+                        if a.provider.relay()&&is_insecure_source(&a.source){ui.label(egui::RichText::new(crate::tr!("未加密", "Unencrypted")).size(11.0).color(warn)).on_hover_text(crate::tr!("站点地址使用 HTTP，API Key 会明文传输", "Site uses HTTP; the API key is sent in plaintext"));}
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                             if ui.button(if open{crate::tr!("收起", "Collapse")}else{crate::tr!("详情", "Details")}).clicked(){open=!open;}
                             if a.pinned{ui.label(egui::RichText::new(crate::tr!("常驻", "Pinned")).size(11.0).color(ui.visuals().weak_text_color()));}
-                            let warn=crate::settings_theme::color(ui.ctx(),Color32::from_rgb(231,175,108),Color32::from_rgb(151,94,28));
                             if a.provider==Provider::ZCode{ui.label(egui::RichText::new(crate::tr!("需要重新连接", "Reconnect required")).size(11.5).color(warn));}
                             else if !a.enabled{ui.label(egui::RichText::new(crate::tr!("已暂停", "Paused")).size(11.5).color(ui.visuals().weak_text_color()));}
                             else if error.is_some(){ui.label(egui::RichText::new(crate::tr!("需要处理", "Needs attention")).size(11.5).color(warn));}
@@ -1051,12 +1059,16 @@ impl App {
             });
             if group!=connection_group(previous_provider){self.quota.provider=group;}
             ui.add_enabled_ui((self.quota.connect_target.is_none()||group==Provider::NewApi)&&self.quota.api_connecting.is_none()&&self.quota.kiro_connecting.is_none(),|ui|{
-                if group==Provider::NewApi&&!self.quota.relay_user_token{
+                if group==Provider::NewApi{
                     ui.collapsing(crate::tr!("高级设置", "Advanced"),|ui|{
-                        settings_control_row(ui,crate::tr!("站点类型", "Site type"),76.0,|ui|{egui::ComboBox::from_id_salt("relay-protocol").selected_text(if self.quota.relay_manual{self.quota.provider.display_name()}else{crate::tr!("自动识别（推荐）", "Auto-detect (recommended)")}).show_ui(ui,|ui|{
-                            ui.selectable_value(&mut self.quota.relay_manual,false,crate::tr!("自动识别（推荐）", "Auto-detect (recommended)"));
-                            for p in [Provider::RelayGeneral,Provider::NewApi,Provider::Sub2Api,Provider::RelayCustom,Provider::OneApi]{if ui.selectable_label(self.quota.relay_manual&&self.quota.provider==p,p.display_name()).clicked(){self.quota.relay_manual=true;self.quota.provider=p;}}
-                        }).response});
+                        if !self.quota.relay_user_token{
+                            settings_control_row(ui,crate::tr!("站点类型", "Site type"),76.0,|ui|{egui::ComboBox::from_id_salt("relay-protocol").selected_text(if self.quota.relay_manual{self.quota.provider.display_name()}else{crate::tr!("自动识别（推荐）", "Auto-detect (recommended)")}).show_ui(ui,|ui|{
+                                ui.selectable_value(&mut self.quota.relay_manual,false,crate::tr!("自动识别（推荐）", "Auto-detect (recommended)"));
+                                for p in [Provider::RelayGeneral,Provider::NewApi,Provider::Sub2Api,Provider::RelayCustom,Provider::OneApi]{if ui.selectable_label(self.quota.relay_manual&&self.quota.provider==p,p.display_name()).clicked(){self.quota.relay_manual=true;self.quota.provider=p;}}
+                            }).response});
+                        }
+                        ui.checkbox(&mut self.quota.allow_http,crate::tr!("允许 HTTP 站点（API Key 会明文传输）", "Allow HTTP sites (API key is sent in plaintext)"));
+                        if self.quota.allow_http{ui.label(egui::RichText::new(crate::tr!("仅用于内网或自建的 HTTP 中转站；重定向保持禁用，自动识别只访问所填站点。", "For local or self-hosted HTTP relays. Redirects stay disabled and auto-detect only queries the entered site.")).size(11.0).color(ui.visuals().weak_text_color()));}
                     });
                 }
             });
@@ -1085,7 +1097,8 @@ impl App {
                         if self.quota.connect_target.is_some(){ui.label(crate::tr!("使用已保存的 {} 接口", "Use the saved {} connection";provider.display_name()));}
                         else if !self.quota.relay_manual&&!user_token{ui.label(crate::tr!("自动识别站点类型", "Detect site type automatically"));}
                         ui.label(if custom{crate::tr!("支持粘贴 CC Switch 的 request / extractor 查询脚本。", "You can paste a CC Switch request / extractor script.")}else if user_token{crate::tr!("填写 New API 站点个人设置中的 Access Token 和用户 ID，查询账户余额。", "Enter the access token and user ID from your New API profile to check the balance.")}else{crate::tr!("填写站点网站地址和 API Key，读取站点提供的额度。", "Enter the site address and API key to read quota.")});
-                        ui.add_sized([ui.available_width(),27.0],egui::TextEdit::singleline(&mut self.quota.source).hint_text(if custom{crate::tr!("HTTPS 站点或本机 HTTP 地址（可含子目录）", "HTTPS site or local HTTP address (subpaths allowed)")}else{crate::tr!("https://你的站点地址（可含子目录）", "https://your-site (subpaths allowed)")}));
+                        let hint=if custom{crate::tr!("HTTPS 站点或本机 HTTP 地址（可含子目录）", "HTTPS site or local HTTP address (subpaths allowed)")}else if self.quota.allow_http{crate::tr!("http:// 或 https:// 站点地址（可含子目录）", "http:// or https:// site address (subpaths allowed)")}else{crate::tr!("https://你的站点地址（可含子目录）", "https://your-site (subpaths allowed)")};
+                        ui.add_sized([ui.available_width(),27.0],egui::TextEdit::singleline(&mut self.quota.source).hint_text(hint));
                         if user_token{settings_control_row(ui,crate::tr!("用户 ID", "User ID"),64.0,|ui|{ui.add_sized([ui.available_width(),27.0],egui::TextEdit::singleline(&mut self.quota.relay_user_id).hint_text(crate::tr!("站点个人资料中的数字 ID", "Numeric ID from your site profile")))});}
                     }else if matches!(provider,Provider::MiniMax|Provider::Glm){
                         if !matches!(self.quota.source.as_str(),"cn"|"global"){self.quota.source="cn".into();}
@@ -1109,7 +1122,7 @@ impl App {
                     }
                     if ui.add_enabled((custom||!self.quota.api_key.trim().is_empty())&&(!provider.relay()||!self.quota.source.trim().is_empty())&&(!user_token||!self.quota.relay_user_id.trim().is_empty())&&(!custom||!self.quota.relay_script.trim().is_empty()),egui::Button::new(crate::tr!("验证并连接", "Verify and connect"))).clicked(){
                         self.quota.note.clear();let source=self.quota.source.trim().into();let alias=self.quota.alias.clone();let key=std::mem::take(&mut self.quota.api_key);
-                        self.quota.api_connecting=Some(if custom{quota::api::Connect::start_custom(source,alias,quota::relay::script::Credential{script:self.quota.relay_script.clone(),api_key:key,access_token:std::mem::take(&mut self.quota.relay_access_token),user_id:self.quota.relay_user_id.clone()})}else if user_token{quota::api::Connect::start_new_api_user(source,alias,key,self.quota.relay_user_id.clone())}else if provider.relay()&&!self.quota.relay_manual{quota::api::Connect::start_auto(source,alias,key)}else{quota::api::Connect::start(provider,source,alias,key)});
+                        self.quota.api_connecting=Some(if custom{quota::api::Connect::start_custom(source,alias,quota::relay::script::Credential{script:self.quota.relay_script.clone(),api_key:key,access_token:std::mem::take(&mut self.quota.relay_access_token),user_id:self.quota.relay_user_id.clone()},self.quota.allow_http)}else if user_token{quota::api::Connect::start_new_api_user(source,alias,key,self.quota.relay_user_id.clone(),self.quota.allow_http)}else if provider.relay()&&!self.quota.relay_manual{quota::api::Connect::start_auto(source,alias,key,self.quota.allow_http)}else{quota::api::Connect::start(provider,source,alias,key,self.quota.allow_http)});
                     }
                 });
                 if self.quota.api_connecting.is_some(){ui.horizontal(|ui|{ui.spinner();ui.label(crate::tr!("正在验证额度…", "Verifying quota…"));if ui.button(crate::tr!("取消", "Cancel")).clicked(){self.quota.api_connecting=None;self.quota.note=crate::tr!("已取消，未保存密钥", "Canceled. The key was discarded.").into();}});ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));}
