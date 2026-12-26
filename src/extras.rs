@@ -2268,6 +2268,8 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             #[cfg(windows)]
             (Target::MouseThrough, ("鼠标穿透", "Mouse click-through"), NO_SEARCH_ALIAS),
             #[cfg(windows)]
+            (Target::MouseThroughAlways, ("常开鼠标穿透", "Always click-through"), ("始终穿透|常开穿透|无需按住快捷键|鼠标穿透常开", "Persistent click-through|Click-through without holding a key")),
+            #[cfg(windows)]
             (Target::ClickThroughKey, ("鼠标穿透快捷键", "Click-through key"), NO_SEARCH_ALIAS),
             (Target::Theme, ("主题", "Theme"), ("设置页外观|深色模式|暗色模式|深色|暗色|浅色模式|亮色模式|浅色|亮色|跟随系统",
                 "Settings Appearance|Dark mode|Light mode|Dark|Light|Follow system")),
@@ -3822,21 +3824,35 @@ impl App {
                             });
                         }
                         #[cfg(windows)]
-                        settings_card(ui, |ui| {
-                            settings_search_focus::row(ui, Target::MouseThrough, |ui| setting_row(ui, crate::tr!("鼠标穿透", "Mouse click-through"),
-                                crate::tr!("开启后，按住下方快捷键再点击，可操作岛仔下方的应用。", "Enable to hold the key below and click through to the app behind Daozai."),
-                                &mut self.settings.mouse_passthrough_enabled));
-                            ui.separator();
-                            let key = &mut self.settings.mouse_passthrough_key;
-                            settings_search_focus::row(ui, Target::ClickThroughKey, |ui| settings_control_row(ui, crate::tr!("鼠标穿透快捷键", "Click-through key"), 122.0, |ui| {
-                                egui::ComboBox::from_id_salt("mouse-passthrough-key").width(100.0)
-                                    .selected_text(key.name()).show_ui(ui, |ui| {
-                                        for &(name, choice) in crate::model::MousePassthroughKey::CHOICES {
-                                            ui.selectable_value(key, choice, name);
-                                        }
-                                    }).response
-                            }));
-                        });
+                        {
+                            let enabled_before = self.settings.mouse_passthrough_enabled;
+                            let always_before = self.settings.mouse_passthrough_always;
+                            settings_card(ui, |ui| {
+                                settings_search_focus::row(ui, Target::MouseThrough, |ui| setting_row(ui, crate::tr!("鼠标穿透", "Mouse click-through"),
+                                    crate::tr!("开启后可选中下方快捷键穿透，或使用常开模式。", "Enable click-through while holding a key below, or turn on the always-on mode."),
+                                    &mut self.settings.mouse_passthrough_enabled));
+                                ui.separator();
+                                settings_search_focus::row(ui, Target::MouseThroughAlways, |ui| setting_row(ui,
+                                    crate::tr!("常开鼠标穿透", "Always click-through"),
+                                    crate::tr!("开启后不用按住快捷键，点击始终交给下方窗口；可在托盘菜单快速开关。", "Clicks always go to the window below without holding a key. Toggle it quickly from the tray menu."),
+                                    &mut self.settings.mouse_passthrough_always));
+                                ui.separator();
+                                let key = &mut self.settings.mouse_passthrough_key;
+                                settings_search_focus::row(ui, Target::ClickThroughKey, |ui| settings_control_row(ui, crate::tr!("鼠标穿透快捷键", "Click-through key"), 122.0, |ui| {
+                                    egui::ComboBox::from_id_salt("mouse-passthrough-key").width(100.0)
+                                        .selected_text(key.name()).show_ui(ui, |ui| {
+                                            for &(name, choice) in crate::model::MousePassthroughKey::CHOICES {
+                                                ui.selectable_value(key, choice, name);
+                                            }
+                                        }).response
+                                }));
+                            });
+                            if enabled_before && !self.settings.mouse_passthrough_enabled {
+                                self.settings.mouse_passthrough_always = false;
+                            } else if !always_before && self.settings.mouse_passthrough_always {
+                                self.settings.mouse_passthrough_enabled = true;
+                            }
+                        }
                         settings_label(ui,crate::tr!("设置页外观", "Settings Appearance"));
                         settings_card(ui,|ui|{
                             use crate::settings_theme::SettingsTheme;

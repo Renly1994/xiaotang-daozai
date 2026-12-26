@@ -331,6 +331,7 @@ impl Shell {
         let tray = if profiling_island(){None}else{app.start_tray(daozai::tray::State {
             pet: app.settings.pet,
             minimal: app.settings.minimal,
+            mouse_passthrough_always: app.always_mouse_passthrough_enabled(),
         })};
         diagnostics::startup("初始化通知监听");
         #[cfg(windows)]
@@ -515,6 +516,17 @@ impl Shell {
                     self.app.set_minimal(!self.app.settings.minimal);
                     self.app.say(if self.app.settings.minimal { daozai::tr!("极简刘海已打开", "Minimal notch enabled") } else { daozai::tr!("极简刘海已关闭", "Minimal notch disabled") });
                 }
+                Event::ToggleMousePassthroughAlways => {
+                    let on = !self.app.always_mouse_passthrough_enabled();
+                    self.app.settings.mouse_passthrough_always = on;
+                    if on { self.app.settings.mouse_passthrough_enabled = true; }
+                    self.app.settings.save();
+                    self.app.say(if on {
+                        daozai::tr!("常开鼠标穿透已打开，点击会直接交给下方窗口", "Always click-through enabled; clicks now go to the window below")
+                    } else {
+                        daozai::tr!("常开鼠标穿透已关闭，岛仔恢复可点击", "Always click-through disabled; Daozai is clickable again")
+                    });
+                }
                 Event::SetAutostart(on) => self.set_autostart(on),
             }
         }
@@ -522,6 +534,7 @@ impl Shell {
             t.sync(tray::State {
                 pet: self.app.settings.pet,
                 minimal: self.app.settings.minimal,
+                mouse_passthrough_always: self.app.always_mouse_passthrough_enabled(),
             });
         }
     }
@@ -1538,6 +1551,8 @@ impl eframe::App for Shell {
         self.app.settings_ui(ctx, autostart);
         #[cfg(windows)]
         daozai::native::set_mouse_passthrough_key(self.app.active_mouse_passthrough_key());
+        #[cfg(windows)]
+        daozai::native::set_mouse_passthrough_always(self.app.always_mouse_passthrough_enabled());
         let settings_cost=settings_start.elapsed();
         #[cfg(windows)]
         {

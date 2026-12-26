@@ -217,8 +217,8 @@ fn click_through_settings_restore_the_switch_and_key_after_restart() {
         }
         frame(h)
     };
-    let toggle = |frame: &egui::FullOutput| {
-        let title = label(frame, crate::tr!("鼠标穿透", "Mouse click-through"));
+    let toggle = |frame: &egui::FullOutput, title: &str| {
+        let title = label(frame, title);
         frame.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Rect(r) if (r.rect.width() - crate::extras::SETTINGS_SWITCH_W).abs() < 0.5
                 && (r.rect.height() - 20.0).abs() < 0.5
@@ -229,9 +229,10 @@ fn click_through_settings_restore_the_switch_and_key_after_restart() {
     };
     let _ = frame(&mut h);
     let mut general = frame(&mut h);
+    let mouse = crate::tr!("鼠标穿透", "Mouse click-through");
+    let always = crate::tr!("常开鼠标穿透", "Always click-through");
     for _ in 0..16 {
-        let title = crate::tr!("鼠标穿透", "Mouse click-through");
-        if visible_label(&general, title).is_some_and(|pos| pos.y < 330.0) { break; }
+        if visible_label(&general, mouse).is_some_and(|pos| pos.y < 330.0) { break; }
         *events.lock().unwrap() = vec![
             egui::Event::PointerMoved(egui::pos2(480.0, 300.0)),
             egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -85.0), modifiers: egui::Modifiers::NONE },
@@ -241,19 +242,66 @@ fn click_through_settings_restore_the_switch_and_key_after_restart() {
     general = frame(&mut h);
     let restart = || App::new(&egui::Context::default(), Options { fetch_lyrics: false, pet_idle: 1e9 });
     assert!(h.app.active_mouse_passthrough_key().is_none());
-    let enabled = click(&mut h, toggle(&general));
+    let enabled = click(&mut h, toggle(&general, mouse));
     assert_eq!(h.app.active_mouse_passthrough_key().map(|key| key.name()), Some("Alt"));
     assert_eq!(restart().active_mouse_passthrough_key().map(|key| key.name()), Some("Alt"));
-    let choices = click(&mut h, label(&enabled, "Alt"));
+    let mut view = enabled;
+    for _ in 0..24 {
+        if visible_label(&view, always).is_some() { break; }
+        *events.lock().unwrap() = vec![
+            egui::Event::PointerMoved(egui::pos2(480.0, 300.0)),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -85.0), modifiers: egui::Modifiers::NONE },
+        ];
+        view = frame(&mut h);
+    }
+    let always_on = click(&mut h, toggle(&view, always));
+    assert!(h.app.always_mouse_passthrough_enabled());
+    assert!(restart().always_mouse_passthrough_enabled());
+    let always_off = click(&mut h, toggle(&always_on, always));
+    assert!(!h.app.always_mouse_passthrough_enabled());
+    assert!(!restart().always_mouse_passthrough_enabled());
+    let mut view = always_off;
+    for _ in 0..24 {
+        if visible_label(&view, "Alt").is_some() { break; }
+        *events.lock().unwrap() = vec![
+            egui::Event::PointerMoved(egui::pos2(480.0, 300.0)),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -85.0), modifiers: egui::Modifiers::NONE },
+        ];
+        view = frame(&mut h);
+    }
+    let choices = click(&mut h, label(&view, "Alt"));
     let changed = click(&mut h, label(&choices, "Ctrl"));
     assert_eq!(h.app.active_mouse_passthrough_key().map(|key| key.name()), Some("Ctrl"));
 
     assert_eq!(restart().active_mouse_passthrough_key().map(|key| key.name()), Some("Ctrl"));
 
-    let _ = click(&mut h, toggle(&changed));
+    let mut view = changed;
+    for _ in 0..24 {
+        if visible_label(&view, always).is_some() { break; }
+        *events.lock().unwrap() = vec![
+            egui::Event::PointerMoved(egui::pos2(480.0, 300.0)),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 85.0), modifiers: egui::Modifiers::NONE },
+        ];
+        view = frame(&mut h);
+    }
+    let always_again = click(&mut h, toggle(&view, always));
+    assert!(h.app.always_mouse_passthrough_enabled());
+    let mut view = always_again;
+    for _ in 0..24 {
+        if visible_label(&view, mouse).is_some() { break; }
+        *events.lock().unwrap() = vec![
+            egui::Event::PointerMoved(egui::pos2(480.0, 300.0)),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 85.0), modifiers: egui::Modifiers::NONE },
+        ];
+        view = frame(&mut h);
+    }
+    let _ = click(&mut h, toggle(&view, mouse));
+    assert!(!h.app.settings.mouse_passthrough_enabled);
+    assert!(!h.app.settings.mouse_passthrough_always);
     assert!(h.app.active_mouse_passthrough_key().is_none());
     let restarted = restart();
     assert!(restarted.active_mouse_passthrough_key().is_none());
+    assert!(!restarted.always_mouse_passthrough_enabled());
     assert_eq!(restarted.settings.mouse_passthrough_key.name(), "Ctrl");
 }
 
@@ -1429,6 +1477,7 @@ fn settings_search_locates_new_rows_without_changing_settings_or_running_actions
         let cases = [
             (crate::tr!("日期常驻", "Show Date"), Target::ResidentDate, 0),
             (crate::tr!("鼠标穿透", "Mouse click-through"), Target::MouseThrough, 0),
+            (crate::tr!("常开鼠标穿透", "Always click-through"), Target::MouseThroughAlways, 0),
             (crate::tr!("鼠标穿透快捷键", "Click-through key"), Target::ClickThroughKey, 0),
             (crate::tr!("输入法切换提示", "Input Language Alerts"), Target::InputLanguage, 6),
             (crate::tr!("显示通知正文", "Show Notification Text"), Target::NotificationText, 6),
@@ -1458,6 +1507,10 @@ fn settings_search_locates_new_rows_without_changing_settings_or_running_actions
                 assert!(ui.text(crate::tr!("正在检查…", "Checking…"), false).is_none());
                 ui.advance_focus_time(0.150);
                 ui.capture(crate::tr!("settings-terms-check-updates-zh.png", "settings-terms-check-updates-en.png"));
+            }
+            if language == Chinese && target == Target::MouseThroughAlways {
+                ui.advance_focus_time(0.150);
+                ui.capture("settings-terms-always-click-through-zh.png");
             }
             if matches!(target, Target::ResidentDate | Target::MailCheckInterval) {
                 ui.advance_focus_time(0.150);
