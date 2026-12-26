@@ -2451,6 +2451,10 @@ impl App {
         self.settings.mouse_passthrough_enabled.then_some(self.settings.mouse_passthrough_key)
     }
 
+    pub fn always_mouse_passthrough_enabled(&self) -> bool {
+        self.settings.mouse_passthrough_enabled && self.settings.mouse_passthrough_always
+    }
+
     pub fn open_settings(&mut self){
         #[cfg(feature="sdk-js")]
         if self.settings_tab != crate::extras::SETTINGS_TAB_PLUGIN_DETAIL { self.settings_plugin = None; }

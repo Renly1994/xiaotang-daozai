@@ -4,7 +4,7 @@
 //! - `uID=1`，`uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP`，回调 `WM_APP+9`，提示 `岛仔`；
 //! - 图标取 exe 内 `RT_GROUP_ICON #1`，按 `SM_CXSMICON` 走 `LoadImageW`；
 //! - 左键、右键都弹同一个菜单，没有双击分支；
-//! - 菜单固定中文，含设置入口，前三项每次打开现算勾选态；
+//! - 菜单固定中文，含设置入口，前三项与常开穿透每次打开现算勾选态；
 //! - 弹菜单前 `SetForegroundWindow`，期间 `SetTimer(12, 16ms)`，收尾 `KillTimer` +
 //!   `PostMessage(WM_NULL)` + `DestroyMenu`；
 //! - `Exit` 先摘图标再 `ExitProcess`；`TaskbarCreated` 广播时重建图标。
@@ -50,6 +50,7 @@ const CMD_MASCOT: u32 = 3;
 const CMD_ABOUT: u32 = 4;
 const CMD_MINIMAL: u32 = 5;
 const CMD_SETTINGS:u32=6;
+const CMD_PASSTHROUGH_ALWAYS: u32 = 7;
 const TIMER_MENU: usize = 12;
 const TIMER_ICON: usize = 13;
 
@@ -64,11 +65,12 @@ const MUTEX_NAME: PCWSTR = w!("Local\\Daozai.SingleInstance");
 pub struct State {
     pub pet: bool,
     pub minimal: bool,
+    pub mouse_passthrough_always: bool,
 }
 
 /// 菜单顺序由项 ID 确定，显示文案跟随界面语言。
-fn labels() -> [&'static str; 6] {
-    [crate::tr!("开机启动", "Launch at startup"), crate::tr!("吉祥物", "Mascot"), crate::tr!("极简刘海", "Minimal notch"), crate::tr!("关于岛仔", "About Daozai"), crate::tr!("退出", "Quit"), crate::tr!("设置…", "Settings…")]
+fn labels() -> [&'static str; 7] {
+    [crate::tr!("开机启动", "Launch at startup"), crate::tr!("吉祥物", "Mascot"), crate::tr!("极简刘海", "Minimal notch"), crate::tr!("关于岛仔", "About Daozai"), crate::tr!("退出", "Quit"), crate::tr!("设置…", "Settings…"), crate::tr!("常开鼠标穿透", "Always click-through")]
 }
 
 struct Ctx {
@@ -152,6 +154,7 @@ pub enum Event {
     OpenCalendar,
     ToggleMinimal,
     SetAutostart(bool),
+    ToggleMousePassthroughAlways,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -262,6 +265,7 @@ fn popup_menu(state: State, autostart: AutostartState) -> windows::core::Result<
         append(check(autostart == AutostartState::On), CMD_START, PCWSTR(wide[0].as_ptr()));
         append(check(state.pet), CMD_MASCOT, PCWSTR(wide[1].as_ptr()));
         append(check(state.minimal), CMD_MINIMAL, PCWSTR(wide[2].as_ptr()));
+        append(check(state.mouse_passthrough_always), CMD_PASSTHROUGH_ALWAYS, PCWSTR(wide[6].as_ptr()));
         append(MF_SEPARATOR, 0, PCWSTR::null());
         append(MF_STRING, CMD_SETTINGS, PCWSTR(wide[5].as_ptr()));
         append(MF_STRING, CMD_ABOUT, PCWSTR(wide[3].as_ptr()));
@@ -315,7 +319,7 @@ fn dump_menu(hwnd: HWND, ctx: &Ctx, menu: HMENU, autostart: AutostartState) {
         body.push_str(&format!("icon_added={}\n", ctx.added.load(Ordering::Relaxed)));
         body.push_str(&format!("icon_adds={}\n", ctx.adds.load(Ordering::Relaxed)));
         body.push_str(&format!("autostart={}\n", autostart == AutostartState::On));
-        body.push_str(&format!("pet={}\nminimal={}\n", state.pet, state.minimal));
+        body.push_str(&format!("pet={}\nminimal={}\nmouse_passthrough_always={}\n", state.pet, state.minimal, state.mouse_passthrough_always));
         for (i, (text, checked, sep)) in menu_items(menu).into_iter().enumerate() {
             if sep {
                 body.push_str(&format!("item{}=(separator)\n", i + 1));
@@ -332,6 +336,7 @@ fn menu_event(command: u32, autostart: AutostartState) -> Option<Event> {
         CMD_START => Event::SetAutostart(autostart != AutostartState::On),
         CMD_MASCOT => Event::TogglePet,
         CMD_MINIMAL => Event::ToggleMinimal,
+        CMD_PASSTHROUGH_ALWAYS => Event::ToggleMousePassthroughAlways,
         CMD_SETTINGS => Event::OpenSettings,
         _ => return None,
     })
@@ -831,17 +836,18 @@ mod tests {
     #[test]
     fn menu_order_checks_and_separator() {
         for (state, autostart, want) in [
-            (State::default(), AutostartState::Off, [false, false, false]),
-            (State { pet: true, ..Default::default() }, AutostartState::On, [true, true, false]),
-            (State { minimal: true, ..Default::default() }, AutostartState::Off, [false, false, true]),
+            (State::default(), AutostartState::Off, [false, false, false, false]),
+            (State { pet: true, ..Default::default() }, AutostartState::On, [true, true, false, false]),
+            (State { minimal: true, ..Default::default() }, AutostartState::Off, [false, false, true, false]),
+            (State { mouse_passthrough_always: true, ..Default::default() }, AutostartState::Off, [false, false, false, true]),
         ] {
             let menu = popup_menu(state, autostart).expect("创建菜单");
             let items = menu_items(menu);
-            assert_eq!(items.len(), 7, "6 项 + 1 分隔线");
-            assert!(items[3].2, "第 4 项是分隔线");
+            assert_eq!(items.len(), 8, "7 项 + 1 分隔线");
+            assert!(items[4].2, "第 5 项是分隔线");
             let texts: Vec<_> = items.iter().filter(|i| !i.2).map(|i| i.0.as_str()).collect();
-            assert_eq!(texts, ["开机启动", "吉祥物", "极简刘海", "设置…", "关于岛仔", "退出"]);
-            assert_eq!([items[0].1, items[1].1, items[2].1], want, "勾选态应与状态一致");
+            assert_eq!(texts, ["开机启动", "吉祥物", "极简刘海", "常开鼠标穿透", "设置…", "关于岛仔", "退出"]);
+            assert_eq!([items[0].1, items[1].1, items[2].1, items[3].1], want, "勾选态应与状态一致");
             unsafe {
                 let _ = DestroyMenu(menu);
             }
@@ -862,12 +868,21 @@ mod tests {
     }
 
     #[test]
+    fn tray_menu_can_toggle_always_click_through() {
+        let menu = popup_menu(State::default(), AutostartState::Off).unwrap();
+        let always = menu_items(menu).iter().position(|item| item.0 == "常开鼠标穿透").unwrap();
+        let command = unsafe { GetMenuItemID(menu, always as i32) };
+        unsafe { let _ = DestroyMenu(menu); }
+        assert_eq!(menu_event(command, AutostartState::Off), Some(Event::ToggleMousePassthroughAlways));
+    }
+
+    #[test]
     fn labels_follow_the_interface_language() {
-        assert_eq!(labels(), ["开机启动", "吉祥物", "极简刘海", "关于岛仔", "退出", "设置…"]);
+        assert_eq!(labels(), ["开机启动", "吉祥物", "极简刘海", "关于岛仔", "退出", "设置…", "常开鼠标穿透"]);
         crate::locale::set(crate::locale::Language::English);
         let english = labels();
         crate::locale::set(crate::locale::Language::Chinese);
-        assert_eq!(english, ["Launch at startup", "Mascot", "Minimal notch", "About Daozai", "Quit", "Settings…"]);
+        assert_eq!(english, ["Launch at startup", "Mascot", "Minimal notch", "About Daozai", "Quit", "Settings…", "Always click-through"]);
     }
 
     #[test]
@@ -889,6 +904,7 @@ mod tests {
             [CMD_EXIT, CMD_START, CMD_MASCOT, CMD_ABOUT, CMD_MINIMAL],
             [1, 2, 3, 4, 5]
         );
+        assert_eq!(CMD_PASSTHROUGH_ALWAYS, 7);
     }
 }
 

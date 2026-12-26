@@ -105,6 +105,7 @@ struct ClickThroughHold {
     hwnd: HWND,
     backdrop: Option<HWND>,
     passive: bool,
+    always: bool,
     key: Option<MousePassthroughKey>,
     key_down: bool,
     active: bool,
@@ -115,8 +116,8 @@ impl ClickThroughHold {
         let mut hold = CLICK_THROUGH_HOLD.get();
         if hold.hwnd.0.is_null() { return false; }
 
-        // 一次鼠标操作从按下到松开都应交给同一个窗口。
-        let active = if button_down { hold.active } else { key_down };
+        // 一次鼠标操作从按下到松开都应交给同一个窗口；常开模式不依赖按键。
+        let active = hold.always || if button_down { hold.active } else { key_down };
         let changed = active != hold.active;
         hold.key_down = key_down;
         hold.active = active;
@@ -176,6 +177,19 @@ pub fn set_mouse_passthrough_key(key: Option<MousePassthroughKey>) {
     if hold.key == key { return; }
     CLICK_THROUGH_HOLD.set(ClickThroughHold { key, ..hold });
     update_click_through_key(false);
+}
+
+/// 常开穿透不依赖快捷键；关闭后仍可继续使用原来的按住穿透。
+pub fn set_mouse_passthrough_always(always: bool) {
+    let hold = CLICK_THROUGH_HOLD.get();
+    if hold.always == always { return; }
+    CLICK_THROUGH_HOLD.set(ClickThroughHold { always, ..hold });
+    ClickThroughHold::sync(hold.key_down, any_mouse_button_down());
+    FG_CONTEXT.with_borrow(|context| {
+        if let Some(context) = context {
+            context.request_repaint_of(eframe::egui::ViewportId::ROOT);
+        }
+    });
 }
 
 fn update_click_through_key(down: bool) {
@@ -1634,7 +1648,7 @@ impl Window {
         let r = (px(region.0), px(region.1), px(region.0 + region.2), px(region.1 + region.3));
         // 仅在拖动进入感应区后扩大 OLE 接收区域，避免普通点击改变透明窗口裁剪。
         let hold = CLICK_THROUGH_HOLD.get();
-        let temporary_passthrough = hold.hwnd == self.hwnd && (hold.key.is_some() || hold.active)
+        let temporary_passthrough = hold.hwnd == self.hwnd && (hold.always || hold.key.is_some() || hold.active)
             && ClickThroughHold::sync(hold.key.is_some_and(|key| unsafe {
                 GetAsyncKeyState(i32::from(key.virtual_key())) < 0
             }), any_mouse_button_down());
@@ -2777,6 +2791,42 @@ mod tests {
                 DestroyWindow(backdrop).unwrap();
                 if external.is_none() { DestroyWindow(below).unwrap(); }
             }
+        }
+    }
+
+    #[test]
+    fn always_click_through_does_not_need_a_held_key_and_restores_interaction() {
+        let _guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        unsafe {
+            let create = || CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                windows::core::w!("BUTTON"), None, WS_POPUP | WS_VISIBLE,
+                80, 80, 80, 32, None, None, None, None).unwrap();
+            let below = create();
+            let island = create();
+            CLICK_THROUGH_HOLD.set(ClickThroughHold { hwnd: island, ..Default::default() });
+            let hit = || WindowFromPoint(POINT { x: 110, y: 90 });
+            assert_eq!(hit(), island);
+
+            set_mouse_passthrough_key(Some(MousePassthroughKey::default()));
+            set_mouse_passthrough_always(true);
+            assert_eq!(hit(), below, "常开模式不按键也应穿透到下层窗口");
+            assert!(ClickThroughHold::sync(false, false));
+
+            click_through_key_changed(VK_LMENU.0.into(), true);
+            set_mouse_passthrough_always(false);
+            assert_eq!(hit(), below, "关闭常开时若仍按住穿透键，穿透应保持到按键松开");
+            click_through_key_changed(VK_LMENU.0.into(), false);
+            assert_eq!(hit(), island, "关闭常开后应恢复岛仔点击");
+
+            click_through_key_changed(VK_LMENU.0.into(), true);
+            assert_eq!(hit(), below, "原有按住快捷键模式仍可使用");
+            click_through_key_changed(VK_LMENU.0.into(), false);
+            assert_eq!(hit(), island);
+
+            set_mouse_passthrough_always(false);
+            CLICK_THROUGH_HOLD.set(ClickThroughHold::default());
+            DestroyWindow(island).unwrap();
+            DestroyWindow(below).unwrap();
         }
     }
 
