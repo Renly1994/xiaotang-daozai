@@ -367,10 +367,10 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
         if let Some(lyrics)=cache.read(track,artist,duration){return Ok(lyrics);}
     }
     if source.to_ascii_lowercase().contains("qqmusic") {
-        let common=cache_path(track,artist,duration);
-        let path=common.parent().unwrap().join("qqmusic").join(common.file_name().unwrap());
-        if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return Ok(lyrics);}
-        if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return remembered;}
+        let path=cache_path_in(Some("qqmusic"),track,artist,duration.round() as i64);
+        let candidates=cache_paths_in(Some("qqmusic"),track,artist,duration);
+        if let Some(lyrics)=candidates.iter().find_map(|candidate|read_cache(candidate).filter(|lyrics|!romanized(track,lyrics))){trace(||"本地缓存:命中".into());return Ok(lyrics);}
+        if let Some(remembered)=candidates.iter().find_map(|candidate|read_negative(candidate)){trace(||"近期已确认无同步歌词".into());return remembered;}
         let preferred=fetch_qqmusic("https://c.y.qq.com",track,artist,duration);
         trace(||format!("QQ音乐:{}",outcome(&preferred)));
         if let Ok(lyrics)=&preferred {if lyrics.synced && !romanized(track,lyrics) {write_cache(&path,lyrics);return preferred;}}
@@ -480,16 +480,28 @@ fn fetch_online(track:&str,artist:&str,duration_secs:f64,skip:Skip)->Result<Lyri
     fetch_online_detail(track,artist,duration_secs,skip).0
 }
 
+/// 在线没有同步歌词时回退到本机酷狗 KRC 缓存；第二个返回值表示是否采用了本地回退。
+/// 第三方播放器经 SMTC 上报时 `source` 不是 kugou，也能复用本机已缓存的歌词。
+fn choose_online_or_local<F:FnOnce()->Option<Lyrics>>(online:Result<Lyrics,FetchError>,local:F)->(Result<Lyrics,FetchError>,bool) {
+    if online.as_ref().is_ok_and(|lyrics|lyrics.synced){return (online,false);}
+    match local().filter(|lyrics|lyrics.synced) {
+        Some(lyrics)=>{trace(||"酷狗本地缓存:在线未命中后回退".into());(Ok(lyrics),true)}
+        None=>(online,false),
+    }
+}
+
 /// 第二个返回值：是否有来源失败（结果可能不完整，调用方不应据此缓存「没有歌词」）。
 fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Result<Lyrics,FetchError>,bool) {
     if track.trim().is_empty() || artist.trim().is_empty(){return (Err(FetchError::IncompleteMetadata),true);}
     let path=cache_path(track,artist,duration_secs);
+    let candidates=cache_paths_in(None,track,artist,duration_secs);
     // 旧版本可能缓存过罗马音版本：忽略它重新查找原文。
-    if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
-    if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return (remembered,false);}
+    if let Some(lyrics)=candidates.iter().find_map(|candidate|read_cache(candidate).filter(|lyrics|!romanized(track,lyrics))){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
+    if let Some(remembered)=candidates.iter().find_map(|candidate|read_negative(candidate)){trace(||"近期已确认无同步歌词".into());return (remembered,false);}
     let netease=(skip!=Skip::Netease).then_some("https://music.163.com");
     let qq=(skip!=Skip::QqMusic).then_some("https://c.y.qq.com");
     let (result,failed)=fetch_with_sources_detail(netease,qq,Some("https://lrclib.net"),track,artist,duration_secs);
+    let (result,from_local)=choose_online_or_local(result,||kugou_cache::read(track,artist,duration_secs));
     match &result {
         // 罗马音版本照常显示，但不缓存，下次仍尝试找原文。
         Ok(lyrics) if lyrics.synced=>{if !romanized(track,lyrics){write_cache(&path,lyrics);}},
@@ -498,13 +510,29 @@ fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Res
         Err(FetchError::NotFound) if !failed=>write_negative(&path,None),
         _=>{}
     }
-    (result,failed)
+    (result,if from_local{false}else{failed})
+}
+
+/// 不同音源上报同一首歌的时长可能相差几秒；与切歌判定一致，相差不超过 3 秒视为同一首。
+const CACHE_DURATION_TOLERANCE:i64=3;
+
+fn cache_path_in(sub:Option<&str>,track:&str,artist:&str,duration:i64)->std::path::PathBuf {
+    let key=format!("{}|{}|{duration}",normalized(track),normalized(artist));
+    let hash=key.bytes().fold(14695981039346656037u64,|h,b|(h^b as u64).wrapping_mul(1099511628211));
+    let dir=crate::model::config_dir().join("lyrics");
+    match sub {Some(sub)=>dir.join(sub).join(format!("{hash:016x}.lrc")),None=>dir.join(format!("{hash:016x}.lrc"))}
 }
 
 fn cache_path(track:&str,artist:&str,duration:f64)->std::path::PathBuf {
-    let key=format!("{}|{}|{duration:.0}",normalized(track),normalized(artist));
-    let hash=key.bytes().fold(14695981039346656037u64,|h,b|(h^b as u64).wrapping_mul(1099511628211));
-    crate::model::config_dir().join("lyrics").join(format!("{hash:016x}.lrc"))
+    cache_path_in(None,track,artist,duration.round() as i64)
+}
+
+/// 按 3 秒容差列出相邻时长的缓存路径，避免同一首歌因播放器上报时长略有出入而反复未命中。
+fn cache_paths_in(sub:Option<&str>,track:&str,artist:&str,duration:f64)->Vec<std::path::PathBuf> {
+    let base=duration.round() as i64;
+    let mut offsets:Vec<i64>=(1..=CACHE_DURATION_TOLERANCE).flat_map(|step|[-step,step]).collect();
+    offsets.insert(0,0);
+    offsets.into_iter().map(|offset|cache_path_in(sub,track,artist,base+offset)).collect()
 }
 
 fn valid_spans(text: &str, spans: &[TimedSpan]) -> bool {
@@ -1257,6 +1285,68 @@ mod tests {
         std::fs::write(&path,"broken cache").unwrap();
         assert!(read_cache(&path).is_none());
         let _=std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn online_failure_falls_back_to_local_kugou_cache(){
+        // 在线三源未给出同步歌词（未找到、断网或只有纯文本）时，尝试本机酷狗 KRC 缓存。
+        for online in [Err(FetchError::NotFound),Err(FetchError::Unavailable("断网".into())),Ok(from_plain("只有文本"))] {
+            let (result,from_local)=choose_online_or_local(online,||Some(parse_krc("[1000,1000]<0,500,0>本机歌词")));
+            assert!(from_local,"在线未得到同步歌词时应回退本机酷狗缓存");
+            let lyrics=result.unwrap();
+            assert!(lyrics.synced);assert_eq!(lyrics.lines[0].text,"本机歌词");
+        }
+        // 在线已有同步歌词：保持在线结果，不再读取本机缓存。
+        let mut read_local=false;
+        let (result,from_local)=choose_online_or_local(Ok(parse_lrc("[00:01.00]在线歌词")),||{read_local=true;None});
+        assert!(!from_local && !read_local);
+        assert_eq!(result.unwrap().lines[0].text,"在线歌词");
+        // 在线失败且本机没有可用同步歌词：保留原结果。
+        let (result,from_local)=choose_online_or_local(Err(FetchError::NotFound),||None);
+        assert!(matches!(result,Err(FetchError::NotFound)) && !from_local);
+        let (result,from_local)=choose_online_or_local(Err(FetchError::NotFound),||Some(from_plain("无时间轴")));
+        assert!(matches!(result,Err(FetchError::NotFound)) && !from_local,"纯文本本机缓存不算有效回退");
+    }
+
+    #[test]
+    fn cache_lookup_tolerates_small_duration_differences(){
+        let base=cache_path("Track","Artist",120.0);
+        assert_eq!(cache_paths_in(None,"Track","Artist",120.0).first(),Some(&base),"精确时长的缓存应最先检查");
+        for observed in [118.0,119.0,120.4,122.0,123.0] {
+            assert!(cache_paths_in(None,"Track","Artist",observed).contains(&base),"相差 3 秒内的同一首歌应命中同一缓存：{observed}");
+        }
+        assert!(!cache_paths_in(None,"Track","Artist",200.0).contains(&base),"时长相差过大不应混用缓存");
+        assert!(!cache_paths_in(None,"Track","Artist",130.0).contains(&base));
+    }
+
+    struct DataDirGuard(Option<std::ffi::OsString>);
+    impl Drop for DataDirGuard {
+        fn drop(&mut self){match self.0.take(){Some(previous)=>std::env::set_var("DAOZAI_DATA_DIR",previous),None=>std::env::remove_var("DAOZAI_DATA_DIR")}}
+    }
+    fn isolate_data_dir(name:&str)->(std::path::PathBuf,DataDirGuard) {
+        let dir=std::env::temp_dir().join(format!("{name}-{}",std::process::id()));
+        let previous=std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR",&dir);
+        (dir,DataDirGuard(previous))
+    }
+
+    #[test]
+    fn duration_jitter_hits_existing_cache_without_network(){
+        let (dir,_guard)=isolate_data_dir("daozai-lyrics-jitter");
+        write_cache(&cache_path("Track","Artist",122.0),&parse_lrc("[00:01.00]first\n[00:05.00]second"));
+        let (result,failed)=fetch_online_detail("Track","Artist",120.0,Skip::None);
+        let _=std::fs::remove_dir_all(&dir);
+        let lyrics=result.expect("同一首歌时长相差 2 秒应直接命中缓存，不访问网络");
+        assert!(!failed);assert_eq!(lyrics.lines[0].text,"first");
+    }
+
+    #[test]
+    fn duration_jitter_hits_existing_qqmusic_cache_without_network(){
+        let (dir,_guard)=isolate_data_dir("daozai-lyrics-qq-jitter");
+        write_cache(&cache_path_in(Some("qqmusic"),"Track","Artist",122),&parse_lrc("[00:01.00]qq first\n[00:05.00]qq second"));
+        let lyrics=fetch_for_source("qqmusic","Track","Artist",120.0,None).expect("QQ 音乐同一首歌时长相差 2 秒应直接命中缓存，不访问网络");
+        let _=std::fs::remove_dir_all(&dir);
+        assert_eq!(lyrics.lines[0].text,"qq first");
     }
 
     #[test]
