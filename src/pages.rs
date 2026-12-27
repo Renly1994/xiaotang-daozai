@@ -380,27 +380,42 @@ impl App {
                 let ink=if active {active_ink.unwrap_or(theme::WHITE)}else{inactive_ink.unwrap_or(theme::GRAY)};
                 let row=col.faded((1.0-distance.abs()*0.35).clamp(0.0,1.0));
                 let font=row.font(if active {12.0}else{10.0},if active {W::Semibold}else{W::Regular});
+                let width=132.0*c.s;
+                let draw_translation=|galley:&egui::Galley| {
+                    let mut y=64.0+distance*29.0-galley.size().y/(2.0*c.s);
+                    if active && self.settings.lyrics_translation && galley.rows.len()==1 {
+                        if let Some(text)=line.translation.as_deref().map(str::trim).filter(|s|!s.is_empty()) {
+                            let tr=crate::app::translation_galley(row.painter.ctx(),text,row.font(8.5,W::Regular),width,false);
+                            let height=(galley.size().y+tr.size().y)/c.s+1.0;
+                            // 上下句中心各距 29，双行居中后仍为相邻单行留出空间。
+                            if height<=36.0 {
+                                y=64.0+distance*29.0-height/2.0;
+                                row.painter.galley(row.pos(246.0,y+galley.size().y/c.s+1.0),tr,theme::GRAY);
+                            }
+                        }
+                    }
+                    y
+                };
                 #[cfg(feature="sdk-js")]
                 if let Some(surface)=self.plugins.lyrics_surface(false).filter(|_|active && self.settings.expanded_lyric_style && line.text.len()<=crate::lyrics_style::STYLED_TEXT_LIMIT) {
-                    let width=132.0*c.s;
                     let (mut job,map)=crate::lyrics_style::job(&line.text,font.clone(),ink,width,
                         |s|row.painter.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x);
                     job.wrap.max_rows=3;
                     job.wrap.break_anywhere=true;
                     let galley=row.painter.layout_job(job);
-                    let y=64.0+distance*29.0-galley.size().y/(2.0*c.s);
+                    let y=draw_translation(&galley);
                     crate::lyrics_style::draw(&row,row.pos(246.0,y),galley,&map,line,
                         self.lyric_position(),lyrics.line_end(index,self.media.duration as f32),surface,ink,
                         self.media.playing,lyrics.synced);
                     continue;
                 }
                 // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换（#200）。
-                let text=crate::rtl_text::display_wrapped(&line.text,132.0*c.s,|s|row.painter.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x).into_owned();
-                let mut job=egui::text::LayoutJob::simple(text,font,ink,132.0*c.s);
+                let text=crate::rtl_text::display_wrapped(&line.text,width,|s|row.painter.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x).into_owned();
+                let mut job=egui::text::LayoutJob::simple(text,font,ink,width);
                 job.wrap.max_rows=if active {3}else{1};
                 job.wrap.break_anywhere=true;
                 let galley=row.painter.layout_job(job);
-                let y=64.0+distance*29.0-galley.size().y/(2.0*c.s);
+                let y=draw_translation(&galley);
                 row.painter.galley(row.pos(246.0,y),galley,ink);
             }
             if !lyrics.synced {col.text(246.0,39.0,crate::tr!("文本歌词", "Unsynced lyrics"),8.0,W::Regular,theme::GRAY,H::Left);}

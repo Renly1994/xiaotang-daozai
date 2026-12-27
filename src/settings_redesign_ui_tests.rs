@@ -837,7 +837,7 @@ fn settings_search_locates_music_rows_and_restores_dividers() {
         ui.h.app.settings_tab = 1;
         ui.frame(vec![]);
         let original = ui.body_dividers();
-        assert_eq!(original.len(), 2);
+        assert_eq!(original.len(), 3);
         let before = format!("{:?}", ui.h.app.settings);
         let settings_path = crate::model::config_dir().join("settings.txt");
         let settings_on_disk = std::fs::read(&settings_path).ok();
@@ -845,6 +845,7 @@ fn settings_search_locates_music_rows_and_restores_dividers() {
         for (target, label, position, muted, corners) in [
             (Target::IslandLyrics, crate::tr!("岛上歌词", "Lyrics on the Island"), "first", 1, [10,10,0,0]),
             (Target::ExpandedLyrics, crate::tr!("展开时显示歌词", "Lyrics in Expanded View"), "middle", 2, [0,0,0,0]),
+            (Target::LyricsTranslation, crate::tr!("显示歌词译文", "Bilingual Lyrics"), "translation", 2, [0,0,0,0]),
             (Target::LyricsOffset, crate::tr!("时间偏移", "Timing Offset"), "last", 1, [0,0,10,10]),
         ] {
             let body_before = ui.h.shapes.iter().find_map(|s| match &s.shape {
@@ -997,13 +998,13 @@ fn settings_search_english_words_match_starts_without_internal_fragments() {
             ("key", &[("Click-through key", Some("General"))][..], &["Mouse click-through"][..]),
             ("Chat", &[("WeChat", Some("Notifications"))][..], &[][..]),
             ("WeChat", &[("WeChat", Some("Notifications"))][..], &[][..]),
-            ("lyrics", &[("Lyrics on the Island", Some("Music")), ("Lyrics in Expanded View", Some("Music")),
+            ("lyrics", &[("Lyrics on the Island", Some("Music")), ("Lyrics in Expanded View", Some("Music")), ("Bilingual Lyrics", Some("Music")),
                 ("Timing Offset", Some("Music"))][..], &[][..]),
             ("auto sync", &[("Auto Sync", Some("Calendar")), ("Auto Sync Tasks", Some("Tasks & Shelf"))][..], &[][..]),
             ("A I Usage", &[("AI Usage", None)][..], &[][..]),
         ][..]),
         (Chinese, "zh-CN", &[
-            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("时间偏移", Some("音乐"))][..], &[][..]),
+            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("显示歌词译文", Some("音乐")), ("时间偏移", Some("音乐"))][..], &[][..]),
             ("暗色模式", &[("主题", Some("通用"))][..], &[][..]),
             ("时区", &[("时区", Some("通用"))][..], &[][..]),
             ("12 小时", &[("时间制式", Some("通用"))][..], &[][..]),
@@ -1057,13 +1058,14 @@ fn settings_search_v077_keywords_and_module_visibility() {
             ("时光岛", &[("时光岛", None), ("快捷入口", Some("时光岛"))][..]),
             ("快捷入口", &[("快捷入口", Some("时光岛"))][..]),
             ("翻译", &[("服务地址", Some("待办与置物"))][..]),
+            ("歌词翻译", &[("显示歌词译文", Some("音乐"))][..]),
             ("润色", &[("服务地址", Some("待办与置物"))][..]),
             ("自备 API", &[("服务地址", Some("待办与置物"))][..]),
             ("模型", &[("模型", Some("待办与置物"))][..]),
             ("API 密钥", &[("API 密钥", Some("待办与置物"))][..]),
             ("保存 API", &[][..]),
             ("清除配置", &[][..]),
-            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("时间偏移", Some("音乐"))][..]),
+            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("显示歌词译文", Some("音乐")), ("时间偏移", Some("音乐"))][..]),
         ][..]),
         (English, "en", "Time Isle", "Shortcut", &[
             ("Time Isle", &[("Time Isle", None), ("Shortcut", Some("Time Isle"))][..]),
@@ -1339,7 +1341,7 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
             ("处理器", &[("系统性能", None)]),
             ("显卡", &[("系统性能", None)]),
             ("自动 同步", &[("自动同步", Some("日程")), ("自动同步待办", Some("待办与置物"))]),
-            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("时间偏移", Some("音乐"))]),
+            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("显示歌词译文", Some("音乐")), ("时间偏移", Some("音乐"))]),
             ("音乐 时间偏移", &[("时间偏移", Some("音乐"))]),
             ("音乐设置", &[("音乐", None)]),
             ("音乐 不存在", &[]),
@@ -1357,7 +1359,7 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
             ("Light", &[("Theme", Some("General"))]),
             ("Lyrics delay", &[("Timing Offset", Some("Music"))]),
             ("Music lyrics delay", &[("Timing Offset", Some("Music"))]),
-            ("Music lyrics", &[("Lyrics on the Island", Some("Music")), ("Lyrics in Expanded View", Some("Music")), ("Timing Offset", Some("Music"))]),
+            ("Music lyrics", &[("Lyrics on the Island", Some("Music")), ("Lyrics in Expanded View", Some("Music")), ("Bilingual Lyrics", Some("Music")), ("Timing Offset", Some("Music"))]),
             ("Music settings", &[("Music", None)]),
             ("AIUsage", &[("AI Usage", None)]),
             ("CPU temperature", &[("Temperature monitoring", Some("Performance"))]),

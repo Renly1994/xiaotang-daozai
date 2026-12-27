@@ -3607,6 +3607,89 @@ fn transient_lyric_failures_retry_but_missing_songs_do_not_loop(){
     }
 }
 
+fn translation_fixture() -> H {
+    let mut h=H::new();
+    h.app.settings.pet=false;
+    h.app.settings.island_lyrics=true;
+    h.app.show_lyrics=true;
+    h.media=crate::smtc::NowPlaying{source:"cloudmusic.exe".into(),title:"Test".into(),artist:"Demo".into(),
+        playing:true,position:7.0,duration:120.0,playback_type:crate::smtc::MediaKind::Music,..Default::default()};
+    h.frame(vec![]);
+    let mut lyrics=crate::lyrics::parse_lrc("[00:01]One\n[00:05]Light rain\n[00:15]Cloudy");
+    lyrics.lines[1].translation=Some("小雨".into());
+    h.app.set_lyrics("Test","Demo",120.0,lyrics);
+    h
+}
+
+#[test]
+#[ignore]
+fn translation_lyrics_preview() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_SCRIPT_PREVIEW_DIR").expect("需指定预览目录"));
+    std::fs::create_dir_all(&dest).unwrap();
+    for open in [false,true] {
+        let mut h=translation_fixture();
+        h.app.settings.lyrics_translation=true;
+        if open {h.app.show_page(0);}
+        let (w,hgt)=(crate::app::CANVAS_W,WIN_H);
+        let mut raster=feature_raster_sized(w,hgt);
+        for frame in 0..90 {
+            h.t+=1.0/60.0;
+            let env=Env{t:h.t,clock:"22:08:00".into(),today:"2026-11-16".into(),date:"11月16日 周一".into(),media:h.media.clone(),bt_ready:true,..Default::default()};
+            let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(w,hgt))),time:Some(h.t),focused:true,
+                viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(2.0),..Default::default()})).collect(),..Default::default()};
+            let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx,|ui|{
+                h.app.frame(ui,Rect::from_min_size(ui.max_rect().min,Vec2::new(WIN_W,hgt)),&env);
+            });});
+            raster.update_textures(&output.textures_delta);
+            if frame==89 {
+                let rect=|label:&str|output.shapes.iter().find_map(|s|match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text()==label && s.clip_rect.contains(t.visual_bounding_rect().center())=>Some(t.visual_bounding_rect()),
+                    _=>None,
+                }).unwrap_or_else(||panic!("两倍缩放缺少 {label}，展开状态 {open}"));
+                assert!(rect("Light rain").center().y<rect("小雨").center().y);
+                if open {assert!(rect("小雨").center().y<rect("Cloudy").center().y);}
+                raster.buf.fill([0.20,0.24,0.32,1.0]);raster.draw(&h.ctx.tessellate(output.shapes,output.pixels_per_point),output.pixels_per_point);
+                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+                let image=image::RgbaImage::from_raw((w*2.0)as u32,(hgt*2.0)as u32,rgba).unwrap();
+                let crop_h=if open {(h.app.expanded_height()*2.0+24.0)as u32}else{110};
+                let file=if open {"translation-page.png"}else{"translation-island.png"};
+                image::imageops::crop_imm(&image,200,0,880,crop_h).to_image().save(dest.join(file)).unwrap();
+            }
+            raster.free_textures(&output.textures_delta);
+        }
+    }
+}
+
+#[test]
+fn translation_is_opt_in_cached_and_clears_on_line_change() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=translation_fixture();
+    let text=|h:&H,label:&str|h.shapes.iter().find_map(|s|match &s.shape{
+        egui::Shape::Text(t) if t.galley.text()==label=>Some((t.visual_bounding_rect(),t.galley.clone())),
+        _=>None,
+    });
+    h.frame(vec![]);
+    assert!(!h.app.settings.lyrics_translation && text(&h,"小雨").is_none());
+    h.app.settings.lyrics_translation=true;
+    h.app.settings.save();
+    assert!(crate::model::Settings::load().lyrics_translation);
+    h.frame(vec![]);
+    let (rect,first)=text(&h,"小雨").expect("收起时显示译文");
+    assert!(text(&h,"Light rain").unwrap().0.center().y<rect.center().y);
+    h.frame(vec![]);
+    assert!(std::sync::Arc::ptr_eq(&first,&text(&h,"小雨").unwrap().1));
+    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+    let rect=text(&h,"小雨").expect("展开页显示译文").0;
+    assert!(text(&h,"Light rain").unwrap().0.center().y<rect.center().y);
+    h.app.ly.lyrics.as_mut().unwrap().lines[1].text="Long sample ".repeat(10);
+    h.frame(vec![]);
+    assert!(text(&h,"小雨").is_none(),"原文折行后不覆盖下一句");
+    h.media.position=18.0;
+    h.frame(vec![]);
+    assert!(text(&h,"小雨").is_none(),"切换到没有译文的行时清除旧内容");
+}
+
 #[test]
 fn music_lyrics_show_in_a_separate_right_column() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());

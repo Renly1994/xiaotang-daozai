@@ -2239,6 +2239,7 @@ const NO_SEARCH_ALIAS: SettingsText = ("", "");
 const LYRICS_SECTION: SettingsText = ("歌词", "Lyrics");
 const ISLAND_LYRICS_LABEL: SettingsText = ("岛上歌词", "Lyrics on the Island");
 const EXPANDED_LYRICS_LABEL: SettingsText = ("展开时显示歌词", "Lyrics in Expanded View");
+const LYRICS_TRANSLATION_LABEL: SettingsText = ("显示歌词译文", "Bilingual Lyrics");
 const LYRICS_OFFSET_LABEL: SettingsText = ("时间偏移", "Timing Offset");
 #[cfg(feature="sdk-js")]
 const ISLAND_LYRIC_STYLE_LABEL: SettingsText = ("岛上歌词样式", "Island lyric styling");
@@ -2296,6 +2297,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
         1 => &[
             (Target::IslandLyrics, ISLAND_LYRICS_LABEL, NO_SEARCH_ALIAS),
             (Target::ExpandedLyrics, EXPANDED_LYRICS_LABEL, NO_SEARCH_ALIAS),
+            (Target::LyricsTranslation, LYRICS_TRANSLATION_LABEL, ("歌词翻译|双语歌词", "Lyric translations|Translation")),
             (Target::LyricsOffset, LYRICS_OFFSET_LABEL, ("歌词|歌词延迟|歌词偏移|歌词不同步", "Lyrics|Lyrics delay|Lyrics offset|Lyrics out of sync")),
             (Target::BrowserAudio, ("浏览器媒体", "Browser media"), ("网页播放|网页音乐|浏览器音乐","Web audio|Browser music")),
         ],
@@ -4247,6 +4249,8 @@ impl App {
                                 ui.separator();
                                 settings_search_focus::row(ui, Target::ExpandedLyrics, |ui| setting_row(ui,settings_text(EXPANDED_LYRICS_LABEL),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled));
                                 self.show_lyrics=self.settings.lyrics_enabled;
+                                ui.separator();
+                                settings_search_focus::row(ui, Target::LyricsTranslation, |ui| setting_row(ui,settings_text(LYRICS_TRANSLATION_LABEL),crate::tr!("来源提供译文时，在岛上和音乐页的当前歌词下方显示","Show available translations below the current line on the island and music page"),&mut self.settings.lyrics_translation));
                                 #[cfg(feature="sdk-js")]
                                 {
                                     settings_search_focus::row(ui, Target::LyricsPicker, |ui| self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Lyrics,None));

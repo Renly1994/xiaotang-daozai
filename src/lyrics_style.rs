@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn lyrics_style_uses_measured_spans_instead_of_guessing() {
-        let mut line=LyricsLine{t:1.0,text:"你 know".into(),spans:vec![
+        let mut line=LyricsLine{t:1.0,text:"你 know".into(),translation:None,spans:vec![
             crate::lyrics::TimedSpan{from:0,to:3,start_ms:1000,end_ms:1100},
             crate::lyrics::TimedSpan{from:4,to:8,start_ms:1500,end_ms:2500},
         ]};

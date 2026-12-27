@@ -662,6 +662,22 @@ pub(crate) struct LyricsJob {
     cached:Option<lyrics::Lyrics>,native_only:Option<lyrics::PlayerCache>,manual:bool,
 }
 
+/// 岛上和展开页各保留一行排版，切歌、切换缩放和可用宽度变化时重新计算。
+pub(crate) fn translation_galley(ctx:&egui::Context,text:&str,font:egui::FontId,width:f32,center:bool)->std::sync::Arc<egui::Galley> {
+    type Cached=(egui::Id,std::sync::Arc<egui::Galley>);
+    let slot=egui::Id::new(("lyric-translation",center));
+    let key=egui::Id::new((text,width.to_bits(),font.size.to_bits(),ctx.pixels_per_point().to_bits(),theme::GRAY));
+    if let Some((_,galley))=ctx.data(|data|data.get_temp::<Cached>(slot)).filter(|(id,_)|*id==key) {return galley;}
+    let text=crate::rtl_text::display(text).into_owned();
+    let mut job=egui::text::LayoutJob::simple(text,font,theme::GRAY,width);
+    if center {job.halign=egui::Align::Center;}
+    job.wrap.max_rows=1;
+    job.wrap.break_anywhere=true;
+    let galley=ctx.fonts(|fonts|fonts.layout_job(job));
+    ctx.data_mut(|data|data.insert_temp(slot,(key,galley.clone())));
+    galley
+}
+
 #[derive(Default)]
 pub(crate) struct LyricsState {
     pub key: String,
@@ -1146,6 +1162,7 @@ pub struct App {
     pub(crate) ly_worker: Option<std::thread::JoinHandle<()>>,
     pub(crate) show_lyrics: bool,
     island_lyric_layout: Option<std::sync::Arc<egui::Galley>>,
+    island_translation: Option<std::sync::Arc<egui::Galley>>,
     #[cfg(feature="sdk-js")]
     island_lyric_style_map: Vec<(usize,bool)>,
     media_anchor: (String, f64, f64, bool),
@@ -1463,6 +1480,7 @@ impl App {
             ly_worker: None,
             show_lyrics: initial_lyrics,
             island_lyric_layout: None,
+            island_translation: None,
             #[cfg(feature="sdk-js")]
             island_lyric_style_map: Vec::new(),
             media_anchor: (String::new(), 0.0, 0.0, false),
@@ -2948,6 +2966,7 @@ impl App {
     fn update_island_lyric_layout(&mut self,ctx:&egui::Context) {
         #[cfg(feature="sdk-js")]
         self.island_lyric_style_map.clear();
+        self.island_translation=None;
         if !self.island_lyrics_active(){self.island_lyric_layout=None;return;}
         let current=self.island_lyric();
         let limited=self.music_lyrics_limited();
@@ -2961,10 +2980,15 @@ impl App {
                 else {crate::tr!("间奏", "Interlude")}
             } else {self.media.title.trim()};
         let ink=if current.is_some()||title{theme::WHITE}else{theme::GRAY};
-        let layout=|text:String| {
+        let translation=if self.settings.lyrics_translation {
+            current.and_then(|(i,_)|lyrics?.lines.get(i)?.translation.as_deref())
+                .map(str::trim).filter(|text|!text.is_empty())
+                .map(|text|translation_galley(ctx,text,theme::font(8.5,W::Regular),wrap,true))
+        } else {None};
+        let layout=|text:&str| {
             // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换，否则折行后第一行会是句子的结尾（#200）。
             let font=theme::font(11.0,W::Semibold);
-            let text=crate::rtl_text::display_wrapped(&text,wrap,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x)).into_owned();
+            let text=crate::rtl_text::display_wrapped(text,wrap,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x)).into_owned();
             let mut job=egui::text::LayoutJob::simple(text,font,ink,wrap);
             job.halign=egui::Align::Center;
             job.wrap.break_anywhere=true;
@@ -3002,10 +3026,11 @@ impl App {
                 galley=ctx.fonts(|fonts|fonts.layout_job(single));
             }
             self.island_lyric_style_map=map;
+            self.island_translation=translation;
             self.island_lyric_layout=Some(galley);
             return;
         }
-        let mut galley=layout(text.to_owned());
+        let mut galley=layout(text);
         if let Some((index,_))=current.filter(|_|galley.rows.len()>1) {
             let lyrics=self.ly.lyrics.as_ref().unwrap();
             let start=lyrics.lines[index].t;
@@ -3016,8 +3041,9 @@ impl App {
             let mut count=0;
             let page=galley.rows.iter().position(|row|{count+=row.glyphs.len();progress*(total as f32)<count as f32}).unwrap_or(galley.rows.len()-1);
             let segment=galley.rows[page].glyphs.iter().map(|glyph|glyph.chr).collect::<String>();
-            galley=layout(segment.trim().to_owned());
+            galley=layout(segment.trim());
         }
+        self.island_translation=translation;
         self.island_lyric_layout=Some(galley);
     }
 
@@ -5544,7 +5570,14 @@ impl App {
             let shown=c.ui.ctx().animate_value_with_time(id,index as f32,0.18);
             let fade=1.0-(index as f32-shown).abs().min(1.0);
             let (music_bar_extra,hover_inset)=self.music_bar_spacing();
-            let position=c.pos(left+content_width-music_bar_extra-(self.lyric_base_width()+hover_inset)/2.0,center_y-galley.size().y/2.0+(1.0-fade)*3.0);
+            let x=left+content_width-music_bar_extra-(self.lyric_base_width()+hover_inset)/2.0;
+            let translation=self.island_translation.as_ref().filter(|tr|galley.size().y+tr.size().y+1.0<=BAR_H-2.0);
+            let height=galley.size().y+translation.map_or(0.0,|tr|tr.size().y+1.0);
+            let y=center_y-height/2.0+(1.0-fade)*3.0;
+            let position=c.pos(x,y);
+            if let Some(tr)=translation {
+                c.painter.galley(c.pos(x,y+galley.size().y+1.0),tr.clone(),theme::GRAY);
+            }
             let ink=if lyric.is_some(){theme::WHITE}else{theme::GRAY};
             #[cfg(feature="sdk-js")]
             let styled=if let Some((i,lyrics,surface))=lyric.zip(self.ly.lyrics.as_ref()).zip(self.plugins.lyrics_surface(true))
