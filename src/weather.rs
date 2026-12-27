@@ -279,24 +279,24 @@ fn http_agent() -> ureq::Agent {http_agent_for(None)}
 
 /// 按网络出口定位；国内常见出口能拿到中文城市名。
 pub fn locate(agent: &ureq::Agent) -> Result<Position, String> {
-    locate_with_sources(agent,&[("https://ipwho.is/?lang=zh-CN",false),("https://free.freeipapi.com/api/v1/json",true)],network_proxy().as_deref())
+    locate_with_sources(agent,&[("https://ipwho.is/?lang=zh-CN",LocationFormat::IpWho),("https://free.freeipapi.com/api/v1/json",LocationFormat::FreeIpApi),("https://api.ip2location.io/",LocationFormat::Ip2Location)],network_proxy().as_deref())
 }
 
-fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Option<&str>) -> Result<Position,String> {
+fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,LocationFormat)], proxy: Option<&str>) -> Result<Position,String> {
     let mut retry=vec![true;sources.len()];
     let mut last_error="自动定位暂不可用，请手动选择城市".to_string();
-    // 先尝试两个直连服务，再回退到已配置的代理，避免主服务故障时过早采用代理出口的位置。
+    // 先尝试各个直连服务，再回退到已配置的代理，避免主服务故障时过早采用代理出口的位置。
     for through_proxy in [false,true] {
         if through_proxy && (proxy.is_none() || !retry.iter().any(|retry|*retry)) {break;}
         let configured;
         let client=if through_proxy {configured=http_agent_for(proxy);&configured}else{agent};
-        for (index,&(address,backup)) in sources.iter().enumerate() {
+        for (index,&(address,format)) in sources.iter().enumerate() {
             if !retry[index] {continue;}
             let url=url::Url::parse(address).map_err(|_|"定位服务地址无效")?;
             match request(client,&url,"自动定位",if through_proxy{"proxy"}else{"direct"}) {
                 Ok(value)=>{
                     retry[index]=false;
-                    match parse_location(&value,backup) {Ok(position)=>return Ok(position),Err(error)=>last_error=error}
+                    match parse_location(&value,format) {Ok(position)=>return Ok(position),Err(error)=>last_error=error}
                 }
                 Err((error,retryable))=>{retry[index]=retryable;last_error=format!("自动定位：{error}");}
             }
@@ -305,12 +305,23 @@ fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Opti
     Err(last_error)
 }
 
-fn parse_location(value: &Value, backup: bool) -> Result<Position,String> {
-    if !backup && !value["success"].as_bool().unwrap_or(false) { return Err("自动定位失败，请在设置里填写城市".into()); }
+#[derive(Clone,Copy,PartialEq)]
+enum LocationFormat { IpWho, FreeIpApi, Ip2Location }
+
+fn parse_location(value: &Value, format: LocationFormat) -> Result<Position,String> {
+    if format==LocationFormat::IpWho && !value["success"].as_bool().unwrap_or(false) { return Err("自动定位失败，请在设置里填写城市".into()); }
+    // api.ip2location.io 失败时返回 {"error":{"error_code":...,"error_message":...}}。
+    if format==LocationFormat::Ip2Location && value.get("error").is_some() { return Err("自动定位失败，请在设置里填写城市".into()); }
     let lat = value["latitude"].as_f64().ok_or("定位结果缺少坐标")?;
     let lon = value["longitude"].as_f64().ok_or("定位结果缺少坐标")?;
-    let fields=if backup {["cityName","regionName","countryName"]}else{["city","region","country"]};
-    let label = fields.iter().find_map(|key|value[*key].as_str().filter(|s| !s.trim().is_empty()));
+    let fields=match format {
+        LocationFormat::FreeIpApi => ["cityName","regionName","countryName"],
+        LocationFormat::Ip2Location => ["city_name","region_name","country_name"],
+        LocationFormat::IpWho => ["city","region","country"],
+    };
+    let backup=format!=LocationFormat::IpWho;
+    // IP2Location 用 "-" 表示没有数据的字段。
+    let label = fields.iter().find_map(|key|value[*key].as_str().filter(|s| !s.trim().is_empty() && !(format==LocationFormat::Ip2Location && s.trim()=="-")));
     if backup && label.is_none() {return Err("定位结果缺少地区".into());}
     let label=label.unwrap_or("当地").trim().to_string();
     let region=value[fields[1]].as_str().unwrap_or_default().to_string();
@@ -900,7 +911,7 @@ mod tests {
         let (primary,first)=local_weather_server(503,"{}");
         let (backup,second)=local_weather_server(200,r#"{"latitude":30.27,"longitude":120.15,"cityName":"杭州","regionName":"浙江","countryName":"中国"}"#);
         let (proxy,third)=local_weather_server(200,r#"{"success":true,"latitude":40.71,"longitude":-74.0,"city":"代理出口"}"#);
-        let result=locate_with_sources(&http_agent_for(None),&[(primary.as_str(),false),(backup.as_str(),true)],Some(proxy.as_str()));
+        let result=locate_with_sources(&http_agent_for(None),&[(primary.as_str(),LocationFormat::IpWho),(backup.as_str(),LocationFormat::FreeIpApi)],Some(proxy.as_str()));
         let received=[first(),second(),third()];
         assert_eq!(result.unwrap().label,"杭州");assert_eq!(received,[true,true,false]);
     }
@@ -909,7 +920,7 @@ mod tests {
     fn direct_weather_primary_location_success_skips_the_backup(){
         let (primary,first)=local_weather_server(200,r#"{"success":true,"latitude":30.27,"longitude":120.15,"city":"杭州"}"#);
         let (backup,second)=local_weather_server(200,"{}");
-        let result=locate_with_sources(&http_agent_for(None),&[(primary.as_str(),false),(backup.as_str(),true)],None);
+        let result=locate_with_sources(&http_agent_for(None),&[(primary.as_str(),LocationFormat::IpWho),(backup.as_str(),LocationFormat::FreeIpApi)],None);
         let received=[first(),second()];
         assert_eq!(result.unwrap().label,"杭州");assert_eq!(received,[true,false]);
     }
@@ -919,7 +930,7 @@ mod tests {
         let (primary,first)=local_weather_server(503,"{}");
         let (backup,second)=local_weather_server(503,"{}");
         let (proxy,third)=local_weather_server(200,r#"{"success":true,"latitude":30.27,"longitude":120.15,"city":"代理定位"}"#);
-        let result=locate_with_sources(&http_agent_for(None),&[(primary.as_str(),false),(backup.as_str(),true)],Some(proxy.as_str()));
+        let result=locate_with_sources(&http_agent_for(None),&[(primary.as_str(),LocationFormat::IpWho),(backup.as_str(),LocationFormat::FreeIpApi)],Some(proxy.as_str()));
         let received=[first(),second(),third()];
         assert_eq!(result.unwrap().label,"代理定位");assert_eq!(received,[true,true,true]);
     }
@@ -927,13 +938,33 @@ mod tests {
     #[test]
     fn direct_weather_backup_location_requires_valid_coordinates(){
         let value=json!({"latitude":30.27,"longitude":120.15,"cityName":"杭州","regionName":"浙江","countryName":"中国"});
-        let position=parse_location(&value,true).unwrap();
+        let position=parse_location(&value,LocationFormat::FreeIpApi).unwrap();
         assert_eq!(position.label,"杭州");assert_eq!(position.region,"浙江");assert_eq!(position.lat,30.27);
         for invalid in [json!({}),json!({"cityName":"杭州","latitude":999,"longitude":120.15}),json!({"cityName":"杭州","latitude":30.27}),
             json!({"latitude":0,"longitude":0,"cityName":"","regionName":"","countryName":""})] {
-            assert!(parse_location(&invalid,true).is_err());
+            assert!(parse_location(&invalid,LocationFormat::FreeIpApi).is_err());
         }
-        assert!(parse_location(&json!({"success":false,"latitude":30.27,"longitude":120.15,"city":"杭州"}),false).is_err());
+        assert!(parse_location(&json!({"success":false,"latitude":30.27,"longitude":120.15,"city":"杭州"}),LocationFormat::IpWho).is_err());
+    }
+
+    #[test]
+    fn ip2location_answer_maps_city_region_and_coordinates(){
+        let value=json!({"ip":"8.8.8.8","country_code":"US","country_name":"United States of America","region_name":"California","city_name":"Mountain View","latitude":37.38605,"longitude":-122.08385,"zip_code":"94043","time_zone":"-08:00","asn":"15169","as":"Google LLC","is_proxy":false});
+        let position=parse_location(&value,LocationFormat::Ip2Location).unwrap();
+        assert_eq!(position.label,"Mountain View");assert_eq!(position.region,"California");assert_eq!(position.lat,37.38605);assert_eq!(position.lon,-122.08385);
+        let region_only=json!({"country_name":"United States of America","region_name":"California","city_name":"-","latitude":37.38605,"longitude":-122.08385});
+        assert_eq!(parse_location(&region_only,LocationFormat::Ip2Location).unwrap().label,"California");
+        assert!(parse_location(&json!({"error":{"error_code":10000,"error_message":"Invalid IP address."}}),LocationFormat::Ip2Location).is_err());
+    }
+
+    #[test]
+    fn direct_weather_uses_ip2location_after_both_earlier_services_fail(){
+        let (primary,first)=local_weather_server(503,"{}");
+        let (backup,second)=local_weather_server(429,"{}");
+        let (third_party,third)=local_weather_server(200,r#"{"country_code":"US","country_name":"United States of America","region_name":"California","city_name":"Mountain View","latitude":37.38605,"longitude":-122.08385}"#);
+        let result=locate_with_sources(&http_agent_for(None),&[(primary.as_str(),LocationFormat::IpWho),(backup.as_str(),LocationFormat::FreeIpApi),(third_party.as_str(),LocationFormat::Ip2Location)],None);
+        let received=[first(),second(),third()];
+        assert_eq!(result.unwrap().label,"Mountain View");assert_eq!(received,[true,true,true]);
     }
 
     #[test]
@@ -1355,7 +1386,7 @@ mod tests {
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let unavailable=format!("http://{}",listener.local_addr().unwrap());drop(listener);
         let agent=http_agent();
-        let position=locate_with_sources(&agent,&[(unavailable.as_str(),false),("https://free.freeipapi.com/api/v1/json",true)],None).expect("备用定位直连失败");
+        let position=locate_with_sources(&agent,&[(unavailable.as_str(),LocationFormat::IpWho),("https://free.freeipapi.com/api/v1/json",LocationFormat::FreeIpApi)],None).expect("备用定位直连失败");
         let snapshot=fetch_forecast(&agent,position).expect("备用定位后的天气查询失败");
         assert_eq!(snapshot.days.len(),FORECAST_DAYS);
         println!("backup_place={} temp={} forecast_days={}",snapshot.place,snapshot.temp,snapshot.days.len());
