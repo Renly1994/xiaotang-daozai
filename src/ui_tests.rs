@@ -11783,6 +11783,7 @@ fn script_notice_opens_only_its_enabled_page_with_preview_and_explicit_opt_in() 
         h.app.plugins.set_status_page_enabled(id,enabled).unwrap();
         h.app.receive_plugin_notice(Event::Completed(Completion{
             source:format!("sdk:{id}"),name:"便签".into(),id:"one".into(),session:None,markdown:body.into(),
+            codex_thread_id:None,
             title:Some("提醒".into()),icon:None,open_page,action_label:None,interaction:None,
         }));
         h.hover(Pos2::new(2.0,WIN_H-2.0),0.6);

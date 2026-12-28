@@ -199,6 +199,8 @@ pub(super) struct ScriptNotice {
     id: String,
     title: String,
     body: Option<String>,
+    #[serde(default, rename = "codexThreadId")]
+    codex_thread_id: Option<String>,
     icon: Option<String>,
     #[serde(default, rename = "openPage")]
     open_page: bool,
@@ -208,6 +210,9 @@ impl ScriptNotice {
     pub(super) fn validate(&mut self, logs: &mut Vec<String>) -> Result<()> {
         validate_text("notice.id", &self.id, 128)?;
         validate_text("notice.title", &self.title, 40)?;
+        if self.codex_thread_id.as_deref().is_some_and(|id| !super::super::codex_tasks::valid_thread(id)) {
+            return Err(fail("notice.codexThreadId 须使用有效的 Codex 会话标识"));
+        }
         if self.icon.as_deref().is_some_and(|icon| crate::plugin_setting_catalog::icon_path(icon).is_none()) {
             return Err(fail("notice.icon 须使用内置画布图标名称"));
         }
@@ -1123,6 +1128,16 @@ impl LocalPlugins {
     }
 
     #[cfg(windows)]
+    pub(crate) fn resolve_codex_notice(
+        &self, plugin: &str, id: &str, hint: Option<&str>, now: i64,
+    ) -> Option<String> {
+        if !self.codex_live_granted(plugin) {
+            return None;
+        }
+        self.codex_snapshot.notice_thread(id, hint, now)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn take_script_notices(
         &mut self,
         enabled: bool,
@@ -1152,6 +1167,9 @@ impl LocalPlugins {
                 Some(Event::Completed(Completion {
                     source: format!("sdk:{id}"),
                     name,
+                    codex_thread_id: self.resolve_codex_notice(
+                        &id, &notice.id, notice.codex_thread_id.as_deref(), now_ms,
+                    ),
                     id: notice.id,
                     session: None,
                     markdown: notice.body.unwrap_or_default(),

@@ -219,6 +219,17 @@ impl App {
         }
     }
 
+    #[cfg(feature = "sdk-js")]
+    pub(crate) fn fallback_codex_notice(&mut self, source: &str, id: &str) {
+        self.plugin_notice_ui.opening.retain(|(s, i)| s != source || i != id);
+        self.show_plugin_notice_detail(source, id);
+        if let Some(detail) = self.plugin_notice_ui.detail.as_mut() {
+            if detail.source == source && detail.id == id {
+                detail.codex_thread_id = None;
+            }
+        }
+    }
+
     pub(crate) fn close_plugin_notice_detail(&mut self) {
         self.plugin_notice_ui.detail = None;
         self.plugin_notice_ui.answers.clear();
@@ -241,7 +252,8 @@ impl App {
         if self.plugin_notice_ui.opening.iter().any(|(s, i)| s == source && i == id) {
             return;
         }
-        let session = self.plugin_notice_ui.find(source, id).and_then(|notice| notice.session.clone());
+        let session = self.plugin_notice_ui.find(source, id)
+            .and_then(|notice| notice.codex_thread_id.clone().or_else(|| notice.session.clone()));
         if let Some(session) = session.filter(|value| !value.is_empty()) {
             self.plugin_notice_ui.opening.push((source.into(), id.into()));
             cmds.push(Cmd::OpenPluginNotice { source: source.into(), id: id.into(), session });
@@ -250,16 +262,25 @@ impl App {
         }
     }
 
+    #[cfg(feature = "sdk-js")]
+    pub(crate) fn codex_notice_target(&self, source: &str, id: &str, session: &str) -> Option<String> {
+        if !source.starts_with("sdk:") { return None; }
+        self.plugin_notice_ui.find(source, id)?.codex_thread_id.as_ref()
+            .filter(|thread| thread.as_str() == session).cloned()
+    }
+
     pub(crate) fn draw_plugin_notice_banner(&mut self, c: &Card, alert: &Alert, source: &str, id: &str, cmds: &mut Vec<Cmd>, _env: &Env) {
         let Some(notice) = self.plugin_notice_ui.find(source, id) else { return; };
         source_icon(c, 22.0, 22.0, notice);
         c.centered_text(42.0, 14.0, &c.fit(&alert.title, 11.0, W::Semibold, 84.0), 11.0, W::Semibold, theme::WHITE, H::Left);
-        let preview = self.settings.notification_preview && !notice.markdown.trim().is_empty();
-        let session = notice.session.is_some();
+        let codex = notice.codex_thread_id.is_some();
+        let preview = !codex && self.settings.notification_preview && !notice.markdown.trim().is_empty();
+        let session = codex || notice.session.is_some();
         let caption = notice_title(notice, false);
         let caption_width = if session && preview { 84.0 } else if session || preview { 154.0 } else { 223.0 };
         c.centered_text(42.0, 30.0, &c.fit(caption, 10.5, W::Regular, caption_width), 10.5, W::Regular, theme::GRAY, H::Left);
-        let open = session && button(c, 204.0, 10.0, 64.0, action_label(notice, false), ("notice-banner-open", source, id));
+        let open_label = if codex { crate::tr!("查看详情", "Details") } else { action_label(notice, false) };
+        let open = session && button(c, 204.0, 10.0, 64.0, open_label, ("notice-banner-open", source, id));
         #[cfg(feature="sdk-js")]
         let page = source.strip_prefix("sdk:").filter(|plugin| {
             preview && notice.open_page && !session && !crate::plugin_status_ui::plugin_actions_blocked(_env)
@@ -357,7 +378,7 @@ impl App {
         let heading = format!("{} · {}", notice.name, notice_title(notice, status));
         c.centered_text(43.0, 27.0, &c.fit(&heading, size::TITLE, W::Semibold, 220.0), size::TITLE, W::Semibold, theme::WHITE, H::Left);
         let close = button(c, 364.0, 15.0, 42.0, crate::tr!("关闭", "Close"), "plugin-detail-close");
-        let open = notice.session.is_some() && button(c, 287.0, 15.0, 70.0, action_label(notice, status), "plugin-detail-open");
+        let open = (notice.session.is_some() || notice.codex_thread_id.is_some()) && button(c, 287.0, 15.0, 70.0, action_label(notice, status), "plugin-detail-open");
         if self.settings.notification_preview && notice.interaction.is_some() && !close && !open {
             self.draw_plugin_notice_interaction(c, cmds);
             return;
@@ -511,6 +532,15 @@ fn button(c: &Card, x: f32, y: f32, width: f32, text: &str, id: impl std::hash::
 
 fn source_icon(c: &Card, x: f32, y: f32, notice: &Completion) {
     c.circle(x, y, 9.0, theme::BTN);
+    if notice.codex_thread_id.is_some() {
+        let icon = egui::Image::from_bytes("bytes://codex-notice-logo.svg", include_bytes!("../assets/ai-icons/codex.svg"));
+        let rect = c.rect(x - 9.0, y - 9.0, 18.0, 18.0);
+        if let Ok(egui::load::TexturePoll::Ready { texture }) = icon.load_for_size(c.ui.ctx(), rect.size()) {
+            c.painter.image(texture.id, rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+            return;
+        }
+    }
     #[cfg(feature = "sdk-js")]
     if let Some(commands) = notice.icon.and_then(|path| crate::plugin_canvas::parse_path(path, 256).ok()) {
         crate::plugin_canvas_ui::draw_navigation_icon(&c.painter, c.rect(x - 7.0, y - 7.0, 14.0, 14.0), &commands, theme::WHITE);
@@ -562,6 +592,7 @@ mod tests {
             name: "示例助手".into(),
             id: id.into(),
             session: Some("session-1".into()),
+            codex_thread_id: None,
             markdown: "# 私有回复".into(),
             title: None,
             icon: None,
@@ -573,6 +604,73 @@ mod tests {
 
     fn completion(id: &str) -> Event {
         Event::Completed(notice("example.agent", id))
+    }
+
+    #[cfg(feature = "sdk-js")]
+    #[test]
+    fn codex_completion_opens_its_exact_thread_and_requires_current_notice() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Default::default());
+        app.settings.notifications = true;
+        let source = "sdk:yzq.codextask";
+        let thread = "01900000-0000-7000-8000-000000000001";
+        let mut card = notice(source, "codex-done");
+        card.session = None;
+        card.codex_thread_id = Some(thread.into());
+        app.receive_plugin_notice(Event::Completed(card));
+        let mut cmds = Vec::new();
+        app.open_plugin_notice(source, "codex-done", &mut cmds);
+        assert!(matches!(&cmds[..], [Cmd::OpenPluginNotice { source: s, id, session }]
+            if s == source && id == "codex-done" && session == thread));
+        assert_eq!(app.codex_notice_target(source, "codex-done", thread).as_deref(), Some(thread));
+        assert!(app.codex_notice_target(source, "codex-done", "another-thread").is_none());
+        assert!(app.codex_notice_target("example.agent", "codex-done", thread).is_none());
+        app.receive_plugin_notice(Event::Opened {
+            source: source.into(), id: "codex-done".into(), ok: false,
+        });
+        cmds.clear();
+        app.open_plugin_notice(source, "codex-done", &mut cmds);
+        assert!(matches!(&cmds[..], [Cmd::OpenPluginNotice { .. }]));
+        app.request_plugin_notice_open(source, "codex-done", thread);
+        assert!(app.plugin_notice_ui.opening.is_empty());
+        assert!(app.plugin_notice_ui.detail.as_ref().unwrap().codex_thread_id.is_none());
+        app.remove_plugin_notice_source(source);
+        assert!(app.codex_notice_target(source, "codex-done", thread).is_none());
+    }
+
+    #[test]
+    fn codex_notice_banner_details_button_dispatches_thread_open() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Default::default());
+        app.settings.notifications = true;
+        app.settings.notification_preview = true;
+        let source = "sdk:yzq.codextask";
+        let thread = "01900000-0000-7000-8000-000000000001";
+        let mut card = notice(source, "codex-banner");
+        card.title = Some("Codex 任务完成".into());
+        card.session = None;
+        card.codex_thread_id = Some(thread.into());
+        app.receive_plugin_notice(Event::Completed(card));
+        let alert = app.alerts.back().unwrap().clone();
+        let mut cmds = Vec::new();
+        let mut frame = |events| {
+            ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, 70.0))), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let c = Card::new(ui, egui::Pos2::ZERO, ui.clip_rect());
+                    app.draw_plugin_notice_banner(&c, &alert, source, "codex-banner", &mut cmds, &Env::default());
+                });
+            })
+        };
+        let output = frame(Vec::new());
+        assert!(output.textures_delta.set.iter().any(|(_, delta)| delta.image.size() == [18, 18]), "必须使用 ChatGPT 图标纹理");
+        let pos = egui::pos2(230.0, 22.0);
+        frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        drop(frame);
+        assert!(matches!(&cmds[..], [Cmd::OpenPluginNotice { session, .. }] if session == thread));
+        assert!(!app.plugin_notice_detail_open(), "不能再先打开岛仔内置详情");
     }
 
     #[test]

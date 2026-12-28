@@ -1458,6 +1458,10 @@ impl Package {
         logs: &mut Vec<String>,
     ) -> Result<(Output, String)> {
         let mut input = json!({"settings":values,"storage":storage,"today":today});
+        #[cfg(windows)]
+        if self.manifest.has_capability("notice") {
+            input["supports_codex_notice"] = Value::Bool(true);
+        }
         if self.manifest.has_capability("action") && self.manifest.is_status_page() {
             input["multiline_max_chars"] = json!(crate::plugin_status::MULTILINE_MAX_CHARS);
         }

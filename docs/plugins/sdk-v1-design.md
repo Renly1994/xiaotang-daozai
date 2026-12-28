@@ -682,6 +682,8 @@ if (input.supports_notice_open_page === true) notice.openPage = true;
 
 开启正文预览且提醒有正文时，点击横幅上的“打开插件”会进入来源插件当前启用的状态页。此操作只切换页面，不触发脚本动作、提交表单或打开链接。省略字段时沿用详情卡。关闭预览、页面不可用、锁屏、录屏或全屏隐藏时不能跳转。
 
+Codex 完成提醒需声明 `notice` 和 `codex.tasks`，并获得任务授权。对已完成的任务使用 `notice.id = "codex:" + task.id + ":" + task.completedAt`，时间取任务记录的原始毫秒值。宿主在入队和点击「查看详情」时均核对权限、任务状态和本次完成时间，从有效任务记录解析会话。无需传入 `codexThreadId`，如提供 UUID 或 `thr_` 标识则必须与记录一致。仅提供会话标识、授权失效、记录过期或不匹配时显示普通详情。系统打开失败时保留未读，可再次点击。
+
 三个脚本入口共用每插件单次运行的限制，以及 30 ms、4 MiB 和 16 KiB 的展示输出上限，包含画布时展示上限为 64 KiB。可在本地试装[便签样例](../../spike/examples/sticky-notes/plugin.json)。
 
 ## 12. 投稿怎样进入集市
@@ -761,3 +763,5 @@ if (input.supports_notice_open_page === true) notice.openPage = true;
 - **接口**是宿主和插件约定的输入输出。**主版本**用来区分不兼容的规则。
 - **JSON** 是由文字、数值、列表等组成的数据格式。**Schema** 是机器可读的字段检查表。
 - **PR** 是向仓库提交代码或插件的审核请求。**SHA-256** 用来检查文件内容是否改变。**签名**用来确认发布者身份。
+
+Windows 宿主向声明了 `notice` 的脚本传入 `input.supports_codex_notice: true`。插件须仅在此标识为 `true` 时返回 `codexThreadId`；旧宿主未传该标识时，应回退为不含此字段的普通完成提醒，以免被旧版严格校验拒绝。
