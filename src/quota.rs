@@ -410,11 +410,26 @@ impl Account {
         (snapshot.at>0 && !snapshot.wallet.as_ref().is_some_and(|w|w.balances.is_empty())).then_some(snapshot)
     }
 }
+/// Antigravity 额度环的展示优先级：Gemini 池优先于第三方池，各池内 5 小时先于本周。
+/// 避免「剩余最少的窗口」长期霸占外圈，把真正需要盯的 Gemini 额度挤到内圈。
+fn antigravity_ring_priority(window: &Window) -> u8 {
+    match (window.label.starts_with("Gemini"), window.seconds) {
+        (true, Some(18000)) => 0,   // Gemini 5 小时
+        (true, Some(604800)) => 1,  // Gemini 本周
+        (false, Some(18000)) => 2,  // 第三方 5 小时
+        (false, Some(604800)) => 3, // 第三方 本周
+        _ => 4,                     // 其他额度按周期兜底
+    }
+}
 impl Snapshot {
     pub(crate) fn antigravity_windows(&self) -> Vec<&Window> {
         let mut all: Vec<_> = self.windows.iter().chain(&self.extra).collect();
-        all.sort_by(|a,b| a.remaining.total_cmp(&b.remaining)
-            .then_with(|| a.seconds.unwrap_or(i64::MAX).cmp(&b.seconds.unwrap_or(i64::MAX))));
+        all.sort_by(|a, b| {
+            antigravity_ring_priority(a)
+                .cmp(&antigravity_ring_priority(b))
+                .then_with(|| a.seconds.unwrap_or(i64::MAX).cmp(&b.seconds.unwrap_or(i64::MAX)))
+                .then_with(|| a.remaining.total_cmp(&b.remaining))
+        });
         all
     }
     pub fn rings(&self)->Vec<&Window>{
@@ -933,6 +948,43 @@ fn fetch_subscription_at(agent:&ureq::Agent,account:&Account,url:&str)->Result<S
         assert!(parse(Provider::Kimi,&json!({})).unwrap_err().contains("已登录"));
     }
     #[test] fn claude_null_window_and_kimi_string_numbers(){let c=parse(Provider::Claude,&json!({"five_hour":null,"seven_day":{"utilization":60,"resets_at":"2030-01-01T12:00:00Z"}})).unwrap();assert_eq!(c.rings().len(),1);assert!(c.windows[0].reset.is_some());let k=parse(Provider::Kimi,&json!({"usage":{"limit":"100","remaining":"70"},"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"20","used":"5"}}]})).unwrap();assert_eq!(k.rings().len(),2);assert_eq!(k.rings()[0].remaining,75.0);}
+    #[test]
+    fn antigravity_rings_prefer_gemini_pools_over_the_lowest_remaining() {
+        // #334：Claude/GPT 本周剩余少但盘子小，长期霸占外圈；应优先展示 Gemini 5 小时与本周。
+        let window = |label: &str, remaining: f32, seconds: i64| Window {
+            label: label.into(), seconds: Some(seconds), remaining, reset: None, amount: None,
+        };
+        let snapshot = Snapshot {
+            windows: vec![
+                window("Gemini 5 小时", 97.0, 18000),
+                window("Gemini 本周", 80.0, 604800),
+                window("Claude/GPT 5 小时", 10.0, 18000),
+                window("Claude/GPT 本周", 65.0, 604800),
+            ],
+            antigravity: Some(antigravity::Details::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot.rings().iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            ["Gemini 5 小时", "Gemini 本周"]
+        );
+    }
+    #[test]
+    fn antigravity_rings_fall_back_to_period_order_without_gemini() {
+        // 没有 Gemini 窗口时，沿用「5 小时先于本周」的周期顺序，不回到剩余升序。
+        let window = |label: &str, remaining: f32, seconds: i64| Window {
+            label: label.into(), seconds: Some(seconds), remaining, reset: None, amount: None,
+        };
+        let snapshot = Snapshot {
+            windows: vec![window("Claude/GPT 本周", 5.0, 604800), window("Claude/GPT 5 小时", 10.0, 18000)],
+            antigravity: Some(antigravity::Details::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot.rings().iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            ["Claude/GPT 5 小时", "Claude/GPT 本周"]
+        );
+    }
     #[test]
     fn relay_icon_preferences_are_per_account_and_compatible_with_old_config() {
         let legacy=json!({"accounts":[
