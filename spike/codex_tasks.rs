@@ -62,6 +62,20 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    // The task id identifies a thread; completedAt binds the specific turn.
+    pub(crate) fn notice_thread(&self, id: &str, hint: Option<&str>, now: i64) -> Option<String> {
+        self.tasks.iter().find_map(|task| {
+            let at = task.completed_at?;
+            (task.status == Status::Completed
+                && fresh(task.updated_at, now) && fresh(at, now)
+                && id == format!("codex:{}:{at}", task.id)
+                && valid_thread(&task.thread)
+                && hint.is_none_or(|value| value == task.thread))
+                .then(|| task.thread.clone())
+        })
+    }
+
+
     fn task_url(&self, id: &str, now: i64) -> Option<String> {
         let task = self.tasks.iter().find(|task| task.id == id)?;
         if !fresh(task.updated_at, now) || !valid_thread(&task.thread) {
@@ -438,6 +452,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn codex_notice_requires_current_completion_and_matching_thread() {
+        let dir = TempDir::new();
+        let at = now();
+        dir.capture(FIRST, "turn_1", "UserPromptSubmit", at - 1);
+        dir.capture(FIRST, "turn_1", "Stop", at);
+        let snap = snapshot_at(&dir.0, at);
+        let id = format!("codex:{}:{at}", snap.tasks[0].id);
+        assert_eq!(snap.notice_thread(&id, None, at).as_deref(), Some(FIRST));
+        assert!(snap.notice_thread(&id, Some(SECOND), at).is_none());
+        assert!(snap.notice_thread("ordinary", Some(FIRST), at).is_none());
+        assert!(snap.notice_thread(&id, Some(FIRST), at + MAX_AGE_MS + 1).is_none());
+        dir.capture(FIRST, "turn_2", "UserPromptSubmit", at + 1);
+        assert!(snapshot_at(&dir.0, at + 1).notice_thread(&id, None, at + 1).is_none());
     }
 
     #[test]

@@ -938,6 +938,16 @@ impl LocalPlugins {
     }
 
     #[cfg(windows)]
+    pub(crate) fn resolve_codex_notice(
+        &self, plugin: &str, id: &str, hint: Option<&str>, now: i64,
+    ) -> Option<String> {
+        if !self.codex_live_granted(plugin) {
+            return None;
+        }
+        self.codex_snapshot.notice_thread(id, hint, now)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn take_script_notices(
         &mut self,
         enabled: bool,
@@ -967,9 +977,11 @@ impl LocalPlugins {
                 Some(Event::Completed(Completion {
                     source: format!("sdk:{id}"),
                     name,
+                    codex_thread_id: self.resolve_codex_notice(
+                        &id, &notice.id, notice.codex_thread_id.as_deref(), now_ms,
+                    ),
                     id: notice.id,
                     session: None,
-                    codex_thread_id: notice.codex_thread_id,
                     markdown: notice.body.unwrap_or_default(),
                     title: Some(notice.title),
                     action_label: None,

@@ -221,6 +221,17 @@ impl App {
         }
     }
 
+    #[cfg(feature = "sdk-js")]
+    pub(crate) fn fallback_codex_notice(&mut self, source: &str, id: &str) {
+        self.plugin_notice_ui.opening.retain(|(s, i)| s != source || i != id);
+        self.show_plugin_notice_detail(source, id);
+        if let Some(detail) = self.plugin_notice_ui.detail.as_mut() {
+            if detail.source == source && detail.id == id {
+                detail.codex_thread_id = None;
+            }
+        }
+    }
+
     fn show_plugin_notice_detail(&mut self, source: &str, id: &str) {
         if let Some(notice) = self.plugin_notice_ui.find(source, id).cloned() {
             if !self.plugin_notice_ui.is_status(source, id) {
@@ -588,6 +599,15 @@ mod tests {
         assert_eq!(app.codex_notice_target(source, "codex-done", thread).as_deref(), Some(thread));
         assert!(app.codex_notice_target(source, "codex-done", "another-thread").is_none());
         assert!(app.codex_notice_target("example.agent", "codex-done", thread).is_none());
+        app.receive_plugin_notice(Event::Opened {
+            source: source.into(), id: "codex-done".into(), ok: false,
+        });
+        cmds.clear();
+        app.open_plugin_notice(source, "codex-done", &mut cmds);
+        assert!(matches!(&cmds[..], [Cmd::OpenPluginNotice { .. }]));
+        app.request_plugin_notice_open(source, "codex-done", thread);
+        assert!(app.plugin_notice_ui.opening.is_empty());
+        assert!(app.plugin_notice_ui.detail.as_ref().unwrap().codex_thread_id.is_none());
         app.remove_plugin_notice_source(source);
         assert!(app.codex_notice_target(source, "codex-done", thread).is_none());
     }

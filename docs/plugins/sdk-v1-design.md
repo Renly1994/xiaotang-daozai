@@ -623,7 +623,7 @@ function refresh({settings}) {
 
 声明 `notice` 后，三个脚本入口都可返回 `notice:{id, title, body?}`。ID 为 1 至 128 字，标题为 1 至 40 字，正文可省略，最多 120 字。每个插件同一 ID 只显示一次，60 秒内最多发出一条。提醒显示和正文遵循岛仔现有的通知开关。
 
-Codex 完成提醒可附加 `codexThreadId`，只接受 UUID 或 Codex 的 `thr_` 会话标识。宿主显示 ChatGPT 标识，点击通知的「查看详情」通过 `codex://threads/<会话标识>` 打开指定会话；成功交给系统后清除未读，失败保留重试。没有此字段的通知沿用原有图标和详情行为。字段不是任意 URL 或命令，且只在用户点击时打开；此扩展需要支持它的宿主构建。
+Codex 完成提醒需声明 `notice` 和 `codex.tasks`，并获得任务授权。对已完成的任务使用 `notice.id = "codex:" + task.id + ":" + task.completedAt`，时间取任务记录的原始毫秒值。宿主在入队和点击「查看详情」时均核对权限、任务状态和本次完成时间，从有效任务记录解析会话。无需传入 `codexThreadId`，如提供 UUID 或 `thr_` 标识则必须与记录一致。仅提供会话标识、授权失效、记录过期或不匹配时显示普通详情。系统打开失败时保留未读，可再次点击。
 
 三个脚本入口共用每插件单次运行的限制，以及 30 ms、4 MiB 和 16 KiB 的展示输出上限，包含画布时展示上限为 64 KiB。可在本地试装[便签样例](../../spike/examples/sticky-notes/plugin.json)。
 

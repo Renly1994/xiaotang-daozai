@@ -38,7 +38,7 @@ fn codex_notice_validates_thread_ids_and_keeps_legacy_notices() -> Result<()> {
 
 #[cfg(windows)]
 #[test]
-fn codex_notice_keeps_its_thread_when_queued_for_display() -> Result<()> {
+fn codex_notice_without_grant_keeps_ordinary_details() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut host = fixture.host()?;
     host.interactions.notices.insert(ID.into(), serde_json::from_value(json!({
@@ -47,7 +47,7 @@ fn codex_notice_keeps_its_thread_when_queued_for_display() -> Result<()> {
     }))?);
     let events = host.take_script_notices(true, 0);
     assert!(matches!(&events[..], [crate::plugin_notice::Event::Completed(notice)]
-        if notice.codex_thread_id.as_deref() == Some("01900000-0000-7000-8000-000000000001")
+        if notice.codex_thread_id.is_none()
             && notice.source == format!("sdk:{ID}") && notice.session.is_none()));
     Ok(())
 }
