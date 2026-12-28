@@ -14,6 +14,7 @@ pub(super) enum BatteryProtocol {
     CompX,
     CompXKeyboard,
     VgnV98Pro,
+    Fa70Windows,
     InphicIn10,
     InphicOm6239,
     LogitechHidpp20,

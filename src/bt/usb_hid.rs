@@ -100,24 +100,53 @@ fn unambiguous_kind(usages: impl IntoIterator<Item = (u16, u16)>) -> Option<Devi
     found
 }
 
-fn visit_hid_nodes(instance: &str, mut visit: impl FnMut(u32, PCWSTR, Option<u8>)) {
+/// FA70 会同时枚举键盘、鼠标和厂商接口。只读当前接收器和键盘节点的系统属性。
+pub(super) fn fa70_keyboard_level(instance: &str) -> Option<u8> {
+    let instance = instance.strip_prefix("usb:")?;
+    let suffix = instance.strip_prefix(r"USB\VID_25A7&PID_FA70\")?;
+    if suffix.is_empty() || suffix.contains(['\\', '\0']) { return None; }
+    let root = super::receivers::locate_usb_node(instance)?;
+    let mut keyboards = Vec::new();
+    visit_hid_children(root, |node, _, interface| {
+        if matches!(interface, Some(0 | 1)) && hardware_usages(node).contains(&(1, 6)) {
+            keyboards.push(windows_battery_life(node));
+        }
+    });
+    fa70_level(windows_battery_life(root), &keyboards)
+}
+
+fn windows_battery_life(node: u32) -> Option<u8> {
+    // System.Devices.BatteryLife，单位为百分比。
+    const KEY: DEVPROPKEY = DEVPROPKEY {
+        fmtid: windows::core::GUID::from_u128(0x49cd1f76_5626_4b17_a4e8_18b4aa1a2213),
+        pid: 10,
+    };
+    let mut kind = DEVPROPTYPE::default();
+    let mut value = 0u8;
+    let mut size = 1;
+    let result = unsafe { CM_Get_DevNode_PropertyW(node, &KEY, &mut kind, Some(&mut value), &mut size, 0) };
+    (result == CR_SUCCESS && kind == DEVPROP_TYPE_BYTE && size == 1).then_some(value)
+}
+
+fn fa70_level(receiver: Option<u8>, keyboards: &[Option<u8>]) -> Option<u8> {
+    if keyboards.is_empty() { return None; }
+    let mut levels = receiver.into_iter().chain(keyboards.iter().flatten().copied()).filter(|v| *v <= 100);
+    let first = levels.next()?;
+    levels.all(|v| v == first).then_some(first)
+}
+
+fn visit_hid_nodes(instance: &str, visit: impl FnMut(u32, PCWSTR, Option<u8>)) {
     let instance = instance.strip_prefix("usb:").unwrap_or(instance);
     let instance = instance.to_ascii_uppercase();
     if !instance.starts_with("USB\\VID_") {
         return;
     }
-    let instance: Vec<_> = instance.encode_utf16().chain([0]).collect();
-    let mut root = 0;
-    if unsafe {
-        CM_Locate_DevNodeW(
-            &mut root,
-            PCWSTR(instance.as_ptr()),
-            CM_LOCATE_DEVNODE_NORMAL,
-        )
-    } != CR_SUCCESS
-    {
-        return;
+    if let Some(root) = super::receivers::locate_usb_node(&instance) {
+        visit_hid_children(root, visit);
     }
+}
+
+fn visit_hid_children(root: u32, mut visit: impl FnMut(u32, PCWSTR, Option<u8>)) {
     let mut pending = vec![(root, None)];
     while let Some((node, parent_interface)) = pending.pop() {
         let mut id = [0u16; MAX_DEVICE_ID_LEN as usize];
@@ -457,6 +486,22 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fa70_requires_a_keyboard_and_consistent_windows_percentages() {
+        assert_eq!(fa70_level(Some(64), &[]), None);
+        assert_eq!(fa70_level(None, &[None, None]), None);
+        assert_eq!(fa70_level(Some(255), &[Some(101)]), None);
+        assert_eq!(fa70_level(Some(64), &[Some(63)]), None);
+        assert_eq!(fa70_level(None, &[Some(10), Some(70)]), None);
+        assert_eq!(fa70_level(Some(0), &[None]), Some(0));
+        assert_eq!(fa70_level(None, &[None, Some(100)]), Some(100));
+        assert_eq!(fa70_level(Some(64), &[Some(64), Some(64)]), Some(64));
+        for id in [r"usb:USB\VID_25A7&PID_FA70\", r"usb:USB\VID_25A7&PID_FA70&MI_00\A",
+            r"usb:USB\VID_25A7&PID_FA93\A", r"usb:USB\VID_25A7&PID_FA70\A\B"] {
+            assert_eq!(fa70_keyboard_level(id), None);
+        }
+    }
 
     #[test]
     fn hid_classification_requires_one_device_type() {

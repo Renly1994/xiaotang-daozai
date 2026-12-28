@@ -296,12 +296,15 @@ impl Session {
         // 休眠或限频期间沿用设备自己的有效期，只有本次扫描后的新读数可核对。
         let previous = level.is_some_and(|r| r.observed < start);
         let waiting = item.route != "None" && level.is_none() && start.elapsed() < crate::bt::MATCH_WINDOW;
+        let fa70_unknown = item.route == "Fa70Windows" && level.is_none();
         let saved = self.saved.get(&item.key()).cloned();
         ui.separator();
         ui.push_id(index, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&item.name);
-                ui.weak(&item.usb);
+                if !item.name.starts_with(item.usb.as_str()) {
+                    ui.weak(&item.usb);
+                }
                 if let Some(reading) = level {
                     let value = format!("{}{}%", if reading.approximate { "≈" } else { "" }, reading.percent);
                     if previous {
@@ -358,7 +361,7 @@ impl Session {
                     }
                     if item.known && item.route == "None" {
                         settings_hint(ui, crate::tr!("当前仅能识别型号，无法读取电量。", "Device recognized. Battery readings are unavailable."));
-                    } else if item.known && level.is_none() {
+                    } else if item.known && level.is_none() && !fa70_unknown {
                         settings_hint(
                             ui,
                             crate::tr!(
@@ -367,6 +370,12 @@ impl Session {
                             ),
                         );
                     }
+                }
+                if fa70_unknown {
+                    settings_hint(ui, crate::tr!(
+                        "达尔优 EK810 等键盘共用此编号。仅在 Windows 提供电量时显示百分比。",
+                        "Several keyboards, including the DAREU EK810, share this ID. Battery level is shown only when reported by Windows."
+                    ));
                 }
             });
             if self.selected != Some(index) {

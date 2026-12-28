@@ -58,6 +58,7 @@ fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option
         }
         BatteryProtocol::CompXKeyboard => compx_keyboard::read(instance),
         BatteryProtocol::VgnV98Pro => read_v98_pro(instance),
+        BatteryProtocol::Fa70Windows => usb_hid::fa70_keyboard_level(instance).map(|level| (level, None)),
         BatteryProtocol::InphicIn10 => inphic::read_in10(instance),
         BatteryProtocol::InphicOm6239 | BatteryProtocol::LogitechHidpp20 => None,
         BatteryProtocol::EndgameXm2we => xm2we::read(instance),

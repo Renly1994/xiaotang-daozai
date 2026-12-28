@@ -140,6 +140,12 @@ fn receiver_snapshot_with_metadata(
                         .to_ascii_lowercase()
                 };
                 match hardware {
+                    // FA70 供多款键盘共用，版本号和接口数都不能确定型号。
+                    "VID_25A7&PID_FA70" => match read_product().trim_end_matches(" 2.4g") {
+                        "ek810" | "ek810 keyboard" | "dareu ek810" | "dareu ek810 keyboard"
+                        | "达尔优 ek810" | "达尔优ek810" => "达尔优 EK810 2.4G 键盘接收器",
+                        _ => listed,
+                    },
                     "VID_320F&PID_5088" if read_product().eq_ignore_ascii_case(V98_PRO_PRODUCT) => V98_PRO_RECEIVER,
                     "VID_0C45&PID_FEF9" if read_product() == "x87 v2" => {
                         "前行者 X87 V2 2.4G 接收器"
@@ -243,7 +249,7 @@ fn present_usb_instances() -> Option<Vec<String>> {
     None
 }
 
-fn locate_usb_node(instance: &str) -> Option<u32> {
+pub(super) fn locate_usb_node(instance: &str) -> Option<u32> {
     let instance: Vec<_> = instance.encode_utf16().chain([0]).collect();
     let mut node = 0;
     let result = unsafe {
@@ -783,6 +789,29 @@ mod tests {
         product_name: impl Fn(&str) -> Option<String>,
     ) -> Vec<Device> {
         receiver_snapshot_with_metadata(pack, instances, product_name, |_| None)
+    }
+
+    #[test]
+    fn ek810_recognizes_only_explicit_models_on_the_shared_fa70_receiver() {
+        const INSTANCE: &str = r"USB\VID_25A7&PID_FA70\TEST";
+        let generic = "25A7:FA70 2.4G 键盘接收器";
+        for (product, expected) in [
+            ("DAREU EK810", "达尔优 EK810 2.4G 键盘接收器"),
+            ("EK810 2.4G", "达尔优 EK810 2.4G 键盘接收器"),
+            (" 达尔优EK810 ", "达尔优 EK810 2.4G 键盘接收器"),
+            ("2.4G Wireless Receiver", generic),
+            ("DAREU EK810 Pro", generic),
+            ("K539", generic),
+            ("", generic),
+        ] {
+            let devices = receiver_snapshot_with_product(None, [INSTANCE, r"USB\VID_25A7&PID_FA70&MI_00\TEST"], |_| Some(product.into()));
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].name, expected, "{product}");
+            assert_eq!(devices[0].receiver_icon_kind, Some(DeviceKind::Keyboard));
+            assert!(devices[0].battery.is_none() && devices[0].reading.is_none());
+        }
+        let mouse = receiver_snapshot_with_product(None, [r"USB\VID_25A7&PID_FA93\TEST"], |_| Some("EK810".into()));
+        assert!(mouse[0].name.contains("EM905"));
     }
 
     #[test]

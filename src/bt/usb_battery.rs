@@ -62,7 +62,7 @@ impl Drop for ReadSlot {
 fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
     use BatteryProtocol::*;
     match protocol {
-        CompXKeyboard | VgnV98Pro => Some(DeviceKind::Keyboard),
+        CompXKeyboard | VgnV98Pro | Fa70Windows => Some(DeviceKind::Keyboard),
         Haute4ds => Some(DeviceKind::Gamepad),
         InphicIn10 | InphicOm6239 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax
         | AlienwareAw610m => {
@@ -121,14 +121,18 @@ impl Target {
         let fresh = result.reading.as_ref().is_some_and(|r| {
             self.match_started.is_none_or(|start| r.observed >= start)
         });
-        if fresh {
+        // 系统属性可能一直不存在，仅在用户主动适配时短暂重试。
+        let windows_level = self.protocol == BatteryProtocol::Fa70Windows;
+        if fresh || windows_level && self.match_started.is_none() {
             self.match_started = None;
             self.next_read = now + POLL_INTERVAL;
         } else {
             self.retry(now);
         }
-        // 单次漏读沿用原始时间，poll 仍按 FRESH_FOR 过期。换设备时不能沿用旧值。
-        if result.ambiguous || result.reading.is_some() || result.device_name.is_some() && result.device_name != self.device_name {
+        // 普通漏读按 FRESH_FOR 过期，系统属性消失、冲突或换设备时立即清除。
+        if windows_level || result.ambiguous || result.reading.is_some()
+            || result.device_name.is_some() && result.device_name != self.device_name
+        {
             self.reading = result.reading;
         }
         if result.ambiguous || result.device_name.is_some() {
@@ -172,6 +176,8 @@ impl Poller {
                 Some(BatteryProtocol::Haute4ds)
             } else if hardware == "VID_320F&PID_5088" && device.name == super::receivers::V98_PRO_RECEIVER {
                 Some(BatteryProtocol::VgnV98Pro)
+            } else if hardware == "VID_25A7&PID_FA70" && device.receiver_icon_kind == Some(DeviceKind::Keyboard) {
+                Some(BatteryProtocol::Fa70Windows)
             } else {
                 builtin_receivers()
                     .battery_protocol(hardware)
@@ -315,6 +321,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fa70_uses_only_its_own_windows_reading_and_clears_missing_levels() {
+        let now = Instant::now();
+        let mut devices = [("FA70", DeviceKind::Keyboard), ("FA70&MI_00", DeviceKind::Keyboard),
+            ("FA70", DeviceKind::Mouse), ("FA71", DeviceKind::Keyboard)]
+            .map(|(pid, kind)| Device {
+                id: format!(r"usb:USB\VID_25A7&PID_{pid}\{kind:?}"),
+                kind: DeviceKind::Receiver24G,
+                receiver_icon_kind: Some(kind),
+                ..Default::default()
+            });
+        let mut poller = Poller::new();
+        poller.sync(&devices, None, now, true);
+        assert_eq!(poller.target_ids().count(), 1);
+        assert_eq!(poller.protocol(&devices[0].id), Some(BatteryProtocol::Fa70Windows));
+        for level in [Some(0), Some(85), None] {
+            let (tx, rx) = mpsc::channel();
+            poller.targets.get_mut(&devices[0].id).unwrap().task = Some(rx);
+            let reading = level.map(|v| BatteryReading::new(v, BatterySource::UsbReceiver, now, None));
+            tx.send(TargetUpdate { reading, ..Default::default() }).unwrap();
+            poller.poll(&mut devices, now, |_| true);
+            assert_eq!(devices[0].battery, level);
+            assert_eq!(poller.targets[&devices[0].id].next_read, now + POLL_INTERVAL);
+            assert!(devices[1..].iter().all(|device| device.reading.is_none()));
+        }
+    }
+
+    #[test]
     fn lightspeed_only_queries_listed_receivers_with_unambiguous_ids() {
         let mut poller = Poller::new();
         let devices: Vec<_> = ["C539", "C53D", "C541", "C545", "C547", "C54D", "C53F", "C543", "C548"]
@@ -411,7 +444,7 @@ mod tests {
         let retry = start + Duration::from_secs(3);
         let end = start + super::super::MATCH_WINDOW;
         let mut poller = Poller::new();
-        for protocol in [CompX, CompXKeyboard, VgnV98Pro, InphicIn10, InphicOm6239,
+        for protocol in [CompX, CompXKeyboard, VgnV98Pro, Fa70Windows, InphicIn10, InphicOm6239,
             LogitechHidpp20, EndgameXm2we, HyperXCloudIiCore, HyperXCloudIiiS,
             HyperXCloudAlpha2, SteelSeriesNova7, SteelSeriesNovaElite, MouseFeature83,
             Vaxee4k, MchoseM7Ultra, MchoseA5ProMax, Haute4ds, AlienwareAw610m] {
