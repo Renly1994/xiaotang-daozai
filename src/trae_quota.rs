@@ -4,7 +4,7 @@ use super::{Account, Amount, Config, Provider, Snapshot, Window};
 use base64::Engine;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use serde_json::Value;
-use std::{fs, io::Read, path::PathBuf, sync::{mpsc, atomic::{AtomicBool, Ordering}, Arc}, time::{Duration, Instant}};
+use std::{fs, io::Read, path::{Path, PathBuf}, sync::{mpsc, atomic::{AtomicBool, Ordering}, Arc}, time::{Duration, Instant}};
 
 const ENDPOINT: &str = "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage";
 /// 客户端登录信息保存在 globalStorage 的这个键下，值是下面信封的 base64。
@@ -289,8 +289,8 @@ pub enum LoginSource {
     Local,
     /// 粘贴 storage.json 的加密登录值、登录信息 JSON 或登录令牌。
     Pasted(String),
-    /// 打开 Trae CN 客户端，等待用户在里面完成登录后自动连接。
-    Wait,
+    /// 打开 Trae CN 客户端，等待用户在里面完成登录后自动连接；带上用户指定的客户端路径。
+    Wait(Option<String>),
 }
 
 /// 验证结果不立即落盘；只有仍打开的连接窗口才提交保存。
@@ -364,35 +364,164 @@ impl Validated {
 }
 
 /// 协议处理器的命令形如 `"D:\Program Files\Trae CN\Trae CN.exe" "--open-url" "--" "%1"`，取出其中的主程序。
-fn command_exe(command: &str) -> &str {
+fn protocol_exe(command: &str) -> &str {
     let command = command.trim();
     command.strip_prefix('"').and_then(|rest| rest.split('"').next())
         .unwrap_or_else(|| command.split_whitespace().next().unwrap_or("")).trim()
 }
 
-/// 打开 Trae CN 客户端，让用户在里面完成登录。
+/// 卸载表的 DisplayIcon 就是程序路径，可能带引号，也可能带图标序号 `,0`。
+fn icon_exe(icon: &str) -> &str {
+    let icon = icon.trim();
+    let path = icon.rsplit_once(',').filter(|(_, index)| index.trim().parse::<i32>().is_ok()).map_or(icon, |(path, _)| path);
+    path.trim().trim_matches('"').trim()
+}
+
+const CLIENT_EXE: &str = "Trae CN.exe";
+
+fn is_client_exe(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(CLIENT_EXE)) && path.is_file()
+}
+
+/// 客户端可能的位置：手动指定、正在运行的进程、安装程序留在注册表里的记录、开始菜单快捷方式和常见目录。
 #[cfg(windows)]
-fn open_client() -> Result<(), String> {
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
-    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    let mut candidates: Vec<PathBuf> = crate::smtc::player_process::pids_named("Trae CN.exe").into_iter()
-        .filter_map(crate::smtc::player_process::image_path).map(PathBuf::from).collect();
-    // 安装程序会把自己注册成 trae-cn 协议的处理程序，装到其他盘时只有这里能查到主程序。
-    if let Some(command) = crate::messenger::windows::registry_string(HKEY_CLASSES_ROOT, w!("trae-cn\\shell\\open\\command"), PCWSTR::null()) {
-        candidates.push(PathBuf::from(command_exe(&command)));
-    }
+fn client_candidates(configured: Option<&str>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = configured.map(PathBuf::from).into_iter().collect();
+    candidates.extend(crate::smtc::player_process::pids_named(CLIENT_EXE).into_iter()
+        .filter_map(crate::smtc::player_process::image_path).map(PathBuf::from));
+    candidates.extend(registry_candidates());
+    candidates.extend(shortcut_candidates());
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(base).join("Programs").join("Trae CN").join("Trae CN.exe"));
+        candidates.push(PathBuf::from(base).join("Programs").join("Trae CN").join(CLIENT_EXE));
     }
     for key in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(base) = std::env::var_os(key) {
-            candidates.push(PathBuf::from(base).join("Trae CN").join("Trae CN.exe"));
+            candidates.push(PathBuf::from(base).join("Trae CN").join(CLIENT_EXE));
         }
     }
-    let path = candidates.into_iter()
-        .find(|path| path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Trae CN.exe")) && path.is_file())
-        .ok_or("未找到 Trae CN 客户端，请手动打开客户端登录")?;
+    candidates
+}
+
+/// 安装程序留下的注册表记录：trae-cn 协议处理器直接指向主程序，卸载表的 DisplayIcon 和
+/// InstallLocation 记着安装目录。装在系统盘之外时，这两处是唯一不靠猜的来源。
+#[cfg(windows)]
+fn registry_candidates() -> Vec<PathBuf> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let mut candidates = Vec::new();
+    if let Some(command) = crate::messenger::windows::registry_string(HKEY_CLASSES_ROOT, w!("trae-cn\\shell\\open\\command"), PCWSTR::null()) {
+        candidates.push(PathBuf::from(protocol_exe(&command)));
+    }
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for key in uninstall_keys(root) {
+            let path = wide(&key);
+            if !crate::messenger::windows::registry_string(root, PCWSTR(path.as_ptr()), w!("DisplayName")).is_some_and(|name| name.to_ascii_uppercase().contains("TRAE")) {
+                continue;
+            }
+            if let Some(icon) = crate::messenger::windows::registry_string(root, PCWSTR(path.as_ptr()), w!("DisplayIcon")) {
+                candidates.push(PathBuf::from(icon_exe(&icon)));
+            }
+            if let Some(location) = crate::messenger::windows::registry_string(root, PCWSTR(path.as_ptr()), w!("InstallLocation")) {
+                candidates.push(PathBuf::from(location.trim().trim_matches('"')).join(CLIENT_EXE));
+            }
+        }
+    }
+    candidates
+}
+
+/// 卸载表下的子键全路径（含 32 位视图），只列出名字，DisplayName 由调用方逐个读。
+#[cfg(windows)]
+fn uninstall_keys(root: windows::Win32::System::Registry::HKEY) -> Vec<String> {
+    const BASES: [&str; 2] = [
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    ];
+    BASES.iter().flat_map(|base| subkeys(root, base).into_iter().map(move |name| format!("{base}\\{name}"))).collect()
+}
+
+/// 枚举注册表子键名；打不开或读不下去就返回已经读到的部分。
+#[cfg(windows)]
+fn subkeys(root: windows::Win32::System::Registry::HKEY, base: &str) -> Vec<String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+    use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_ENUMERATE_SUB_KEYS};
+    let mut names = Vec::new();
+    let base = wide(base);
+    let mut key = HKEY(std::ptr::null_mut());
+    if unsafe { RegOpenKeyExW(root, PCWSTR(base.as_ptr()), 0, KEY_ENUMERATE_SUB_KEYS, &mut key) }.ok().is_err() {
+        return names;
+    }
+    for index in 0..4096 {
+        let mut name = [0u16; 256];
+        let mut length = name.len() as u32;
+        let status = unsafe { RegEnumKeyExW(key, index, PWSTR(name.as_mut_ptr()), &mut length, None, PWSTR::null(), None, None) };
+        if status.0 == ERROR_NO_MORE_ITEMS.0 || status.ok().is_err() {
+            break;
+        }
+        names.push(String::from_utf16_lossy(&name[..length as usize]));
+    }
+    unsafe { let _ = RegCloseKey(key); }
+    names
+}
+
+/// 开始菜单里的 Trae CN 快捷方式：绿色版或手工建的入口只有这里能查到，解析出目标程序再用。
+#[cfg(windows)]
+fn shortcut_candidates() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in ["ProgramData", "APPDATA"] {
+        if let Some(base) = std::env::var_os(key) {
+            roots.push(PathBuf::from(base).join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
+        }
+    }
+    let mut candidates = Vec::new();
+    let initialized = unsafe {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()
+    };
+    for root in roots {
+        shortcuts_named_trae(&root, 3, &mut candidates);
+    }
+    if initialized {
+        unsafe { windows::Win32::System::Com::CoUninitialize(); }
+    }
+    candidates
+}
+
+/// 目录不深，最多三层；只解析名字里带 TRAE 的快捷方式，避免碰其他应用的入口。
+#[cfg(windows)]
+fn shortcuts_named_trae(dir: &Path, depth: u8, found: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return; };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("lnk")) {
+            let name = path.file_stem().map(|name| name.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+            if name.contains("TRAE") {
+                if let Ok(target) = crate::system::shortcut_target(&path) {
+                    found.push(target);
+                }
+            }
+        } else if path.is_dir() {
+            shortcuts_named_trae(&path, depth - 1, found);
+        }
+    }
+}
+
+/// 注册表函数要的宽字符串，调用期间必须保活。
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// 打开 Trae CN 客户端，让用户在里面完成登录。
+#[cfg(windows)]
+fn open_client(configured: Option<&str>) -> Result<(), String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let path = client_candidates(configured).into_iter().find(|path| is_client_exe(path))
+        .ok_or("未找到 Trae CN 客户端，请选择 Trae CN 程序或手动打开客户端登录")?;
     let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
     let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     if result.0 as isize <= 32 {
@@ -402,14 +531,14 @@ fn open_client() -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn open_client() -> Result<(), String> {
+fn open_client(_configured: Option<&str>) -> Result<(), String> {
     Err("Trae CN 登录暂仅支持 Windows".into())
 }
 
 /// 打开客户端后每秒读取一次本机登录，登录完成即验证并返回；取消或超时会结束等待。
-fn wait_for_login(alias: &str, expected: Option<&str>, cancel: &AtomicBool) -> Result<Validated, String> {
+fn wait_for_login(alias: &str, expected: Option<&str>, cancel: &AtomicBool, client: Option<&str>) -> Result<Validated, String> {
     // 还没登录过的客户端不会写 storage.json，先打开客户端；打不开就当场说明原因，不要空等。
-    open_client()?;
+    open_client(client)?;
     let started = Instant::now();
     let mut reason = String::new();
     while started.elapsed() < Duration::from_secs(600) {
@@ -488,7 +617,7 @@ impl Connect {
                     }
                     Ok(Validated { alias, token: login.token, slot: reference, source: PathBuf::new(), snapshot, expected })
                 }
-                LoginSource::Wait => wait_for_login(&alias, expected.as_deref(), &worker),
+                LoginSource::Wait(client) => wait_for_login(&alias, expected.as_deref(), &worker, client.as_deref()),
             })();
             let _ = tx.send(result);
         });
@@ -607,11 +736,15 @@ mod tests {
     }
 
     #[test]
-    fn trae_protocol_command_keeps_the_client_exe() {
-        assert_eq!(command_exe(r#""D:\Program Files\Trae CN\Trae CN.exe" "--open-url" "--" "%1""#), r"D:\Program Files\Trae CN\Trae CN.exe");
-        assert_eq!(command_exe(r#"  "C:\Trae CN\Trae CN.exe"  "#), r"C:\Trae CN\Trae CN.exe");
-        assert_eq!(command_exe(r"C:\Trae\TraeCN.exe --open-url"), r"C:\Trae\TraeCN.exe");
-        assert_eq!(command_exe("  "), "");
+    fn trae_registry_paths_keep_the_client_exe() {
+        assert_eq!(protocol_exe(r#""D:\Program Files\Trae CN\Trae CN.exe" "--open-url" "--" "%1""#), r"D:\Program Files\Trae CN\Trae CN.exe");
+        assert_eq!(protocol_exe(r#"  "C:\Trae CN\Trae CN.exe"  "#), r"C:\Trae CN\Trae CN.exe");
+        assert_eq!(protocol_exe(r"C:\Trae\TraeCN.exe --open-url"), r"C:\Trae\TraeCN.exe");
+        assert_eq!(protocol_exe("  "), "");
+        // 卸载表的 DisplayIcon 不带参数，路径里的空格要保留。
+        assert_eq!(icon_exe(r"D:\Program Files\Trae CN\Trae CN.exe"), r"D:\Program Files\Trae CN\Trae CN.exe");
+        assert_eq!(icon_exe(r#""C:\Trae CN\Trae CN.exe",-12"#), r"C:\Trae CN\Trae CN.exe");
+        assert_eq!(icon_exe(""), "");
     }
 
     #[test]
@@ -633,7 +766,7 @@ mod tests {
         let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let cancel = AtomicBool::new(false);
         let started = Instant::now();
-        let validated = wait_for_login("Trae CN", None, &cancel).expect("本机已登录时应自动连接");
+        let validated = wait_for_login("Trae CN", None, &cancel, None).expect("本机已登录时应自动连接");
         println!("等待 {} 毫秒后自动连接", started.elapsed().as_millis());
         assert!(validated.snapshot.windows[0].amount.is_some());
         assert_eq!(validated.slot.len(), 64);

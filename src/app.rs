@@ -281,6 +281,8 @@ pub enum Cmd {
     QuotaRefresh,
     QuotaConnected,
     QuotaChooseFile,
+    /// 选择 Trae CN 客户端程序：自动查找找不到时由用户指定。
+    QuotaChooseTraeClient,
     /// 把系统主音量设为 0..100（v0.5.4 音量条）。
     SetVolume(u32),
     /// 切换系统静音。

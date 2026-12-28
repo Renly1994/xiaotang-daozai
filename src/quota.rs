@@ -112,8 +112,8 @@ impl RelayIcon {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Config {pub enabled:bool, pub compact:bool, pub balance_decimals:Option<u8>, pub manual_order:bool, pub selected:String, pub accounts:Vec<Account>, pub colors:HashMap<String,Accent>, pub(crate) relay_icons:HashMap<String,RelayIcon>}
-impl Default for Config {fn default()->Self {Self{enabled:true,compact:true,balance_decimals:None,manual_order:false,selected:String::new(),accounts:vec![],colors:HashMap::new(),relay_icons:HashMap::new()}}}
+pub struct Config {pub enabled:bool, pub compact:bool, pub balance_decimals:Option<u8>, pub manual_order:bool, pub selected:String, pub accounts:Vec<Account>, pub colors:HashMap<String,Accent>, pub(crate) relay_icons:HashMap<String,RelayIcon>, pub(crate) trae_client:Option<String>}
+impl Default for Config {fn default()->Self {Self{enabled:true,compact:true,balance_decimals:None,manual_order:false,selected:String::new(),accounts:vec![],colors:HashMap::new(),relay_icons:HashMap::new(),trae_client:None}}}
 impl Config {
     pub fn load()->Self {
         let path=crate::model::config_dir().join("ai-quota.json");
@@ -130,12 +130,12 @@ impl Config {
             let icon=RelayIcon::ALL.into_iter().find(|icon|icon.key()==key && *icon!=RelayIcon::Key)?;
             Some((a.id.clone(),icon))
         }).collect();
-        Self{enabled:v["enabled"].as_bool().unwrap_or(true),compact:v["compact"].as_bool().unwrap_or(true),balance_decimals:v["balance_decimals"].as_u64().filter(|n|*n<=4).map(|n|n as u8),manual_order:v["manual_order"].as_bool().unwrap_or(false),selected:v["selected"].as_str().unwrap_or_default().into(),accounts,colors,relay_icons}
+        Self{enabled:v["enabled"].as_bool().unwrap_or(true),compact:v["compact"].as_bool().unwrap_or(true),balance_decimals:v["balance_decimals"].as_u64().filter(|n|*n<=4).map(|n|n as u8),manual_order:v["manual_order"].as_bool().unwrap_or(false),selected:v["selected"].as_str().unwrap_or_default().into(),accounts,colors,relay_icons,trae_client:v["trae_client"].as_str().map(str::trim).filter(|path|!path.is_empty()).map(str::to_owned)}
     }
     fn json(&self)->Value {
         let colors:serde_json::Map<String,Value>=self.colors.iter().map(|(id,color)|(id.clone(),json!(color.key()))).collect();
         let relay_icons:serde_json::Map<String,Value>=self.relay_icons.iter().map(|(id,icon)|(id.clone(),json!(icon.key()))).collect();
-        json!({"enabled":self.enabled,"compact":self.compact,"balance_decimals":self.balance_decimals,"manual_order":self.manual_order,"selected":self.selected,"colors":colors,"relay_icons":relay_icons,"accounts":self.accounts.iter().map(|a|json!({"id":a.id,"provider":a.provider.name(),"alias":a.alias,"source":a.source,"slot":a.slot,"enabled":a.enabled,"pinned":a.pinned})).collect::<Vec<_>>()})
+        json!({"enabled":self.enabled,"compact":self.compact,"balance_decimals":self.balance_decimals,"manual_order":self.manual_order,"selected":self.selected,"colors":colors,"relay_icons":relay_icons,"trae_client":self.trae_client,"accounts":self.accounts.iter().map(|a|json!({"id":a.id,"provider":a.provider.name(),"alias":a.alias,"source":a.source,"slot":a.slot,"enabled":a.enabled,"pinned":a.pinned})).collect::<Vec<_>>()})
     }
     pub(crate) fn relay_icon(&self, account:&Account)->RelayIcon {
         if account.provider.relay() {self.relay_icons.get(&account.id).copied().unwrap_or_default()}

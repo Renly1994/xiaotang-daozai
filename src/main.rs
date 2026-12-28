@@ -1437,6 +1437,9 @@ impl eframe::App for Shell {
                 Cmd::QuotaChooseFile=>{
                     #[cfg(windows)] match daozai::system::pick_files_for(daozai::tr!("选择 AI 账号的登录 JSON 文件", "Choose the AI account sign-in JSON file"),false){Ok(files)=>if let Some(path)=files.into_iter().next(){self.app.quota_set_source(path);},Err(_)=>self.app.say(daozai::tr!("无法选择登录文件", "Could not select the sign-in file"))}
                 },
+                Cmd::QuotaChooseTraeClient=>{
+                    #[cfg(windows)] match daozai::system::pick_files_for(daozai::tr!("选择 Trae CN 客户端程序", "Choose the Trae CN app"),false){Ok(files)=>if let Some(path)=files.into_iter().next(){self.app.quota_set_trae_client(Some(path));},Err(_)=>self.app.say(daozai::tr!("无法选择 Trae CN 程序", "Could not choose the Trae CN app"))}
+                },
                 Cmd::QuotaRefresh=>{
                     if self.quota_at.ready(Duration::from_secs(15)) {
                         let (active,config)=(self.app.quota_active(),self.app.quota_config());let accounts:Vec<_>=config.accounts.iter().filter(|a|active && a.enabled).cloned().collect();

@@ -577,6 +577,20 @@ impl App {
     pub fn quota_pending(&mut self,accounts:&[Account]){self.quota.busy.extend(accounts.iter().filter(|a|a.can_refresh()).map(|a|a.id.clone()));}
     pub fn quota_event(&mut self,event:quota::Event){self.quota.receive(event);}
     pub fn quota_set_source(&mut self,path:std::path::PathBuf){self.quota.source=path.to_string_lossy().into_owned();}
+    /// 手动指定 Trae CN 程序位置：只认 `Trae CN.exe`，存进额度配置，之后「登录并连接」先用它。
+    pub fn quota_set_trae_client(&mut self,path:Option<std::path::PathBuf>){
+        let path=match path{
+            Some(path)=>{
+                if !path.file_name().is_some_and(|name|name.eq_ignore_ascii_case("Trae CN.exe"))||!path.is_file(){
+                    self.quota.note=crate::tr!("请选择 Trae CN 客户端程序（Trae CN.exe）", "Choose the Trae CN app (Trae CN.exe)").into();return;
+                }
+                Some(path.to_string_lossy().into_owned())
+            }
+            None=>None,
+        };
+        self.quota.config.trae_client=path;
+        self.quota.note=match self.quota.config.save_checked(){Ok(())=>crate::tr!("已更新 Trae CN 程序位置", "Trae CN app location updated").into(),Err(error)=>error};
+    }
     pub(crate) fn quota_bar_indices(&self)->Vec<usize>{
         if !self.quota.config.enabled || !self.quota.config.compact || !self.settings.visible_pages[6] || self.settings.minimal || self.notification_bell().is_some(){return vec![];}
         self.quota.config.pinned_indices()
@@ -1193,12 +1207,21 @@ impl App {
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(self.quota.trae_connecting.is_none(),egui::Button::new(crate::tr!("登录并连接", "Sign in and connect"))).clicked(){
                         self.quota.note.clear();self.quota.trae_waiting=true;
-                        self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Wait,expected.clone()));
+                        self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Wait(self.quota.config.trae_client.clone()),expected.clone()));
                     }
                     if ui.add_enabled(self.quota.trae_connecting.is_none(),egui::Button::new(crate::tr!("连接本机 Trae CN", "Connect local Trae CN"))).clicked(){
                         self.quota.note.clear();self.quota.trae_waiting=false;
                         self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Local,expected.clone()));
                     }
+                });
+                // 自动查找看过运行中的进程和安装程序留下的注册表记录，都找不到时由用户指定程序。
+                ui.horizontal_wrapped(|ui|{
+                    match self.quota.config.trae_client.clone(){
+                        Some(path)=>ui.label(egui::RichText::new(crate::tr!("程序：{}", "App: {}";path)).size(12.0).color(ui.visuals().weak_text_color())),
+                        None=>ui.label(egui::RichText::new(crate::tr!("程序：自动查找", "App: detected automatically")).size(12.0).color(ui.visuals().weak_text_color())),
+                    };
+                    if ui.small_button(crate::tr!("选择程序", "Choose app")).clicked(){self.pending.push(Cmd::QuotaChooseTraeClient);}
+                    if self.quota.config.trae_client.is_some()&&ui.small_button(crate::tr!("清除", "Clear")).clicked(){self.quota_set_trae_client(None);}
                 });
                 ui.collapsing(crate::tr!("手动添加账号", "Add an account manually"),|ui|{
                     ui.label(crate::tr!("登录 Trae CN 后，可粘贴客户端 storage.json 中 iCubeAuthInfo://icube.cloudide 的值，或直接粘贴登录令牌。", "After signing in, paste the iCubeAuthInfo://icube.cloudide value from storage.json, or the token itself."));
