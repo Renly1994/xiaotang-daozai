@@ -5557,6 +5557,7 @@ impl App {
                     anim_time: self.t as f32,
                     playing: self.media.playing,
                     allow_motion: true,
+                    allow_offset: self.settings.lyric_style_bounce,
                     palette: palette.as_ref(),
                 };
                 crate::lyrics_style::draw(&c,position,galley.clone(),&self.island_lyric_style_map,

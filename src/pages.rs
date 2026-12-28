@@ -397,6 +397,7 @@ impl App {
                         anim_time: self.t as f32,
                         playing: self.media.playing,
                         allow_motion: lyrics.synced,
+                        allow_offset: self.settings.lyric_style_bounce,
                         palette: palette.as_ref(),
                     };
                     crate::lyrics_style::draw(&row,row.pos(246.0,y),galley,&map,line,surface,ink,&draw_state);

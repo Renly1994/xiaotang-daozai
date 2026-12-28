@@ -110,7 +110,7 @@ action 接收按钮 ID 和表单值，event 接收事件名和事件数据。两
   - `gradientScope`：`"segment"`（默认，单段内采样）或 `"line"`（按整行宽度铺开渐变）；可搭配 `flowSpeed`（`0`–`1`）实现轻微流光，暂停时不推进。
   - `usePreset`：布尔值，为 `true` 时使用用户在设置页选中的配色预设或自定义色号。
 - 顶层可选配色声明：`presets`（最多 16 项，每项含 `id`、`label`、`colors` 和可选 `flowSpeed`）、`defaultPreset` 与 `allowCustomColor`（允许用户在「设置 → 音乐 → 歌词」使用取色盘和 `#RRGGBB` 自定义单色并实时预览）。
-- `opacity`（0.25–1）和 `offsetY`（−3 至 3 逻辑点）：由 `line` 或 `segment` 进度驱动，支持 `linear`、`smooth` 或 `pulse`。
+- `opacity`（0.25–1）和 `offsetY`（−3 至 3 逻辑点）：由 `line` 或 `segment` 进度驱动，支持 `linear`、`smooth` 或 `pulse`。声明 `offsetY` 时，宿主在「设置 → 音乐 → 歌词」自动提供「歌词跳动」开关，用户可随时关闭跳动仅保留变色。
 - `outline`：颜色和 0.25–1.5 逻辑点宽度；颜色字段为 `#RRGGBB`。
 - 宿主管理歌词、时间偏移、播放进度、浅色皮肤前景可读性与绘制，插件不接收歌词数据，不新增脚本、外部请求或文件权限。暂停不推进，拖动按当前位置重新计算；文字换行仍由宿主管理。
 

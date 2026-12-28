@@ -593,7 +593,7 @@ impl LocalPlugins {
     }
 
     /// 在「设置 → 音乐 → 歌词」中渲染当前歌词样式包的配色色块、自定义取色盘与实时动态预览条。
-    pub(crate) fn lyrics_style_controls(&mut self, ui: &mut egui::Ui, island_on: bool, expanded_on: bool) {
+    pub(crate) fn lyrics_style_controls(&mut self, ui: &mut egui::Ui, island_on: bool, expanded_on: bool, allow_offset: bool) {
         let Some(pack) = self.lyrics_pack().cloned() else {
             return;
         };
@@ -700,7 +700,7 @@ impl LocalPlugins {
             let palette = self.active_lyrics_palette();
             let preview_w = ui.available_width().clamp(220.0, 460.0);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(preview_w, 34.0), egui::Sense::hover());
-            crate::lyrics_style::draw_preview(ui, rect, preview_surface, palette.as_ref(), island_on || expanded_on);
+            crate::lyrics_style::draw_preview(ui, rect, preview_surface, palette.as_ref(), island_on || expanded_on, allow_offset);
             if pack.uses_estimated_fallback() {
                 crate::extras::settings_hint(
                     ui,

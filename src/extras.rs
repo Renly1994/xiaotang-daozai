@@ -4264,7 +4264,20 @@ impl App {
                                             self.settings.expanded_lyric_style=!self.settings.expanded_lyric_style;
                                         }
                                     }
-                                    self.plugins.lyrics_style_controls(ui, self.settings.island_lyric_style, self.settings.expanded_lyric_style);
+                                    if self.plugins.lyrics_pack().is_some_and(|p| p.has_offset_animation()) {
+                                        if crate::sdk_spike::local::plugin_setting_switch_row(
+                                            ui,
+                                            "lyric-style-bounce",
+                                            crate::tr!("歌词跳动", "Lyric bounce"),
+                                            crate::tr!("唱到的字轻微上浮，关闭后仅保留变色效果", "Lift active lyrics slightly while singing; turn off for color only"),
+                                            self.settings.lyric_style_bounce,
+                                            true,
+                                        ) {
+                                            self.settings.lyric_style_bounce = !self.settings.lyric_style_bounce;
+                                            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
+                                    self.plugins.lyrics_style_controls(ui, self.settings.island_lyric_style, self.settings.expanded_lyric_style, self.settings.lyric_style_bounce);
                                 }
                                 ui.separator();
                                 settings_search_focus::row(ui, Target::LyricsOffset, |ui| {

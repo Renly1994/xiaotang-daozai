@@ -462,6 +462,21 @@ fn lyrics_style_v2_ext_estimated_lrc_interlude_pause_seek_light_skin_and_recover
     assert!(mid.iter().any(|c| c.b()>200 && c.r()<100),"普通 LRC 行内估算中段应有已唱晴空蓝");
     assert!(mid.contains(&Color32::WHITE),"普通 LRC 行内估算中段末尾仍保持未唱白色");
 
+    // 1b. 关闭「歌词跳动」开关：保留变色但不再产生垂直上浮位移
+    let glyph_min_y=|h:&H,target:&str| h.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text()==target => text.galley.rows.iter()
+            .flat_map(|row|row.visuals.mesh.vertices.iter()).map(|v|v.pos.y).reduce(f32::min),
+        _=>None,
+    }).next().unwrap();
+    let bounced_y=glyph_min_y(&h,"听见风吹过海岸");
+    h.app.settings.lyric_style_bounce=false;
+    h.frame(vec![]);
+    let flat_y=glyph_min_y(&h,"听见风吹过海岸");
+    let flat_colors=text_colors(&h,"听见风吹过海岸");
+    assert!(flat_colors.iter().any(|c| c.b()>200 && c.r()<100),"关闭跳动后仍保留变色效果");
+    assert!(flat_y > bounced_y + 0.1,"开启跳动时当前字应上浮（y 更小），关闭后恢复齐平：bounced={bounced_y}, flat={flat_y}");
+    h.app.settings.lyric_style_bounce=true;
+
     // 2. 长间奏封顶：t=12s 远早于下一句 35s，应已唱完不再卡在半句
     h.media.position=12.0;
     h.frame(vec![]);

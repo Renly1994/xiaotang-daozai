@@ -139,6 +139,7 @@ pub(crate) struct DrawState<'a> {
     pub(crate) anim_time: f32,
     pub(crate) playing: bool,
     pub(crate) allow_motion: bool,
+    pub(crate) allow_offset: bool,
     pub(crate) palette: Option<&'a ActivePalette>,
 }
 
@@ -242,6 +243,13 @@ impl StylePack {
 
     pub(crate) fn has_color_controls(&self) -> bool {
         !self.presets.is_empty() || self.allow_custom_color
+    }
+
+    pub(crate) fn has_offset_animation(&self) -> bool {
+        [self.island.as_ref(), self.expanded.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|s| s.offset_y.is_some())
     }
 
     pub(crate) fn uses_estimated_fallback(&self) -> bool {
@@ -427,13 +435,14 @@ fn draw_on(
     let flowing = hl_info.is_some_and(|(h, colors, flow)| {
         flow > 0.0 && colors.len() > 1 && (matches!(h.mode, Mode::Line) || matches!(h.gradient_scope, GradientScope::Line))
     });
+    let offset_track = state.allow_offset.then_some(surface.offset_y).flatten();
     let dynamic = state.allow_motion && (
         (state.now >= line.t && state.now < state.end
-            && [surface.opacity, surface.offset_y].into_iter().flatten().any(|t| matches!(t.driver, Driver::Line)))
+            && [surface.opacity, offset_track].into_iter().flatten().any(|t| matches!(t.driver, Driver::Line)))
         || (matches!(progress_source, Some(ProgressSource::Measured))
             && line.spans.iter().any(|s| state.now * 1000.0 >= s.start_ms as f32 && state.now * 1000.0 < s.end_ms as f32)
             && (surface.highlight.as_ref().is_some_and(|h| matches!(h.mode, Mode::Segment))
-                || surface.opacity.is_some() || surface.offset_y.is_some()))
+                || surface.opacity.is_some() || offset_track.is_some()))
         || (matches!(progress_source, Some(ProgressSource::Estimated))
             && state.now >= line.t && state.now < state.estimated_end)
         || flowing
@@ -456,7 +465,7 @@ fn draw_on(
             let (byte, rtl) = map.get(glyph.section_index as usize).copied().unwrap_or((usize::MAX, false));
             let seg = segment_position(&timings, byte, rtl);
             let opacity = surface.opacity.map_or(1.0, |t| t.sample(p, seg.map(|s| s.0), state.allow_motion));
-            let dy = surface.offset_y.map_or(0.0, |t| t.sample(p, seg.map(|s| s.0), state.allow_motion)) * scale;
+            let dy = offset_track.map_or(0.0, |t| t.sample(p, seg.map(|s| s.0), state.allow_motion)) * scale;
             let glyph_left = glyph.pos.x;
             let glyph_width = glyph.advance_width.max(0.01);
             let Some(quad) = row.visuals.mesh.vertices.get_mut(vertex..vertex + 4) else { break; };
@@ -532,6 +541,7 @@ pub(crate) fn draw_preview(
     surface: &Surface,
     palette: Option<&ActivePalette>,
     animate: bool,
+    allow_offset: bool,
 ) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, rect.height() / 2.0, Color32::from_rgb(24, 27, 34));
@@ -575,6 +585,7 @@ pub(crate) fn draw_preview(
         anim_time: if animate { t } else { 0.0 },
         playing: animate,
         allow_motion: true,
+        allow_offset,
         palette,
     };
     draw_on(ui.ctx(), &painter, 1.0, pos, galley, &map, &line, surface, Color32::WHITE, &state);
@@ -654,6 +665,7 @@ mod tests {
             anim_time: 12.0,
             playing: true,
             allow_motion: true,
+            allow_offset: true,
             palette: None,
         };
         // island 显式声明 fallback: estimated → 产生 Estimated 进度（不写入 spans）
