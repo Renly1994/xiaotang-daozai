@@ -6,6 +6,7 @@
 //!
 //! 完整许可声明见 THIRD_PARTY_NOTICES.txt。
 
+mod aw610m;
 mod compx_keyboard;
 mod feature_mice;
 mod hyperx;
@@ -28,16 +29,37 @@ const HIDPP_REQUEST_TIMEOUT: Duration = Duration::from_millis(140);
 // 0 保留给设备事件，3–6 避开 G HUB 和 HaloBattery 已知的软件 ID。
 static HIDPP_SOFTWARE_ID_SEQUENCE: AtomicU8 = AtomicU8::new(0);
 
-pub(super) fn read(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option<bool>)> {
+#[derive(Default)]
+pub(super) struct NativeRead {
+    pub(super) battery: Option<(u8, Option<bool>)>,
+    pub(super) device_name: Option<&'static str>,
+    pub(super) ambiguous: bool,
+}
+
+pub(super) fn read(instance: &str, protocol: BatteryProtocol, identify: bool) -> NativeRead {
+    if protocol == BatteryProtocol::InphicOm6239 {
+        return inphic::read_om6239(instance);
+    }
+    if protocol == BatteryProtocol::LogitechHidpp20 {
+        return read_vendor_collection(instance, 0xff00, HIDPP_REPORT_LEN, |handle| {
+            Some(read_hidpp(handle, identify))
+        }).unwrap_or_default();
+    }
+    NativeRead {
+        battery: read_battery(instance, protocol),
+        ..Default::default()
+    }
+}
+
+fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option<bool>)> {
     match protocol {
         BatteryProtocol::CompX => {
             read_vendor_collection(instance, 0xff02, COMPX_REPORT_LEN, read_compx)
         }
         BatteryProtocol::CompXKeyboard => compx_keyboard::read(instance),
+        BatteryProtocol::VgnV98Pro => read_v98_pro(instance),
         BatteryProtocol::InphicIn10 => inphic::read_in10(instance),
-        BatteryProtocol::LogitechHidpp20 => {
-            read_vendor_collection(instance, 0xff00, HIDPP_REPORT_LEN, read_hidpp)
-        }
+        BatteryProtocol::InphicOm6239 | BatteryProtocol::LogitechHidpp20 => None,
         BatteryProtocol::EndgameXm2we => xm2we::read(instance),
         BatteryProtocol::HyperXCloudIiCore => hyperx::read_cloud_ii_core(instance),
         BatteryProtocol::HyperXCloudIiiS => hyperx::read_cloud_iii_s(instance),
@@ -48,12 +70,55 @@ pub(super) fn read(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Opt
         BatteryProtocol::Vaxee4k => feature_mice::read_vaxee(instance),
         BatteryProtocol::MchoseM7Ultra => mchose::read_m7_ultra(instance),
         BatteryProtocol::MchoseA5ProMax => mchose::read_a5_pro_max(instance),
+        BatteryProtocol::AlienwareAw610m => aw610m::read(instance),
         BatteryProtocol::Haute4ds => {
             let mut handle = haute_4ds_collection(instance)?.open_read_only()?;
             let reply = handle.get_feature(0xf9, Instant::now() + Duration::from_millis(350))?;
             parse_haute_4ds(&reply)
         }
     }
+}
+
+// VGN HUB 的 Evision 只读电量命令。共用接收器在打开前再次核对产品和报告。
+// https://github.com/ferloom/Wireless-Device-Battery-Monitor/blob/64b34d0edbbde8bab4440e606ced49ee2c56f811/src/drivers/evision.rs
+fn read_v98_pro(instance: &str) -> Option<(u8, Option<bool>)> {
+    use super::receivers::{usb_product_name, V98_PRO_PRODUCT};
+    let usb = instance.strip_prefix("usb:")?;
+    if !usb.starts_with(r"USB\VID_320F&PID_5088\") || !usb_product_name(usb)?.trim().eq_ignore_ascii_case(V98_PRO_PRODUCT) {
+        return None;
+    }
+    let mut controls = usb_hid::collections(instance).into_iter()
+        .filter(|c| (c.usage_page, c.usage) == (0xff1c, 0x0092));
+    let control = controls.next()?;
+    if controls.next().is_some() || !matches!(control.input_len, 32 | 64)
+        || control.input_len != control.output_len
+        || !control.supports_report(4, false) || !control.supports_report(4, true)
+        || compx_keyboard::any_keyboard_key_pressed() {
+        return None;
+    }
+    let mut handle = control.open()?;
+    static SEQUENCE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    if !handle.write(&[4, seq[0], seq[1], 0x1a, 6], deadline) {
+        return None;
+    }
+    while Instant::now() < deadline {
+        let reply = handle.read(deadline)?;
+        if reply.len() == control.input_len {
+            if let Some(value) = parse_v98_pro(&reply, seq) { return Some(value); }
+        }
+    }
+    None
+}
+
+fn parse_v98_pro(report: &[u8], seq: [u8; 2]) -> Option<(u8, Option<bool>)> {
+    if !report.starts_with(&[4, seq[0], seq[1], 0x1a]) || report.len() < 10
+        || !matches!(report[4], 0 | 6) || report[5..7] != [0, 0] || report[7] >= 0xfe
+        || report[8] > 100 || report[9] > 2 || (report[8] == 0 && report[9] == 0) {
+        return None;
+    }
+    Some((report[8], Some(report[9] != 0)))
 }
 
 pub(super) fn haute_4ds_present(instance: &str) -> bool {
@@ -101,12 +166,12 @@ fn haute_4ds_status_rejects_empty_controller_and_other_reports() {
     assert_eq!(parse_haute_4ds(&reply), None);
 }
 
-fn read_vendor_collection(
+fn read_vendor_collection<T>(
     instance: &str,
     page: u16,
     report_len: usize,
-    read: fn(&mut Handle) -> Option<(u8, Option<bool>)>,
-) -> Option<(u8, Option<bool>)> {
+    read: impl FnOnce(&mut Handle) -> Option<T>,
+) -> Option<T> {
     let candidates: Vec<_> = usb_hid::collections(instance)
         .into_iter()
         .filter(|collection| {
@@ -244,7 +309,21 @@ fn read_hidpp_slot(handle: &mut Handle, deadline: Instant, slot: u8) -> Option<(
     parse_hidpp_battery(&capabilities, &status)
 }
 
-fn read_hidpp(handle: &mut Handle) -> Option<(u8, Option<bool>)> {
+// HID++ 0x0005 只读设备名。最多两个分片，名称不完整或型号未知时沿用接收器名称。
+fn hidpp_name(mut query: impl FnMut(u8, u8, &[u8]) -> Option<[u8; 16]>) -> Option<&'static str> {
+    let feature = query(0, 0, &[0, 5])?[0];
+    if feature == 0 || feature == 0xff { return None; }
+    let length = usize::from(query(feature, 0, &[])?[0]);
+    if !(1..=32).contains(&length) { return None; }
+    let mut bytes = [0u8; 32];
+    for (index, chunk) in bytes[..length].chunks_mut(16).enumerate() {
+        let reply = query(feature, 1, &[(index * 16) as u8])?;
+        chunk.copy_from_slice(&reply[..chunk.len()]);
+    }
+    super::receivers::superlight_name(std::str::from_utf8(&bytes[..length]).ok()?)
+}
+
+fn read_hidpp(handle: &mut Handle, identify: bool) -> NativeRead {
     let deadline = Instant::now() + Duration::from_millis(1_200);
     let mut reading = None;
     for slot in 1..=6 {
@@ -252,17 +331,40 @@ fn read_hidpp(handle: &mut Handle) -> Option<(u8, Option<bool>)> {
             break;
         }
         if let Some(current) = read_hidpp_slot(handle, deadline, slot) {
-            if reading.replace(current).is_some() {
-                return None;
+            if reading.replace((slot, current)).is_some() {
+                return NativeRead { ambiguous: true, ..Default::default() };
             }
         }
     }
-    reading
+    let Some((slot, battery)) = reading else { return NativeRead::default() };
+    // 先完成电量采集，只用本轮剩余时间核对型号，不影响后续轮询。
+    let device_name = if identify {
+        hidpp_name(|feature, function, params| query_hidpp(handle, deadline, slot, feature, function, params))
+    } else { None };
+    NativeRead { battery: Some(battery), device_name, ..Default::default() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v98_pro_accepts_only_matching_battery_replies() {
+        let mut reply=[0u8;64];
+        reply[..5].copy_from_slice(&[4,0,0,0x1a,6]);
+        let parse=|r:&[u8]|parse_v98_pro(r,[0,0]);
+        assert_eq!(parse(&reply),None,"请求回显");
+        reply[8]=93;
+        assert_eq!(parse(&reply),Some((93,Some(false))));
+        assert_eq!(parse(&reply[..9]),None);
+        reply[9]=2;
+        assert_eq!(parse(&reply[..32]),Some((93,Some(true))));
+        for (index,value) in [(0,5),(1,1),(3,0x1b),(4,5),(7,0xff),(8,101),(8,0xff),(9,3)] {
+            let mut invalid=reply;
+            invalid[index]=value;
+            assert_eq!(parse(&invalid),None);
+        }
+    }
 
     #[test]
     fn compx_reads_captured_receiver_and_charging_reports() {
@@ -307,6 +409,37 @@ mod tests {
         response[6] = 101;
         response[16] = 0xe2;
         assert_eq!(parse_compx(&response), None);
+    }
+
+    #[test]
+    fn hidpp_model_requires_complete_known_pairing_name() {
+        let model = |name: &[u8], missing_tail: bool| {
+            hidpp_name(|feature, function, params| {
+                let mut reply = [0u8; 16];
+                match (feature, function, params) {
+                    (0, 0, [0, 5]) => reply[0] = 7,
+                    (7, 0, []) => reply[0] = name.len() as u8,
+                    (7, 1, [offset]) => {
+                        if missing_tail && *offset > 0 { return None; }
+                        let rest = &name[usize::from(*offset)..];
+                        let len = rest.len().min(16);
+                        reply[..len].copy_from_slice(&rest[..len]);
+                    }
+                    _ => panic!("意外的型号查询"),
+                }
+                Some(reply)
+            })
+        };
+        assert_eq!(model(b"PRO X SUPERLIGHT 2", false), Some("罗技 G PRO X SUPERLIGHT 2"));
+        assert_eq!(model(b"G PRO X SUPERLIGHT 2 DEX", false), Some("罗技 G PRO X SUPERLIGHT 2 DEX"));
+        assert_eq!(model(b"G PRO X SUPERLIGHT 2 DEX", true), None);
+        assert_eq!(model(b"LIGHTSPEED Receiver", false), None);
+        assert_eq!(model(&[b'G'; 33], false), None);
+        assert_eq!(hidpp_name(|_, _, _| None), None);
+        assert_eq!(hidpp_name(|feature, _, _| {
+            assert_eq!(feature, 0);
+            Some([0xff; 16])
+        }), None);
     }
 
     #[test]

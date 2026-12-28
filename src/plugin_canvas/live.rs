@@ -151,12 +151,14 @@ pub(crate) enum Hit {
     Action(String),
     Open(String),
     Copy(String),
+    Reorder { click: Option<String> },
 }
 
 impl Hit {
     pub(super) fn valid(&self) -> bool {
         match self {
             Self::Action(id) => crate::plugin_status::valid_control_id(id),
+            Self::Reorder { click } => click.as_deref().is_none_or(crate::plugin_status::valid_control_id),
             Self::Open(link) => !link.is_empty() && link.len() <= 2048,
             Self::Copy(text) => {
                 text.chars().count() <= 2000
@@ -175,6 +177,8 @@ pub(crate) struct Hover {
     pub lift: Option<Num>,
     pub fill: Option<Color>,
     pub hint: Option<String>,
+    #[serde(default)]
+    pub details: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

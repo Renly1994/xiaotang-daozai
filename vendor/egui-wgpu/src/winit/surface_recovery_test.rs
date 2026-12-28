@@ -12,6 +12,13 @@ pub fn verify_dx12_surface_recovery() {
     let mut config = WgpuConfiguration::default();
     if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::DX12;
+        // 用设备上限复现读回缓冲分配失败，不耗尽机器的真实内存。
+        let descriptor = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut desc = descriptor(adapter);
+            desc.required_limits.max_buffer_size = 1024 * 1024;
+            desc
+        });
     }
     let ctx = Context::default();
     let mut painter = pollster::block_on(Painter::new(ctx.clone(), config, 1, None, false, false));
@@ -84,6 +91,24 @@ pub fn verify_dx12_surface_recovery() {
     draw(&mut painter, texture.id(), false);
     state.device.poll(wgpu::Maintain::Wait);
     let buffer_count = || state.device.get_internal_counters().hal.buffers.read();
+    // 模拟远程桌面切换时连续超时，确认交换链重新配置后恢复正常提交。
+    for count in [1, 2, 0, 1] {
+        painter.surface_error_for_test = Some(wgpu::SurfaceError::Timeout);
+        draw(&mut painter, texture.id(), false);
+        assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.count, count);
+    }
+    let timeouts = &mut painter.surfaces.get_mut(&ViewportId::ROOT).unwrap().timeouts;
+    assert!(timeouts.retry_at.is_some());
+    timeouts.retry_at = Some(web_time::Instant::now());
+    for _ in 0..2 {
+        painter.surface_error_for_test = Some(wgpu::SurfaceError::Timeout);
+        draw(&mut painter, texture.id(), false);
+    }
+    assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.count, 0);
+    assert!(painter.surfaces[&ViewportId::ROOT].timeouts.retry_at.unwrap() > web_time::Instant::now());
+    draw(&mut painter, texture.id(), false);
+    assert!(painter.surfaces[&ViewportId::ROOT].timeouts.retry_at.is_none());
+    state.device.poll(wgpu::Maintain::Wait);
     let baseline = buffer_count();
     assert!(baseline > 0, "回归测试需要启用 DX12 缓冲计数");
 
@@ -114,7 +139,23 @@ pub fn verify_dx12_surface_recovery() {
     }
     assert!(state.renderer.read().texture(&retired_id).is_none());
 
+    // 768 × 512 需要 1.5 MiB。只跳过读回，不能退出、交付坏帧或丢掉纹理更新。
+    let resize = |painter: &mut Painter, w: u32, h: u32| {
+        painter.on_window_resized(ViewportId::ROOT, w.try_into().unwrap(), h.try_into().unwrap());
+    };
+    resize(&mut painter, 768, 512);
     draw(&mut painter, texture.id(), true);
+    state.device.poll(wgpu::Maintain::Wait);
+    assert!(painter.capture_rx.try_recv().is_err(), "缓冲分配失败时不应交付截图");
+    assert!(painter.capture_retry_at.is_some(), "分配失败后应限制重试频率");
+    resize(&mut painter, 64, 64);
+    painter.capture_retry_at = Some(web_time::Instant::now() + std::time::Duration::from_secs(60));
+    draw(&mut painter, texture.id(), true);
+    state.device.poll(wgpu::Maintain::Wait);
+    assert!(painter.capture_rx.try_recv().is_err(), "等待重试期间不应继续申请读回缓冲");
+    painter.capture_retry_at = Some(web_time::Instant::now());
+    draw(&mut painter, texture.id(), true);
+    assert!(painter.capture_retry_at.is_none());
     state.device.poll(wgpu::Maintain::Wait);
     let mut events = Vec::new();
     painter.handle_screenshots(&mut events);

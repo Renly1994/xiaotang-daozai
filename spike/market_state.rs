@@ -34,7 +34,18 @@ pub(super) struct MarketJob {
     id: String,
     update: bool,
     cancelled: bool,
-    result: JoinHandle<(Option<String>, std::result::Result<Record, String>)>,
+    result: JoinHandle<(Option<String>, std::result::Result<PreparedMarketRecord, String>)>,
+}
+
+struct PreparedMarketRecord {
+    record: Record,
+    file_review_hash: Option<String>,
+}
+
+pub(super) struct PendingFileUpdate {
+    id: String,
+    record: Record,
+    sha256: String,
 }
 
 #[derive(Clone)]
@@ -354,6 +365,14 @@ impl LocalPlugins {
         self.market_view_catalog(if official { MarketView::Online } else { MarketView::Local })
     }
 
+    pub(crate) fn release_market_images(&mut self) {
+        self.official_market.images.clear();
+        // 保留在途任务的单线程限流，窗口关掉后不再把返回的图片放回内存。
+        if let Some((key, _)) = &mut self.official_market.image_job {
+            key.clear();
+        }
+    }
+
     pub(super) fn official_cover(
         &mut self,
         catalog: &Arc<market::Catalog>,
@@ -443,7 +462,7 @@ impl LocalPlugins {
     }
 
     pub(super) fn market_busy(&self) -> bool {
-        self.market_job.is_some()
+        self.market_job.is_some() || self.market_file_update.is_some()
     }
 
     pub(super) fn market_job_id(&self) -> Option<&str> {
@@ -451,13 +470,44 @@ impl LocalPlugins {
     }
 
     pub(super) fn market_pending(&self) -> bool {
-        self.market_busy() || self.official_market.busy() || self.market_metrics.busy()
+        self.market_job.is_some() || self.official_market.busy() || self.market_metrics.busy()
     }
 
     pub(super) fn cancel_market(&mut self, id: &str) {
         if let Some(job) = self.market_job.as_mut().filter(|job| job.id == id) {
             job.cancelled = true;
         }
+        if self.market_file_update.as_ref().is_some_and(|pending| pending.id == id) {
+            self.market_file_update = None;
+            self.notice = crate::tr!("插件状态已变化，请重新操作", "The plugin changed. Try again.").into();
+        }
+    }
+
+    pub(super) fn market_file_update(&self) -> Option<(&str, &str)> {
+        let manifest = &self.market_file_update.as_ref()?.record.package.as_ref()?.manifest;
+        Some((&manifest.name, &manifest.version))
+    }
+
+    pub(super) fn resolve_market_file_update(&mut self, accept: bool) {
+        let Some(mut pending) = self.market_file_update.take() else { return };
+        if !accept {
+            self.notice = crate::tr!("已取消更新，原版本和数据未变更。", "Update cancelled. The installed version and data are unchanged.").into();
+            return;
+        }
+        let version = &pending.record.package.as_ref().unwrap().manifest.version;
+        let still_offered = self.market_catalog(pending.record.official_market).is_some_and(|catalog| {
+            catalog.path == pending.record.origin && catalog.entries.iter().any(|entry| {
+                entry.id == pending.id && &entry.version == version
+                    && entry.sha256 == pending.sha256 && !entry.revokes(version)
+            })
+        });
+        if !still_offered {
+            self.notice = crate::tr!("集市中的更新已变化，请重新检查。", "The market update changed. Check again.").into();
+            return;
+        }
+        // Approval to install a package is not a grant to read any file.
+        pending.record.source_grant = None;
+        self.finish_market_record(&pending.id, true, Ok(pending.record), true);
     }
 
     pub(super) fn market_action(&mut self, official: bool, id: &str) -> Result<()> {
@@ -484,7 +534,7 @@ impl LocalPlugins {
         let record = if let Some(record) = self.records.get(id) {
             record.clone()
         } else {
-            if self.path(id).exists() && !self.invalid.contains(id) {
+            if self.unreadable_record(id) {
                 return Err(fail("已有无法读取的插件记录"));
             }
             Record {
@@ -500,6 +550,9 @@ impl LocalPlugins {
                 source_grant: None,
                 device_use_granted: false,
                 codex_tasks_granted: false,
+                selection_shortcut: None,
+                quota_accounts: BTreeSet::new(),
+                launch_apps: BTreeMap::new(),
                 source_refresh_seconds: None,
                 market_revoked: false,
                 status_page_disabled: false,
@@ -520,7 +573,15 @@ impl LocalPlugins {
                 let version = catalog.is_official().then_some(entry.version);
                 let mut record = record;
                 record.presentation = entry.presentation.filter(|_| official);
-                let result = prepare_record(record, package, &catalog.path).map_err(market_prepare_error);
+                let adds_file_permission = record.package.as_ref().is_some_and(|old| {
+                    adds_only_file_permission(&old.manifest, &package.manifest)
+                });
+                let result = prepare_record_with_file_review(record, package, &catalog.path, adds_file_permission)
+                    .map(|record| PreparedMarketRecord {
+                        record,
+                        file_review_hash: adds_file_permission.then_some(entry.sha256),
+                    })
+                    .map_err(market_prepare_error);
                 (version, result)
             }),
         });
@@ -557,40 +618,66 @@ impl LocalPlugins {
             self.notice = "插件状态已变化，请重新操作".into();
             return;
         }
+        match result {
+            Ok(PreparedMarketRecord { record, file_review_hash: Some(sha256) }) => {
+                self.market_file_update = Some(PendingFileUpdate { id: job.id, record, sha256 });
+            }
+            other => self.finish_market_record(
+                &job.id,
+                job.update,
+                other.map(|prepared| prepared.record),
+                false,
+            ),
+        }
+    }
+
+    fn finish_market_record(
+        &mut self,
+        id: &str,
+        update: bool,
+        result: std::result::Result<Record, String>,
+        new_file_permission: bool,
+    ) {
         let result = result.and_then(|mut record| {
             let version = &record.package.as_ref().unwrap().manifest.version;
             if self.market_catalog(record.official_market).is_some_and(|catalog| {
                 catalog.path == record.origin && catalog.entries.iter().any(|entry| {
-                    entry.id == job.id && entry.revokes(version)
+                    entry.id == id && entry.revokes(version)
                 })
             }) {
                 return Err("此插件版本已撤回".into());
             }
             // 撤回后更新时，等待用户重新启用材质。
             #[cfg(feature = "sdk-material")]
-            if self.selected_material.as_deref() == Some(job.id.as_str())
-                && self.records.get(&job.id).is_some_and(|current| current.market_revoked)
+            if self.selected_material.as_deref() == Some(id)
+                && self.records.get(id).is_some_and(|current| current.market_revoked)
             {
                 self.activate_material(None, false).map_err(|error| error.to_string())?;
             }
             record.market_revoked = false;
             // 校验期间，旧插件可能完成一次后台刷新，保留该次已保存的数据。
-            if let Some(current) = self.records.get(&job.id) {
+            if let Some(current) = self.records.get(id) {
                 record.storage = current.storage.clone();
                 record.notice_history = current.notice_history.clone();
                 record.enabled = current.enabled;
-                record.source_grant = current.source_grant().cloned();
+                if !new_file_permission {
+                    record.source_grant = current.source_grant().cloned();
+                }
                 record.source_refresh_seconds = current.source_refresh_seconds;
             }
-            self.put_source_update(&job.id, record).map_err(|error| error.to_string())?;
-            self.invalid.remove(&job.id);
-            self.forget_view(&job.id);
+            if new_file_permission {
+                // No old grant or source timer may carry into this new permission.
+                record.source_refresh_seconds = None;
+            }
+            self.put_source_update(id, record).map_err(|error| error.to_string())?;
+            self.invalid.remove(id);
+            self.forget_view(id);
             Ok(())
         });
         self.notice = match result {
-            Ok(()) if job.update => "已更新，设置和数据已保留".into(),
+            Ok(()) if update => "已更新，设置和数据已保留".into(),
             Ok(()) => "已安装。启用后开始运行".into(),
-            Err(error) if job.update => format!("更新失败，原版本仍可用。{error}"),
+            Err(error) if update => format!("更新失败，原版本仍可用。{error}"),
             Err(error) => format!("安装失败。{error}"),
         };
     }
@@ -666,11 +753,7 @@ impl OfficialMarket {
             .is_some_and(|(_, job)| job.is_finished())
         {
             let (key, job) = self.image_job.take().unwrap();
-            if self
-                .catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.has_image(&key))
-            {
+            if !key.is_empty() && self.catalog.as_ref().is_some_and(|catalog| catalog.has_image(&key)) {
                 self.images.insert(key, job.join().unwrap_or(None));
             }
         }
@@ -766,6 +849,46 @@ fn input_status_component_upgrade_keeps_settings_and_enables_the_default_pin() -
 
 #[cfg(test)]
 #[test]
+fn closing_settings_releases_market_images_even_if_a_load_finishes_late() -> Result<()> {
+    let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = eframe::egui::Context::default();
+    let mut app = crate::app::App::new(&ctx, crate::app::Options { fetch_lyrics: false, pet_idle: 1e9 });
+    let dir = std::env::temp_dir().join(format!("daozai-market-close-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/payday/plugin.json");
+    market::pack(&sample, &dir.join("sample.zip"))?;
+    market::submit(&dir.join("sample.zip"), &dir.join("catalog.json"))?;
+    let catalog = market::Catalog::open(&dir.join("catalog.json"))?;
+    let key = catalog.entries[0].sha256.clone();
+    fs::remove_dir_all(dir)?;
+
+    let image = OfficialImage {
+        png: CoverPng::decode(include_bytes!("examples/canvas-demo/cover.png").to_vec())?,
+        is_material: false,
+    };
+    app.window_layout().open();
+    let market = &mut app.plugins.official_market;
+    market.catalog = Some(Arc::new(catalog));
+    market.images.insert("avatar-test.png".into(), Some(image.clone()));
+    let (send, receive) = std::sync::mpsc::channel();
+    market.image_job = Some((key, std::thread::spawn(move || receive.recv().ok())));
+    let _ = ctx.run(Default::default(), |ctx| app.settings_ui(ctx, false));
+    let market = &mut app.plugins.official_market;
+    let retained = market.images.len();
+    send.send(image).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while market.image_job.is_some() {
+        assert!(Instant::now() < deadline);
+        market.poll();
+        std::thread::yield_now();
+    }
+    assert_eq!((retained, market.images.len()), (0, 0));
+    assert!(market.catalog.is_some());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn market_disk_images_reuse_verified_png_and_retry_invalid_cache() -> Result<()> {
     let dir = std::env::temp_dir().join(format!(
         "daozai-market-image-{}-{}",
@@ -818,7 +941,7 @@ fn legacy_preview_update_checks_current_revocations_and_saves_stable_origin() ->
         let candidate = prepare_record(old.clone(), Package::read(&sample)?, &stable)?;
         host.market_job = Some(MarketJob {
             id: ID.into(), update: true, cancelled: false,
-            result: std::thread::spawn(move || (None, Ok(candidate))),
+            result: std::thread::spawn(move || (None, Ok(PreparedMarketRecord { record: candidate, file_review_hash: None }))),
         });
         let mut latest = catalog.clone();
         if revoked { latest.entries[0].revoked.insert("1.0.0".into()); }
@@ -870,7 +993,24 @@ fn market_install_explains_real_script_timeout_without_masking_other_errors() {
     assert_eq!(market_prepare_error(fail("插件 ZIP 格式无效")), "插件 ZIP 格式无效");
 }
 
-fn prepare_record(mut record: Record, package: Package, origin: &Path) -> Result<Record> {
+#[cfg(test)]
+fn prepare_record(record: Record, package: Package, origin: &Path) -> Result<Record> {
+    prepare_record_with_file_review(record, package, origin, false)
+}
+
+fn adds_only_file_permission(old: &Manifest, new: &Manifest) -> bool {
+    !old.permissions.contains_key(SOURCE_PERMISSION)
+        && new.source_kind() == Some(SourceKind::File)
+        && new.permissions.len() == old.permissions.len() + 1
+        && old.permissions.iter().all(|(key, value)| new.permissions.get(key) == Some(value))
+}
+
+fn prepare_record_with_file_review(
+    mut record: Record,
+    package: Package,
+    origin: &Path,
+    awaiting_file_review: bool,
+) -> Result<Record> {
     let manifest = &package.manifest;
     if let Some(old) = &record.package {
         let old = &old.manifest;
@@ -882,7 +1022,8 @@ fn prepare_record(mut record: Record, package: Package, origin: &Path) -> Result
             && old.version == "1.0.0" && old.owner == "status" && manifest.is_pinned_component();
         if old.runtime != manifest.runtime
             || (old.owner != manifest.owner && !lunar_relocation && !input_relocation)
-            || old.permissions != manifest.permissions
+            || (old.permissions != manifest.permissions
+                && !(awaiting_file_review && adds_only_file_permission(old, manifest)))
             || old.data_version != manifest.data_version
             || old
                 .capabilities
@@ -919,6 +1060,9 @@ fn prepare_record(mut record: Record, package: Package, origin: &Path) -> Result
     record.values = values;
     record.device_use_granted &= package.manifest.declares_device_use();
     record.codex_tasks_granted &= package.manifest.has_capability("codex.tasks");
+    record.selection_shortcut = None;
+    if !package.manifest.has_capability("quota.read") { record.quota_accounts.clear(); }
+    record.launch_apps.clear();
     record.package = Some(package);
     record.origin = origin.to_path_buf();
     Ok(record)

@@ -16,7 +16,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_SESSION_DISCONNECTED,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -25,6 +28,9 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{
     RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
 };
+
+mod duplication;
+use duplication::Duplication;
 
 use super::log;
 
@@ -66,6 +72,15 @@ impl ScreenRect {
         })
     }
 
+    fn clipped_to(self, monitor: Self) -> Option<Self> {
+        Self::from_edges(
+            self.x.max(monitor.x),
+            self.y.max(monitor.y),
+            (self.x + self.width).min(monitor.x + monitor.width),
+            (self.y + self.height).min(monitor.y + monitor.height),
+        )
+    }
+
     fn row_bytes(self) -> usize {
         self.width as usize * 4
     }
@@ -86,7 +101,7 @@ impl Geometry {
         body: Rect,
         capture: Rect,
         ppp: f32,
-    ) -> Result<Option<(Self, Rect)>, String> {
+    ) -> Result<Option<(Self, Rect, ScreenRect)>, String> {
         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
         let mut client = RECT::default();
@@ -103,19 +118,23 @@ impl Geometry {
         let Some(monitor) = Monitor::for_rect(body_geometry.screen) else {
             return Err("无法定位岛体所在显示器".into());
         };
-        let bounds = monitor.bounds;
+        let Some(canvas) = ScreenRect::from_edges(
+            at.x + client.left, at.y + client.top, at.x + client.right, at.y + client.bottom,
+        ).and_then(|rect| rect.clipped_to(monitor.bounds)) else {
+            return Ok(None);
+        };
         let clip = Rect::from_min_max(
             eframe::egui::pos2(
-                (bounds.x - at.x).max(client.left) as f32 / ppp,
-                (bounds.y - at.y).max(client.top) as f32 / ppp,
+                (canvas.x - at.x) as f32 / ppp,
+                (canvas.y - at.y) as f32 / ppp,
             ),
             eframe::egui::pos2(
-                (bounds.x + bounds.width - at.x).min(client.right) as f32 / ppp,
-                (bounds.y + bounds.height - at.y).min(client.bottom) as f32 / ppp,
+                (canvas.x + canvas.width - at.x) as f32 / ppp,
+                (canvas.y + canvas.height - at.y) as f32 / ppp,
             ),
         );
         let clipped = capture.intersect(clip);
-        Ok(Self::from_rects(body, clipped, origin, ppp).map(|geometry| (geometry, clipped)))
+        Ok(Self::from_rects(body, clipped, origin, ppp).map(|geometry| (geometry, clipped, canvas)))
     }
 
     /// `capture` 是已裁剪到窗口和当前显示器交集的外扩矩形，`origin` 是客户区的屏幕物理坐标。
@@ -177,7 +196,8 @@ pub struct CleanPlate {
 /// 主岛专用抓屏会话。创建时无副作用，在主岛线程首次调用 `capture` 时打开。
 #[derive(Default)]
 pub struct Backdrop {
-    source: Option<Wgc>,
+    source: Option<Source>,
+    wgc_monitor: Option<Monitor>,
     topology: Option<Vec<(isize, ScreenRect)>>,
     next_topology_check: Option<Instant>,
     settle_until: Option<Instant>,
@@ -191,6 +211,11 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    pub(super) fn reset_session(&mut self) {
+        // 锁屏和窗口重建时丢弃所有像素及抓屏资源，保留成功采样记录供恢复时重试。
+        *self = Self { revision: self.revision, ..Self::default() };
+    }
+
     pub(super) fn retry_at(&self) -> Option<Instant> {
         self.retry_at
     }
@@ -202,11 +227,10 @@ impl Backdrop {
     }
 
     /// 原生窗口确认截图排除后，返回与当前几何对齐的底片。
-    /// 暂缺底片时返回空值，运行时按重试时间重新采样；原生捕获错误交由宿主处理。
-    pub(super) fn capture(&mut self, geometry: Geometry) -> Result<Option<&CleanPlate>, &str> {
+    /// 已经正常采样过的会话在切换桌面后重试，首次初始化失败仍交由宿主提示。
+    pub(super) fn capture(&mut self, geometry: Geometry, canvas: ScreenRect) -> Result<Option<&CleanPlate>, &str> {
         if self.failed.is_none() {
-            if let Err(error) = self.capture_frame(geometry) {
-                log(&format!("抓屏失败，退回基础皮肤：{error}"));
+            if let Err(error) = self.capture_frame(geometry, canvas) {
                 self.fail(error);
             }
         }
@@ -217,12 +241,21 @@ impl Backdrop {
     }
 
     fn fail(&mut self, error: String) {
-        self.source = None;
-        self.plate = None;
-        self.failed = Some(error);
+        if self.revision == 0 && self.retry_delay.is_zero() {
+            log(&format!("抓屏失败，退回基础皮肤：{error}"));
+            self.source = None;
+            self.plate = None;
+            self.failed = Some(error);
+        } else {
+            if self.retry_delay.is_zero() {
+                log(&format!("桌面采样中断，暂用基础皮肤并重试：{error}"));
+            }
+            self.wgc_monitor = None;
+            self.retry(Instant::now());
+        }
     }
 
-    fn capture_frame(&mut self, geometry: Geometry) -> Result<(), String> {
+    fn capture_frame(&mut self, geometry: Geometry, canvas: ScreenRect) -> Result<(), String> {
         if self
             .plate
             .as_ref()
@@ -249,6 +282,7 @@ impl Backdrop {
             {
                 self.source = None;
                 self.plate = None;
+                self.wgc_monitor = None;
                 self.settle_until = Some(now + Duration::from_millis(1000));
                 log("显示器拓扑变化，等待桌面稳定后重建抓屏会话");
             }
@@ -273,27 +307,75 @@ impl Backdrop {
         if self
             .source
             .as_ref()
-            .is_some_and(|source| source.monitor != monitor)
+            .is_some_and(|source| source.monitor() != monitor)
         {
             self.source = None;
             self.plate = None;
         }
         if self.source.is_none() {
-            self.source = Some(Wgc::new(monitor).map_err(|err| format!("启动 WGC：{err}"))?);
+            if self.wgc_monitor != Some(monitor) {
+                match Duplication::new(monitor) {
+                    Ok(source) => {
+                        log(&format!("DXGI 底片已启动：{:?}", monitor.bounds));
+                        self.source = Some(Source::Dxgi(source));
+                    }
+                    Err(error) if self.wait_for_dxgi(error.code(), now) => return Ok(()),
+                    Err(error) => log(&format!("DXGI 底片不可用，改用 WGC：{error}")),
+                }
+            }
+            if self.source.is_none() {
+                let source = Wgc::new(monitor).map_err(|err| format!("启动材质底片：{err}"))?;
+                self.wgc_monitor = Some(monitor);
+                self.source = Some(Source::Wgc(source));
+            }
             self.waiting_since = None;
             self.saw_rejected_frame = false;
         }
         let source = self.source.as_mut().unwrap();
-        let raw = source
-            .read(rect, &source_box, self.plate.is_none())
-            .map_err(|err| format!("读取 WGC 帧：{err}"))?;
+        let raw = match source.read(rect, &source_box, self.plate.is_none(), canvas) {
+            Ok(raw) => raw,
+            Err(error) if matches!(source, Source::Dxgi(_)) => {
+                self.source = None;
+                self.plate = None;
+                self.waiting_since = None;
+                self.saw_rejected_frame = false;
+                if error.code() == DXGI_ERROR_ACCESS_LOST {
+                    // 调分辨率或切换显示器后，重新取得当前输出。
+                    self.settle_until = Some(now + Duration::from_millis(500));
+                    log("DXGI 底片失效，等待桌面稳定后重建");
+                } else {
+                    log(&format!("DXGI 底片不可用，改用 WGC：{error}"));
+                    self.wgc_monitor = Some(monitor);
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(format!("读取 WGC 帧：{error}")),
+        };
         self.apply_sample(geometry, now, raw);
         Ok(())
+    }
+
+    fn wait_for_dxgi(&mut self, code: windows::core::HRESULT, now: Instant) -> bool {
+        // 切屏或录屏程序短暂占用时先重试两次，避免一次失败就长期切到带系统边框的 WGC。
+        if self.retry_delay >= Duration::from_secs(1)
+            || !matches!(code, DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_NOT_FOUND
+                | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE | DXGI_ERROR_SESSION_DISCONNECTED)
+        {
+            return false;
+        }
+        self.retry(now);
+        true
     }
 
     fn apply_sample(&mut self, geometry: Geometry, now: Instant, raw: Option<Vec<u8>>) {
         let rect = geometry.screen;
         if let Some(raw) = raw {
+            // 桌面其他位置变化也会送来帧。裁剪区未变时沿用原纹理，恢复和重新定位仍走完整检查。
+            if self.waiting_since.is_none() && self.retry_delay.is_zero()
+                && self.plate.as_ref().is_some_and(|plate| plate.geometry == geometry && plate.bgra == raw)
+            {
+                return;
+            }
             let island = geometry.island_bounds();
             let (inner, outer) = split_luma(&raw, rect, island);
             // 排除属性生效前可能有黑岛残留，均匀的深色桌面仍然可以作为底片。
@@ -311,7 +393,7 @@ impl Backdrop {
                 self.waiting_since = None;
                 self.saw_rejected_frame = false;
                 if !self.retry_delay.is_zero() {
-                    log("WGC 已恢复干净底片，继续绘制材质");
+                    log("已恢复干净底片，继续绘制材质");
                     self.retry_delay = Duration::ZERO;
                     self.retry_at = None;
                 }
@@ -339,16 +421,24 @@ impl Backdrop {
                 } else {
                     "未收到可用的桌面首帧"
                 };
-                log(&format!("WGC 等待超时（{cause}），暂用基础皮肤并重试"));
+                log(&format!("底片等待超时（{cause}），暂用基础皮肤并重试"));
             }
-            self.source = None;
-            self.plate = None;
-            self.waiting_since = None;
-            self.saw_rejected_frame = false;
-            self.retry_delay = (self.retry_delay * 2)
-                .clamp(Duration::from_millis(500), Duration::from_secs(8));
-            self.retry_at = Some(now + self.retry_delay);
+            if let Some(Source::Dxgi(source)) = &self.source {
+                self.wgc_monitor = Some(source.monitor);
+                log("DXGI 未能提供可用底片，改用 WGC");
+            }
+            self.retry(now);
         }
+    }
+
+    fn retry(&mut self, now: Instant) {
+        self.source = None;
+        self.plate = None;
+        self.waiting_since = None;
+        self.saw_rejected_frame = false;
+        self.retry_delay = (self.retry_delay * 2)
+            .clamp(Duration::from_millis(500), Duration::from_secs(8));
+        self.retry_at = Some(now + self.retry_delay);
     }
 }
 
@@ -426,6 +516,33 @@ impl Apartment {
 impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe { RoUninitialize() };
+    }
+}
+
+enum Source {
+    Dxgi(Duplication),
+    Wgc(Wgc),
+}
+
+impl Source {
+    fn monitor(&self) -> Monitor {
+        match self {
+            Self::Dxgi(source) => source.monitor,
+            Self::Wgc(source) => source.monitor,
+        }
+    }
+
+    fn read(
+        &mut self,
+        rect: ScreenRect,
+        src_box: &D3D11_BOX,
+        recrop: bool,
+        canvas: ScreenRect,
+    ) -> windows::core::Result<Option<Vec<u8>>> {
+        match self {
+            Self::Dxgi(source) => source.read(rect, canvas, recrop),
+            Self::Wgc(source) => source.read(rect, src_box, recrop),
+        }
     }
 }
 
@@ -527,40 +644,44 @@ impl Wgc {
         if size.Width != self.monitor.bounds.width || size.Height != self.monitor.bounds.height {
             return Ok(None);
         }
-        let size = (rect.width, rect.height);
-        if self
-            .staging
-            .as_ref()
-            .map_or(true, |(current, _)| *current != size)
-        {
-            // 保留最近一帧的全屏源，尺寸变化时仍从源重新裁剪，不沿用旧尺寸的纹理。
-            self.staging = Some((size, new_staging(&self.device, size)?));
-        }
-        let (_, staging) = self.staging.as_ref().unwrap();
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        let mut pixels = vec![0; rect.row_bytes() * rect.height as usize];
-        unsafe {
-            self.context
-                .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, Some(src_box));
-            self.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let pitch = mapped.RowPitch as usize;
-            let valid = !mapped.pData.is_null() && pitch >= rect.row_bytes();
-            if valid {
-                for (row, dest) in pixels.chunks_exact_mut(rect.row_bytes()).enumerate() {
-                    let from = (mapped.pData as *const u8).add(row * pitch);
-                    dest.copy_from_slice(std::slice::from_raw_parts(from, rect.row_bytes()));
-                }
-            }
-            self.context.Unmap(staging, 0);
-            if !valid {
-                return Err(Error::from(E_FAIL));
+        read_texture(&self.device, &self.context, &mut self.staging, &texture, rect, src_box).map(Some)
+    }
+}
+
+fn read_texture(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    staging: &mut Option<((i32, i32), ID3D11Texture2D)>,
+    texture: &ID3D11Texture2D,
+    rect: ScreenRect,
+    src_box: &D3D11_BOX,
+) -> windows::core::Result<Vec<u8>> {
+    let size = (rect.width, rect.height);
+    if staging.as_ref().is_none_or(|(current, _)| *current != size) {
+        *staging = Some((size, new_staging(device, size)?));
+    }
+    let (_, staging) = staging.as_ref().unwrap();
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    let mut pixels = vec![0; rect.row_bytes() * rect.height as usize];
+    unsafe {
+        context.CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0, Some(src_box));
+        context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let pitch = mapped.RowPitch as usize;
+        let valid = !mapped.pData.is_null() && pitch >= rect.row_bytes();
+        if valid {
+            for (row, dest) in pixels.chunks_exact_mut(rect.row_bytes()).enumerate() {
+                let from = (mapped.pData as *const u8).add(row * pitch);
+                dest.copy_from_slice(std::slice::from_raw_parts(from, rect.row_bytes()));
             }
         }
-        Ok(Some(pixels))
+        context.Unmap(staging, 0);
+        if !valid {
+            return Err(Error::from(E_FAIL));
+        }
     }
+    Ok(pixels)
 }
 
 impl Drop for Wgc {
@@ -769,6 +890,41 @@ mod tests {
     }
 
     #[test]
+    fn identical_desktop_samples_reuse_the_uploaded_plate_and_detect_one_changed_pixel() {
+        let mut backdrop = Backdrop::default();
+        let g = geometry();
+        let mut pixels = plate(g).bgra;
+        let start = Instant::now();
+        backdrop.apply_sample(g, start, Some(pixels.clone()));
+        let first = backdrop.current(g).unwrap().revision;
+        for tick in 1..=60 {
+            backdrop.apply_sample(g, start + Duration::from_millis(tick * 16), Some(pixels.clone()));
+        }
+        assert_eq!(backdrop.current(g).unwrap().revision, first);
+        let edge = pixels.len() - 4;
+        pixels[edge] += 1;
+        backdrop.apply_sample(g, start + Duration::from_secs(1), Some(pixels));
+        assert_ne!(backdrop.current(g).unwrap().revision, first);
+        assert_eq!(backdrop.current(g).unwrap().bgra[edge], 78);
+    }
+
+    #[test]
+    fn repeated_pixels_do_not_skip_recovery_or_geometry_changes() {
+        let mut backdrop = Backdrop::default();
+        let mut g = geometry();
+        let start = Instant::now();
+        let pixels = plate(g).bgra;
+        backdrop.apply_sample(g, start, Some(pixels.clone()));
+        backdrop.waiting_since = Some(start);
+        backdrop.saw_rejected_frame = true;
+        backdrop.apply_sample(g, start + Duration::from_secs(3), Some(pixels.clone()));
+        assert!(backdrop.waiting_since.is_none() && !backdrop.saw_rejected_frame);
+        g.body[2] -= 3.0;
+        backdrop.apply_sample(g, start + Duration::from_secs(4), Some(pixels));
+        assert_eq!(backdrop.current(g).unwrap().geometry, g);
+    }
+
+    #[test]
     fn resizing_invalidates_previous_plate_while_waiting_for_pixels() {
         let mut geometry = geometry();
         let mut backdrop = Backdrop {
@@ -779,9 +935,27 @@ mod tests {
         backdrop.settle_until = backdrop.next_topology_check;
         geometry.screen.width += 1;
         assert!(backdrop
-            .capture(geometry)
+            .capture(geometry, geometry.screen)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn transient_dxgi_startup_retries_are_bounded_and_reset_after_a_good_frame() {
+        let mut backdrop = Backdrop::default();
+        let now = Instant::now();
+        assert!(!backdrop.wait_for_dxgi(windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED, now));
+        assert_eq!(backdrop.retry_at(), None);
+        assert!(backdrop.wait_for_dxgi(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, now));
+        let second = now + Duration::from_millis(500);
+        assert_eq!(backdrop.retry_at(), Some(second));
+        assert!(backdrop.wait_for_dxgi(DXGI_ERROR_ACCESS_LOST, second));
+        let third = second + Duration::from_secs(1);
+        assert_eq!(backdrop.retry_at(), Some(third));
+        assert!(!backdrop.wait_for_dxgi(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, third));
+        backdrop.apply_sample(geometry(), third, Some(plate(geometry()).bgra));
+        assert!(backdrop.wait_for_dxgi(DXGI_ERROR_NOT_FOUND, third));
+        assert_eq!(backdrop.retry_at(), Some(third + Duration::from_millis(500)));
     }
 
     #[test]
@@ -832,6 +1006,39 @@ mod tests {
     }
 
     #[test]
+    fn desktop_switch_retries_after_a_working_capture_and_keeps_the_material() {
+        let geometry = geometry();
+        let mut backdrop = Backdrop::default();
+        backdrop.apply_sample(geometry, Instant::now(), Some(plate(geometry).bgra));
+        for delay in [500, 1000, 2000, 4000, 8000, 8000] {
+            backdrop.fail("安全桌面暂不可用".into());
+            assert!(backdrop.failed.is_none());
+            assert!(backdrop.current(geometry).is_none());
+            assert_eq!(backdrop.retry_delay, Duration::from_millis(delay));
+        }
+        let retry = backdrop.retry_at().unwrap();
+        backdrop.apply_sample(geometry, retry, Some(plate(geometry).bgra));
+        assert!(backdrop.current(geometry).is_some());
+        assert!(backdrop.retry_at().is_none());
+        assert_eq!(backdrop.retry_delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_temporary_failure_after_unlock_retries_without_retaining_old_pixels() {
+        let geometry = geometry();
+        let mut backdrop = Backdrop::default();
+        backdrop.apply_sample(geometry, Instant::now(), Some(plate(geometry).bgra));
+        backdrop.reset_session();
+        assert!(backdrop.current(geometry).is_none());
+        backdrop.fail("恢复显示器时临时不可用".into());
+        let retry = backdrop.retry_at().expect("已正常显示的材质应自动恢复");
+        assert!(backdrop.failed.is_none());
+        backdrop.apply_sample(geometry, retry, Some(plate(geometry).bgra));
+        assert!(backdrop.current(geometry).is_some());
+        assert_eq!(backdrop.retry_at(), None);
+    }
+
+    #[test]
     fn failed_capture_discards_plate_and_stays_disabled() {
         let geometry = geometry();
         let mut backdrop = Backdrop {
@@ -842,7 +1049,7 @@ mod tests {
         assert!(backdrop.plate.is_none());
         assert!(backdrop.source.is_none());
         assert!(matches!(
-            backdrop.capture(geometry),
+            backdrop.capture(geometry, geometry.screen),
             Err("测试抓屏失败")
         ));
     }

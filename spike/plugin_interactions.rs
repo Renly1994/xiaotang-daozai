@@ -5,12 +5,28 @@ use crate::{
     paint::Card,
     plugin_canvas::{live::Hit, Kind, Node},
     plugin_canvas_ui::{LiveOptions, LiveResult},
-    plugin_status::valid_text,
+    plugin_status::{validate_text, StatusState},
     plugin_status_ui::{self, ClickTarget, Interaction, InteractionResponse},
 };
 use eframe::egui;
 use std::collections::{BTreeSet, VecDeque};
 use url::{Host, Url};
+
+const MAX_QUEUED_STATUS_ACTIONS: usize = 12;
+
+// 表单仍以普通对象的方式传给脚本。只记录本次读取的字段，用来区分保存与无关操作。
+pub(super) const ACTION_WITH_FORM_READS: &str = r#"(() => {
+    const read = new Set();
+    const own = Object.prototype.hasOwnProperty;
+    __input.action.form = new Proxy(__input.action.form, {
+        get(form, key, receiver) {
+            if (own.call(form, key)) read.add(key);
+            return Reflect.get(form, key, receiver);
+        }
+    });
+    const output = JSON.stringify(action(__input));
+    return JSON.stringify([output, Array.from(read)]);
+})()"#;
 
 // This surface is constrained by the painted island (including bottom/side placement),
 // never by the transparent native viewport.
@@ -53,6 +69,8 @@ pub(super) enum EventName {
     DeviceUse,
     #[serde(rename = "keyboard.key")]
     KeyboardKey,
+    #[serde(rename = "selection.triggered")]
+    SelectionTriggered,
 }
 
 #[derive(Clone, Serialize)]
@@ -101,9 +119,20 @@ pub(super) enum Call {
     Interaction { id: String, form: Values, outcome: InteractionOutcome, entry: Option<PinnedEntry> },
     Event(FocusFinished),
     HostEvent(EventName, Value),
+    #[cfg(windows)]
+    WriteResult { id: String, result: Value },
+    #[cfg(windows)]
+    Selection { started: std::time::Instant, text: String },
 }
 
 impl Call {
+    pub(super) fn action(&self) -> Option<(&str, &Values)> {
+        match self {
+            Self::Action { id, form, .. } | Self::Interaction { id, form, .. } => Some((id, form)),
+            _ => None,
+        }
+    }
+
     pub(super) fn pinned_entry<'a>(&'a self, current: Option<&'a PinnedEntry>) -> Option<&'a PinnedEntry> {
         match self {
             Self::Action { entry, .. } | Self::Interaction { entry, .. } => entry.as_ref(),
@@ -114,6 +143,11 @@ impl Call {
     #[cfg(windows)]
     pub(super) fn can_request_host_launch(&self) -> bool {
         matches!(self, Self::Action { .. })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn write_action_id(&self) -> Option<&str> {
+        match self { Self::Action { id, .. } => Some(id), _ => None }
     }
 
     pub(super) fn host_event_id(&self, name: EventName) -> Option<&str> {
@@ -134,6 +168,11 @@ impl Call {
                 input["action"] = json!({ "id": id, "form": form, "interaction": outcome });
                 "JSON.stringify(action(__input))"
             }
+            #[cfg(windows)]
+            Self::WriteResult { id, result } => {
+                input["action"] = json!({ "id": id, "form": {}, "lastWrite": result });
+                "JSON.stringify(action(__input))"
+            }
             Self::Event(event) => {
                 input["event"] = json!(event);
                 "JSON.stringify(event(__input))"
@@ -141,6 +180,13 @@ impl Call {
             Self::HostEvent(name, mut event) => {
                 event["name"] = json!(name);
                 input["event"] = event;
+                "JSON.stringify(event(__input))"
+            }
+            #[cfg(windows)]
+            Self::Selection { text, .. } => {
+                input["event"] = json!({
+                    "name": EventName::SelectionTriggered, "at": chrono::Utc::now().timestamp(), "text": text,
+                });
                 "JSON.stringify(event(__input))"
             }
         }
@@ -155,16 +201,31 @@ pub(super) struct ScriptNotice {
     body: Option<String>,
     #[serde(default, rename = "codexThreadId")]
     codex_thread_id: Option<String>,
+    icon: Option<String>,
+    #[serde(default, rename = "openPage")]
+    open_page: bool,
 }
 
 impl ScriptNotice {
-    pub(super) fn valid(&self) -> bool {
-        valid_text(&self.id, 128)
-            && self.codex_thread_id.as_deref().is_none_or(super::super::codex_tasks::valid_thread)
-            && valid_text(&self.title, 40)
-            && self.body.as_deref().is_none_or(|body| {
-                body.chars().count() <= 120 && body.chars().all(|ch| ch == '\n' || !ch.is_control())
-            })
+    pub(super) fn validate(&mut self, logs: &mut Vec<String>) -> Result<()> {
+        validate_text("notice.id", &self.id, 128)?;
+        validate_text("notice.title", &self.title, 40)?;
+        if self.codex_thread_id.as_deref().is_some_and(|id| !super::super::codex_tasks::valid_thread(id)) {
+            return Err(fail("notice.codexThreadId 须使用有效的 Codex 会话标识"));
+        }
+        if self.icon.as_deref().is_some_and(|icon| crate::plugin_setting_catalog::icon_path(icon).is_none()) {
+            return Err(fail("notice.icon 须使用内置画布图标名称"));
+        }
+        if let Some(body) = &mut self.body {
+            if body.chars().any(|ch| ch != '\n' && ch.is_control()) {
+                return Err(fail("notice.body 只允许换行和普通文本"));
+            }
+            if let Some((end, _)) = body.char_indices().nth(120) {
+                logs.push(format!("notice.body 共 {} 字，已截取前 120 字", body.chars().count()));
+                body.truncate(end);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -199,6 +260,7 @@ pub(super) enum InteractionOutcome {
     Confirm { button: String },
     Cancel,
     Timeout,
+    Reorder { from: String, to: String },
 }
 
 struct PluginPrompt {
@@ -219,12 +281,19 @@ struct BrowserLinkRequest {
     created: std::time::Instant,
 }
 
+pub(super) struct FormDraft {
+    revision: u64,
+    values: Values,
+}
+
 #[derive(Default)]
 pub(super) struct InteractionState {
     browser_link: Option<BrowserLinkRequest>,
     prompt: Option<PluginPrompt>,
     pub(super) revision: u64,
-    pub(super) forms: BTreeMap<String, Values>,
+    pub(super) forms: BTreeMap<String, FormDraft>,
+    pub(super) action_repaint: Option<egui::Context>,
+    pub(super) action_changed: bool,
     pub(super) notices: BTreeMap<String, ScriptNotice>,
     calls: BTreeMap<String, VecDeque<Call>>,
     pinned_entry: Option<(String, PinnedEntry)>,
@@ -236,6 +305,44 @@ pub(super) struct InteractionState {
 impl InteractionState {
     pub(super) fn entry_for(&self, id: &str) -> Option<&PinnedEntry> {
         self.pinned_entry.as_ref().filter(|(owner, _)| owner == id).map(|(_, entry)| entry)
+    }
+
+    pub(super) fn update_form(
+        &mut self,
+        id: &str,
+        previous: Option<&PluginStatus>,
+        status: Option<&PluginStatus>,
+        background: bool,
+        submitted: Option<(&Values, &BTreeSet<String>)>,
+    ) {
+        let Some(status) = status.filter(|status| (background || submitted.is_some()) && !status.fields.is_empty()) else {
+            self.forms.remove(id);
+            return;
+        };
+        if let Some(draft) = self.forms.get_mut(id) {
+            let before = draft.values.len();
+            draft.values.retain(|key, value| {
+                let Some(field) = status.fields.iter().find(|field| field.key == *key && field.accepts(value)) else {
+                    return false;
+                };
+                let Some((sent, reads)) = submitted else { return true; };
+                let Some(old) = previous.and_then(|status| status.fields.iter().find(|field| field.key == *key)) else {
+                    return false;
+                };
+                if old.label != field.label || old.multiline != field.multiline {
+                    return false;
+                }
+                if sent.get(key).is_some_and(|submitted| submitted != value) {
+                    return true;
+                }
+                let failed=matches!(status.state, StatusState::Error | StatusState::Offline);
+                (failed || !reads.contains(key))
+                    && old.value.as_deref().unwrap_or_default() == field.value.as_deref().unwrap_or_default()
+            });
+            if before != 0 && draft.values.is_empty() {
+                self.forms.remove(id);
+            }
+        }
     }
 
     fn refresh_view(&mut self, id: &str) {
@@ -259,6 +366,29 @@ impl InteractionState {
 
     pub(super) fn has_call(&self, id: &str) -> bool {
         self.calls.contains_key(id)
+    }
+
+    fn can_queue_status_action(&self, id: &str) -> bool {
+        self.calls.get(id).is_none_or(|queue| queue.len() < MAX_QUEUED_STATUS_ACTIONS)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn queue_selection(&mut self, id: String, started: std::time::Instant, text: String) {
+        let queue = self.calls.entry(id).or_default();
+        queue.retain(|call| !matches!(call, Call::Selection { .. }));
+        queue.push_back(Call::Selection { started, text });
+    }
+
+    #[cfg(windows)]
+    pub(super) fn discard_selections(&mut self, active: Option<&str>) {
+        self.calls.retain(|id, queue| {
+            queue.retain(|call| match call {
+                Call::Selection { started, .. } => active == Some(id.as_str())
+                    && started.elapsed() < super::plugin_selection::MAX_AGE,
+                _ => true,
+            });
+            !queue.is_empty()
+        });
     }
 
     pub(super) fn pop_call(&mut self, id: &str) -> Call {
@@ -413,9 +543,10 @@ impl Record {
             "quota" => quota_on,
             "pages" => package.manifest.is_pinned_component()
                 && (self.source_kind().is_none() || self.source_grant().is_some()),
+            "wireless" => self.source_grant().is_some(),
             "status" => {
                 !self.status_page_disabled
-                    && (self.source_kind().is_none() || self.source_grant().is_some())
+                    && (!package.manifest.requires_ready_source() || self.source_grant().is_some())
             }
             _ => false,
         }
@@ -457,6 +588,9 @@ impl LocalPlugins {
         let Some((index, button)) = status.actions.iter().enumerate().find(|(_, button)| button.id == action && button.label == label)
             else { return Unavailable };
         let result = if button.copy.is_some() { Copied } else if button.open.is_some() { Opened } else { Queued };
+        if result == Queued && !self.action_available(id) {
+            return Unavailable;
+        }
         if !self.submit_action(ctx, id, *revision, ClickTarget::Button(index)) {
             return Unavailable;
         }
@@ -465,6 +599,14 @@ impl LocalPlugins {
             self.interactions.pinned_actions.insert(id.to_owned());
         }
         result
+    }
+
+    pub(crate) fn take_action_update(&mut self) -> bool {
+        std::mem::take(&mut self.interactions.action_changed)
+    }
+
+    pub(crate) fn has_queued_status_action(&self) -> bool {
+        self.interactions.calls.values().any(|queue| queue.iter().any(|call| call.action().is_some()))
     }
 
     pub(crate) fn take_pinned_action_result(&mut self) -> Option<bool> {
@@ -504,6 +646,9 @@ impl LocalPlugins {
     }
 
     pub(super) fn queue_host_event(&mut self, id: &str, name: EventName, event: Value) -> bool {
+        if name == EventName::SelectionTriggered {
+            return false;
+        }
         if !self.records.get(id).is_some_and(|record| record.enabled && record.subscribes_to(name)) {
             return false;
         }
@@ -580,7 +725,7 @@ impl LocalPlugins {
             .filter(|(status, _)| status.fields.iter().any(|field| field.multiline))
             .map(|(status, form)| {
                 let mut status = status.clone();
-                apply_multiline_draft(&mut status, form);
+                apply_multiline_draft(&mut status, &form.values);
                 status
             });
         let status = draft.as_ref().or(status);
@@ -619,12 +764,38 @@ impl LocalPlugins {
         let Some((_, status, health)) = self.status_page(id) else {
             return InteractionResponse::default();
         };
-        let layout = self.status_layout(id);
         let record = &self.records[id];
+        let Some(status) = status else {
+            let hint = match (health, record.source_kind()) {
+                (StatusHealth::Offline, Some(SourceKind::File)) =>
+                    Some(crate::tr!("检查文件路径和 UTF-8 文本格式", "Check the file path and UTF-8 encoding")),
+                (StatusHealth::Offline, Some(SourceKind::Loopback)) =>
+                    Some(crate::tr!("检查本机采集程序和授权地址", "Check the local service and address")),
+                (StatusHealth::Unconfigured, Some(SourceKind::Loopback)) =>
+                    Some(crate::tr!("启动采集程序，在插件设置中授权地址", "Start the local service and allow its URL")),
+                (StatusHealth::Unconfigured, _) =>
+                    Some(crate::tr!("可在插件设置中授权读取", "Grant read access in plugin settings")),
+                #[cfg(windows)]
+                (StatusHealth::Offline, Some(SourceKind::Https)) =>
+                    Some(crate::tr!("在插件设置中检查网络授权与错误", "Check network access in plugin settings")),
+                _ => None,
+            };
+            plugin_status_ui::draw_unavailable(c, health, hint);
+            return InteractionResponse::default();
+        };
+        let layout = self.status_layout(id);
         let package = record.package.as_ref().unwrap();
         let logs = &self.devtools.logs;
         let revision = self.status.get(id).and_then(|state| state.as_ref().ok()).map_or(0, |state| state.0);
-        let enabled = self.action_available(id);
+        let exclusive = self.action_available(id);
+        let editable = !self.source_settings_refreshing(id);
+        let enabled = editable && self.interactions.can_queue_status_action(id);
+        let pending: Vec<&str> = self.jobs.get(id)
+            .and_then(|job| job.action.as_ref().map(|(action, _)| action.as_str()))
+            .into_iter()
+            .chain(self.interactions.calls.get(id).into_iter().flatten()
+                .filter_map(|call| call.action().map(|(action, _)| action)))
+            .collect();
         let pet_sheets = self.appearance_pet();
         let mut live = LiveResult::default();
         let mut paint_canvas = |card: &Card<'_>, canvas: &Arc<Canvas>, area, theme| {
@@ -633,11 +804,15 @@ impl LocalPlugins {
                 now: chrono::Utc::now(),
                 interaction_interval,
                 revision,
-                allow_action: enabled,
+                allow_action: exclusive && !block_actions,
                 interactive: card.live,
                 pinned_elapsed: None,
             };
             live = crate::plugin_canvas_ui::draw_live_with_pet(card, id, canvas, area, theme, options, pet_sheets.clone(), |name, pixels, fit| {
+                #[cfg(windows)]
+                if let Some(key) = crate::plugin_canvas::app_image_key(name) {
+                    return record.launch_apps.get(key)?.texture(ctx, key);
+                }
                 package.canvas_images.get(name)?.texture(ctx, name, pixels, fit)
             });
             if live.timed_out && !record.from_market {
@@ -652,24 +827,14 @@ impl LocalPlugins {
                 }
             }
         };
-        let (mut response, action) = if let Some(controls) = status.filter(|status| {
-            health == crate::plugin_status::StatusHealth::Ready && status.has_interactions()
-        }) {
-            let mut status = controls.clone();
+        let (mut response, action) = if status.has_interactions() {
+            let mut status = status.clone();
             let layout = layout.cloned();
-            let form = self
-                .interactions
-                .forms
-                .entry(id.to_owned())
-                .or_insert_with(|| {
-                    status
-                        .fields
-                        .iter()
-                        .map(|field| (field.key.clone(), field.value.clone().unwrap_or_default()))
-                        .collect()
-                });
-            apply_multiline_draft(&mut status, form);
-            let mut interaction = Interaction::new(id, revision, form, enabled);
+            let draft = self.interactions.forms.entry(id.to_owned())
+                .or_insert_with(|| FormDraft { revision, values: Values::new() });
+            apply_multiline_draft(&mut status, &draft.values);
+            let mut interaction = Interaction::new(id, revision, draft.revision, &mut draft.values, enabled, editable);
+            interaction.set_pending_actions(&pending, exclusive);
             plugin_status_ui::draw_interactive_status_page(
                 c, id, &status, layout.as_ref(), backdrop, hide_sensitive, &mut interaction,
                 Some(&mut paint_canvas),
@@ -677,11 +842,12 @@ impl LocalPlugins {
             interaction.finish()
         } else {
             plugin_status_ui::draw_status_page(
-                c, id, status, health, layout, backdrop, hide_sensitive, Some(&mut paint_canvas),
+                c, id, status, layout, backdrop, hide_sensitive, Some(&mut paint_canvas),
             );
             (InteractionResponse::default(), None)
         };
         response.canvas_animating = live.animating;
+        response.canvas_dragging = live.dragging;
         response.canvas_scroll = live.scroll_area;
         response.canvas_repaint = live.repaint_after;
         if c.live && !block_actions {
@@ -689,6 +855,16 @@ impl LocalPlugins {
             if let Some(action) = action.or_else(|| live.hit.map(ClickTarget::Canvas)) {
                 self.submit_action(ctx, id, revision, action);
                 response.gained_focus |= self.island_prompt_pending();
+            } else if let Some(order) = live.reorder.filter(|_| self.action_available(id)) {
+                let entry = self.interactions.entry_for(id).cloned();
+                self.interactions.action_repaint = Some(ctx.clone());
+                self.interactions.calls.entry(id.to_owned()).or_default().push_back(Call::Interaction {
+                    id: "reorder".into(),
+                    form: Values::new(),
+                    outcome: InteractionOutcome::Reorder { from: order.from, to: order.to },
+                    entry,
+                });
+                ctx.request_repaint();
             }
         }
         response
@@ -727,6 +903,7 @@ impl LocalPlugins {
         let entry = self.interactions.entry_for(&prompt.plugin_id).cloned();
         self.interactions.calls.entry(prompt.plugin_id).or_default()
             .push_back(Call::Interaction { id: prompt.action, form: prompt.form, outcome, entry });
+        if let Some(ctx) = &self.interactions.action_repaint { ctx.request_repaint(); }
     }
 
     fn draw_plugin_prompt(&mut self, card: &Card, id: &str, block_actions: bool) {
@@ -838,7 +1015,7 @@ impl LocalPlugins {
         self.jobs.get(id).is_some_and(|job| job.settings_refresh)
     }
 
-    fn submit_action(
+    pub(super) fn submit_action(
         &mut self,
         ctx: &eframe::egui::Context,
         id: &str,
@@ -861,6 +1038,7 @@ impl LocalPlugins {
             ClickTarget::Button(index) => status.actions.get(*index).and_then(|button| button.interaction.clone()),
             _ => None,
         };
+        let queueable = card.is_none() && matches!(&target, ClickTarget::Button(_) | ClickTarget::Item(_));
         let (action, open, copy) = match target {
             ClickTarget::Button(index) => {
                 let Some(button) = status.actions.get(index) else {
@@ -887,6 +1065,7 @@ impl LocalPlugins {
                     Hit::Action(action) => (Some(action.as_str()), None, None),
                     Hit::Open(url) => (None, Some(url.as_str()), None),
                     Hit::Copy(text) => (None, None, Some(text.as_str())),
+                    Hit::Reorder { .. } => return false,
                 }
             }
         };
@@ -909,11 +1088,20 @@ impl LocalPlugins {
             ctx.copy_text(text.to_owned());
             return true;
         }
-        let Some(action) = action.filter(|_| self.action_available(id)) else {
+        let Some(action) = action else { return false; };
+        if queueable {
+            if !self.interactions.can_queue_status_action(id)
+                || self.jobs.get(id).and_then(|job| job.action.as_ref()).is_some_and(|(id, _)| id == action)
+                || self.interactions.calls.get(id).into_iter().flatten()
+                    .any(|call| call.action().is_some_and(|(id, _)| id == action))
+            {
+                return false;
+            }
+        } else if !self.action_available(id) {
             return false;
-        };
+        }
         let action = action.to_owned();
-        let values = self.interactions.forms.get(id);
+        let values = self.interactions.forms.get(id).map(|draft| &draft.values);
         let form = status
             .fields
             .iter()
@@ -926,6 +1114,7 @@ impl LocalPlugins {
                 (field.key.clone(), value)
             })
             .collect();
+        self.interactions.action_repaint = Some(ctx.clone());
         if let Some(card) = card {
             self.interactions.prompt = Some(PluginPrompt { plugin_id: id.to_owned(), revision,
                 action, form, card, opened_at_ui_time: ctx.input(|input| input.time), created: std::time::Instant::now() });
@@ -933,6 +1122,7 @@ impl LocalPlugins {
         } else {
             let entry = self.interactions.entry_for(id).cloned();
             self.interactions.calls.entry(id.to_owned()).or_default().push_back(Call::Action { id: action, form, entry });
+            ctx.request_repaint();
         }
         true
     }
@@ -984,6 +1174,8 @@ impl LocalPlugins {
                     session: None,
                     markdown: notice.body.unwrap_or_default(),
                     title: Some(notice.title),
+                    icon: notice.icon.as_deref().and_then(crate::plugin_setting_catalog::icon_path),
+                    open_page: notice.open_page,
                     action_label: None,
                     interaction: None,
                 }))

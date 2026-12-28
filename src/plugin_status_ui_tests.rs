@@ -412,7 +412,7 @@ fn plugin_page_order_drag_persists_across_restart_and_visibility() {
     h.app.settings_tab = crate::extras::SETTINGS_TAB_PAGES;
     h.app.open_settings();
 
-    let size = egui::vec2(690.0, 1500.0);
+    let size = egui::vec2(690.0, 1700.0);
     for _ in 0..2 {
         render_settings(&mut h, size, vec![]);
     }
@@ -884,6 +884,7 @@ fn plugin_status_pages_render_from_authorized_data_and_keep_the_native_carousel(
     h.app.show_status_page(printer);
     h.hover(cursor, 0.65);
     assert!(has_text(&h, "数据源失联"));
+    assert!(has_text(&h, "检查文件路径和 UTF-8 文本格式"));
     assert!(!has_text(&h, "220 °C"));
 
     h.app

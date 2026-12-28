@@ -29,7 +29,33 @@ pub fn take_surface_failures() -> ([usize; 5], usize) {
     )
 }
 
+/// 每个窗口独立统计连续超时，成功取帧或遇到其他错误后重新计数。
+#[derive(Default)]
+pub struct SurfaceTimeouts {
+    count: u8,
+    retry_at: Option<web_time::Instant>,
+}
+
+impl SurfaceTimeouts {
+    /// 单次阻塞仍跳帧，持续阻塞时才重建交换链。
+    pub fn recover(&mut self, timeout: bool) -> bool {
+        if !timeout {
+            *self = Self::default();
+            return false;
+        }
+        self.count += 1;
+        if self.count < 3 { return false; }
+        self.count = 0;
+        // 快速超时期间仍允许窗口处理消息，限制交换链重配频率。
+        let now = web_time::Instant::now();
+        if self.retry_at.is_some_and(|retry| now < retry) { return false; }
+        self.retry_at = Some(now + std::time::Duration::from_secs(2));
+        true
+    }
+}
+
 struct SurfaceState {
+    timeouts: SurfaceTimeouts,
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
@@ -206,6 +232,7 @@ pub struct Painter {
     dithering: bool,
     depth_format: Option<wgpu::TextureFormat>,
     screen_capture_state: Option<CaptureState>,
+    capture_retry_at: Option<web_time::Instant>,
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
@@ -254,6 +281,7 @@ impl Painter {
             dithering,
             depth_format,
             screen_capture_state: None,
+            capture_retry_at: None,
 
             instance,
             render_state: None,
@@ -441,6 +469,7 @@ impl Painter {
             ViewportId::ROOT,
             SurfaceState {
                 surface,
+                timeouts: SurfaceTimeouts::default(),
                 width: size.width.max(1),
                 height: size.height.max(1),
                 alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
@@ -488,6 +517,7 @@ impl Painter {
             viewport_id,
             SurfaceState {
                 surface,
+                timeouts: SurfaceTimeouts::default(),
                 width: size.width,
                 height: size.height,
                 alpha_mode,
@@ -631,6 +661,24 @@ impl Painter {
         }
     }
 
+    /// 只应用纹理增量，不绘制。用于最小化的窗口：纹理由所有窗口共用，不能跳过。
+    pub fn update_textures(&mut self, textures_delta: &epaint::textures::TexturesDelta) {
+        let Some(render_state) = self.render_state.as_mut() else {
+            return;
+        };
+        let mut renderer = render_state.renderer.write();
+        for (id, image_delta) in &textures_delta.set {
+            renderer.update_texture(&render_state.device, &render_state.queue, *id, image_delta);
+        }
+        if !textures_delta.set.is_empty() {
+            // 提交已排队的上传，避免缓冲积压。
+            render_state.queue.submit([]);
+        }
+        for id in &textures_delta.free {
+            renderer.free_texture(id);
+        }
+    }
+
     /// Returns two things:
     ///
     /// The approximate number of seconds spent on vsync-waiting (if any),
@@ -674,13 +722,14 @@ impl Painter {
 
         // 在途读回已达上限时本帧不截图，丢弃这次请求，由调用方下一帧重新请求。
         let capture = !capture_data.is_empty()
+            && self.capture_retry_at.is_none_or(|at| web_time::Instant::now() >= at)
             && self.screen_capture_state.as_ref().is_none_or(CaptureState::can_capture);
         let mut vsync_sec = 0.0;
 
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
         };
-        let Some(surface_state) = self.surfaces.get(&viewport_id) else {
+        let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
 
@@ -738,6 +787,7 @@ impl Painter {
                 renderer.free_texture(id);
             }
         };
+        let stalled = surface_state.timeouts.recover(matches!(output_frame, Err(wgpu::SurfaceError::Timeout)));
         let output_frame = match output_frame {
             Ok(frame) => frame,
             Err(err) => {
@@ -770,7 +820,7 @@ impl Painter {
                 #[cfg(all(windows, feature = "direct-composition"))]
                 if surface_state.dcomp.is_some() {
                     self.direct_composition_error = match err {
-                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                        _ if stalled || matches!(err, wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             Self::configure_surface(surface_state, render_state, &self.configuration)
                                 .err()
                         }
@@ -779,7 +829,7 @@ impl Painter {
                     return vsync_sec;
                 }
 
-                if matches!(
+                if stalled || matches!(
                     (*self.configuration.on_surface_error)(err),
                     SurfaceErrorAction::RecreateSurface
                 ) {
@@ -858,12 +908,21 @@ impl Painter {
 
             if capture {
                 if let Some(capture_state) = &mut self.screen_capture_state {
-                    capture_buffer = Some(capture_state.copy_textures_with_region(
+                    capture_buffer = capture_state.copy_textures_with_region(
                         &render_state.device,
                         &output_frame,
                         &mut encoder,
                         readback_region,
-                    ));
+                    );
+                    // 避免按刷新率重复申请。补回 egui 预扣的一帧，防止空闲重绘早于重试时间。
+                    self.capture_retry_at = capture_buffer.is_none().then(|| {
+                        use std::time::Duration;
+                        let delay = Duration::from_millis(250);
+                        let retry_at = web_time::Instant::now() + delay;
+                        let predicted = self.context.input_for(viewport_id, |i| Duration::from_secs_f32(i.predicted_dt));
+                        self.context.request_repaint_after_for(delay + predicted, viewport_id);
+                        retry_at
+                    });
                 }
             }
         }

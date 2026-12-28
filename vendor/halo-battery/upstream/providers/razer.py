@@ -409,7 +409,6 @@ class RazerProvider(Provider):
             if not name:
                 name = (ifaces[0].get("product_string") or f"Razer {pid:04x}").strip()
             key = f"razer:{pid:04x}:{serial}"
-            kind = "keyboard" if pid in KEYBOARD_INTERFACE else ""
             diag_from = len(self._diag)
             self._diag.append(f"[Razer] {name} pid={pid:04x}, interfaces: {len(ifaces)}")
             if pid == blackshark2020.CABLE_PID:
@@ -446,6 +445,15 @@ class RazerProvider(Provider):
             # Headset names affect presentation, not permission to send PA writes.
             is_headset = (pid in blackshark.PA_PIDS or "blackshark" in name.lower()
                           or "barracuda" in name.lower())
+            if is_headset:
+                kind = "headset"
+            elif pid in KEYBOARD_INTERFACE or pid in (0x025A, 0x025C, 0x027B):
+                kind = "keyboard"
+            elif pid in KNOWN and pid not in (0x00A4, 0x00B3):
+                kind = "mouse"
+            else:
+                kind = ""
+            ui_params = {}
             if pid == blackshark2020.PID:
                 # Deliberately no generic/PA fallback: the 0528 hardware rejects
                 # their reads/writes. A missing fresh feature reply means no reading.
@@ -453,7 +461,7 @@ class RazerProvider(Provider):
             elif pid in blackshark_v3.PIDS:
                 # Deliberately no generic/PA fallback either: the V3 answers neither, and
                 # sustained traffic on this dongle resets the headset's radio link.
-                st = self._poll_v3(ifaces)
+                st = self._poll_v3(ifaces, ui_params)
             elif pid in blackshark.PA_PIDS:
                 # 2023 headset: its own protocol first
                 st = self._poll_pa((pid, serial), ifaces)
@@ -488,7 +496,10 @@ class RazerProvider(Provider):
                 # disappears from the tray, and no Razer headset is on hand to test a
                 # sleeping one, so they keep exactly the behaviour they had before.
                 last = self._last.get(key)
-                if not is_headset and last and time.time() - last[2] < ASLEEP_KEEP:
+                if kind and pid in KNOWN:
+                    out.append(DeviceStatus(key, name, source=self.name, kind=kind,
+                                            charging_known=False, ui_params={"daozai_identity_confirmed": True}))
+                elif not is_headset and last and time.time() - last[2] < ASLEEP_KEEP:
                     out.append(DeviceStatus(key, name, last[0], last[1], False, "razer", kind=kind))
                 continue
             elif self._failing.pop(key, None) is not None:
@@ -497,6 +508,8 @@ class RazerProvider(Provider):
             if status == STATUS_OK:
                 if level is not None:
                     self._last[key] = (level, bool(charging), time.time())
+                    if pid == 0x00B3:
+                        kind = "mouse"
                 approx = ""
                 if pid == blackshark2020.PID and level is None:
                     approx = "battery level unknown"
@@ -505,7 +518,7 @@ class RazerProvider(Provider):
                 if pid == blackshark2020.PID and charging is None:
                     approx = (approx or f"{level}%") + ", charging state unknown"
                 out.append(DeviceStatus(key, name, level, bool(charging), True, "razer",
-                                        approx=approx, kind=kind))
+                                        approx=approx, kind=kind, ui_params=ui_params))
         return out
 
     def _poll_group(self, gkey, ifaces, pref_tid):
@@ -601,7 +614,7 @@ class RazerProvider(Provider):
                 offline = (STATUS_TIMEOUT, None, None)
         return offline
 
-    def _poll_v3(self, ifaces):
+    def _poll_v3(self, ifaces, ui_params):
         """BlackShark V3: the collection stays open between polls, see blackshark_v3.py."""
         d = next((d for d in ifaces if blackshark_v3.is_candidate(d)), None)
         if d is None:
@@ -624,6 +637,8 @@ class RazerProvider(Provider):
             return None
         if level is None:
             return STATUS_TIMEOUT, None, None
+        # 充电状态推送不刷新电量百分比的采样时间。
+        ui_params["daozai_observed"] = session.observed
         return STATUS_OK, level, charging
 
     def _poll_pa(self, gkey, ifaces):

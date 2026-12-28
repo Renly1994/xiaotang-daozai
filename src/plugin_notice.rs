@@ -48,6 +48,9 @@ pub(crate) struct Completion {
     pub codex_thread_id: Option<String>,
     pub markdown: String,
     pub title: Option<String>,
+    pub icon: Option<&'static str>,
+    /// 仅由宿主生成的脚本提醒允许跳转到来源状态页。
+    pub open_page: bool,
     pub action_label: Option<String>,
     pub interaction: Option<Interaction>,
 }
@@ -148,10 +151,12 @@ impl CardInput {
             name,
             id: self.id,
             title: Some(self.title),
+            icon: None,
             markdown: self.markdown.unwrap_or_default(),
             session: self.session,
             codex_thread_id: None,
             action_label: self.action_label,
+            open_page: false,
             interaction: None,
         })
     }
@@ -392,7 +397,9 @@ impl State {
                     codex_thread_id: None,
                     markdown: markdown.unwrap_or_default(),
                     title: None,
+                    icon: None,
                     action_label: None,
+                    open_page: false,
                     interaction: None,
                 };
                 if let Err(error) = self.queue_notice(card, now) {

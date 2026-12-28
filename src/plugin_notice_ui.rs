@@ -215,9 +215,7 @@ impl App {
         }
         if self.plugin_notice_detail_open() && (env.screen_locked || env.fullscreen_hidden
             || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
-            self.plugin_notice_ui.detail = None;
-            self.plugin_notice_ui.answers.clear();
-            self.plugin_notice_ui.submitted = false;
+            self.close_plugin_notice_detail();
         }
     }
 
@@ -230,6 +228,12 @@ impl App {
                 detail.codex_thread_id = None;
             }
         }
+    }
+
+    pub(crate) fn close_plugin_notice_detail(&mut self) {
+        self.plugin_notice_ui.detail = None;
+        self.plugin_notice_ui.answers.clear();
+        self.plugin_notice_ui.submitted = false;
     }
 
     fn show_plugin_notice_detail(&mut self, source: &str, id: &str) {
@@ -265,7 +269,7 @@ impl App {
             .filter(|thread| thread.as_str() == session).cloned()
     }
 
-    pub(crate) fn draw_plugin_notice_banner(&mut self, c: &Card, alert: &Alert, source: &str, id: &str, cmds: &mut Vec<Cmd>) {
+    pub(crate) fn draw_plugin_notice_banner(&mut self, c: &Card, alert: &Alert, source: &str, id: &str, cmds: &mut Vec<Cmd>, _env: &Env) {
         let Some(notice) = self.plugin_notice_ui.find(source, id) else { return; };
         source_icon(c, 22.0, 22.0, notice);
         c.centered_text(42.0, 14.0, &c.fit(&alert.title, 11.0, W::Semibold, 84.0), 11.0, W::Semibold, theme::WHITE, H::Left);
@@ -277,12 +281,27 @@ impl App {
         c.centered_text(42.0, 30.0, &c.fit(caption, 10.5, W::Regular, caption_width), 10.5, W::Regular, theme::GRAY, H::Left);
         let open_label = if codex { crate::tr!("查看详情", "Details") } else { action_label(notice, false) };
         let open = session && button(c, 204.0, 10.0, 64.0, open_label, ("notice-banner-open", source, id));
-        let details_label = if notice.title.is_some() { crate::tr!("查看详情", "Details") } else { crate::tr!("查看回复", "View reply") };
+        #[cfg(feature="sdk-js")]
+        let page = source.strip_prefix("sdk:").filter(|plugin| {
+            preview && notice.open_page && !session && !crate::plugin_status_ui::plugin_actions_blocked(_env)
+                && self.plugins.status_pages().any(|(active,_)|active==*plugin)
+                && !self.plugins.is_pinned_component(plugin)
+        });
+        #[cfg(not(feature="sdk-js"))]
+        let page:Option<&str> = None;
+        let details_label = if page.is_some() { crate::tr!("打开插件", "Open plugin") }
+            else if notice.title.is_some() { crate::tr!("查看详情", "Details") } else { crate::tr!("查看回复", "View reply") };
         let details = preview && button(c, if session { 132.0 } else { 204.0 }, 10.0, 66.0, details_label, ("notice-banner-body", source, id));
         let close = button(c, 274.0, 10.0, 47.0, crate::tr!("关闭", "Close"), ("notice-banner-close", source, id));
         if close {
             self.notice = None;
         } else if details {
+            #[cfg(feature="sdk-js")]
+            if let Some(plugin) = page {
+                self.mark_plugin_notice_read(source,id);
+                self.show_status_page(plugin);
+                return;
+            }
             self.show_plugin_notice_detail(source, id);
         } else if open {
             self.open_plugin_notice(source, id, cmds);
@@ -484,6 +503,7 @@ fn hide_content(notice: &mut Completion) {
         title.clear();
     }
     notice.markdown.clear();
+    notice.open_page = false;
     notice.action_label = None;
     notice.interaction = None;
 }
@@ -520,6 +540,11 @@ fn source_icon(c: &Card, x: f32, y: f32, notice: &Completion) {
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
             return;
         }
+    }
+    #[cfg(feature = "sdk-js")]
+    if let Some(commands) = notice.icon.and_then(|path| crate::plugin_canvas::parse_path(path, 256).ok()) {
+        crate::plugin_canvas_ui::draw_navigation_icon(&c.painter, c.rect(x - 7.0, y - 7.0, 14.0, 14.0), &commands, theme::WHITE);
+        return;
     }
     let letter = notice.name.chars().find(|ch| ch.is_alphanumeric()).unwrap_or('·');
     c.centered_text(x, y, &letter.to_string(), 10.5, W::Bold, theme::WHITE, H::Center);
@@ -570,7 +595,9 @@ mod tests {
             codex_thread_id: None,
             markdown: "# 私有回复".into(),
             title: None,
+            icon: None,
             action_label: None,
+            open_page: false,
             interaction: None,
         }
     }
@@ -632,7 +659,7 @@ mod tests {
             ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, 70.0))), events, ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let c = Card::new(ui, egui::Pos2::ZERO, ui.clip_rect());
-                    app.draw_plugin_notice_banner(&c, &alert, source, "codex-banner", &mut cmds);
+                    app.draw_plugin_notice_banner(&c, &alert, source, "codex-banner", &mut cmds, &Env::default());
                 });
             })
         };

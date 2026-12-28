@@ -8,7 +8,7 @@ impl Drop for DpiContext{fn drop(&mut self){if !self.0.0.is_null(){unsafe{SetThr
 
 fn seconds(text:&str)->Option<f64>{
     let parts=text.trim().split(':').map(str::parse::<u32>).collect::<Result<Vec<_>,_>>().ok()?;
-    match parts.as_slice(){[m,s] if *s<60=>Some((m*60+s)as f64),[h,m,s] if *m<60&&*s<60=>Some((h*3600+m*60+s)as f64),_=>None}
+    match parts.as_slice(){[m,s] if *s<60=>Some((u64::from(*m)*60+u64::from(*s))as f64),[h,m,s] if *m<60&&*s<60=>Some((u64::from(*h)*3600+u64::from(*m)*60+u64::from(*s))as f64),_=>None}
 }
 
 fn point(rect:RECT,position:f64,duration:f64,inset:f64)->Option<POINT>{
@@ -33,11 +33,12 @@ unsafe fn window(source:&str)->Option<HWND>{
         let search=&mut *(param.0 as *mut Search<'_>);
         let mut name=[0u16;80];let n=if search.apple{GetWindowTextW(hwnd,&mut name)}else{GetClassNameW(hwnd,&mut name)};
         let name=String::from_utf16_lossy(&name[..n.max(0)as usize]);
-        if name==(if search.apple{"Apple Music"}else{"TXGuiFoundation"}) && IsWindowVisible(hwnd).as_bool() && GetWindow(hwnd,GW_OWNER).is_err() && GetWindowTextLengthW(hwnd)>0 && matches_player(hwnd,search.source){search.found=Some(hwnd);return BOOL(0);}
+        let player_window=name==(if search.apple{"Apple Music"}else{"TXGuiFoundation"});
+        if player_window && IsWindowVisible(hwnd).as_bool() && GetWindow(hwnd,GW_OWNER).is_err() && GetWindowTextLengthW(hwnd)>0 && matches_player(hwnd,search.source){search.found=Some(hwnd);return BOOL(0);}
         BOOL(1)
     }
     let apple=super::apple_music::is_source(source);
-    let mut search=Search{source:if apple{"AppleMusic.exe"}else{source},apple,found:None};let _=EnumWindows(Some(visit),LPARAM(&mut search as *mut _ as isize));search.found
+    let mut search=Search{source,apple,found:None};let _=EnumWindows(Some(visit),LPARAM(&mut search as *mut _ as isize));search.found
 }
 
 unsafe fn qq_bar(ui:&IUIAutomation,root:&IUIAutomationElement,duration:f64)->Option<IUIAutomationElement>{
@@ -76,11 +77,16 @@ fn apple_value(range:&IUIAutomationRangeValuePattern,duration:f64)->Option<(f64,
             && value.is_finite() && (min..=max).contains(&value)).then_some((value,max))
     }
 }
+// 酷狗 20.1.61 遍历无障碍控件可能卡死播放器，只允许已适配的窗口使用 UI Automation。
+fn automation_target(source:&str)->Option<&'static str>{
+    if super::apple_music::is_source(source){Some("AppleMusic.exe")}
+    else if super::is_qqmusic(source){Some("QQMusic.exe")}
+    else{None}
+}
+
 pub(super) fn seek(source:&str,position:f64,duration:f64)->bool{
+    let Some(source)=automation_target(source) else{return false;};
     let apple=super::apple_music::is_source(source);
-    if !apple && !super::is_qqmusic(source){return false;}
-    // 窗口按进程映像名核对：新版的会话身份名（Tencent.QQMusic）不是文件名，统一换成 QQMusic.exe。
-    let source=if apple {source} else {"QQMusic.exe"};
     unsafe { (||->Option<()> {
         let _dpi=DpiContext(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
         let hwnd=window(source)?;
@@ -112,6 +118,11 @@ pub(super) fn seek(source:&str,position:f64,duration:f64)->bool{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn kugou_never_uses_window_automation(){
+        for source in ["kugou","KuGou.exe","KUGOU.EXE"]{assert_eq!(automation_target(source),None);}
+        assert_eq!(automation_target("Tencent.QQMusic"),Some("QQMusic.exe"));
+        assert_eq!(automation_target("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"),Some("AppleMusic.exe"));
+    }
     #[test] fn progress_coordinates_follow_control_bounds_and_reject_invalid_input(){
         for left in [-31000,100,2300]{let r=RECT{left,top:500,right:left+260,bottom:524};
             assert_eq!(point(r,0.0,200.0,5.0).unwrap().x,left+5);

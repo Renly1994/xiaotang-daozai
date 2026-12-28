@@ -4,7 +4,7 @@ from collections import deque
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from worker import Engine, Gateway, Receiver, ScopedProvider
 
@@ -62,6 +62,129 @@ def metadata(vid, pid, page, usage, path="control", interface=1):
 
 
 class MouseReceiversTests(unittest.TestCase):
+    def test_bloody_pairs_each_receiver_and_waits_for_its_battery_event(self):
+        roots = [Receiver(0x1956, pid, f"USB\\VID_1956&PID_{pid:04X}\\{i}")
+                 for i, pid in enumerate((0x3031, 0x3079, 0x3031, 0x3032))]
+        devices = {}
+        for root, level in zip(roots, (90, 0, 100, 42)):
+            event = FakeDevice(0, 8, [bytes.fromhex("06 55 BB 66 CC 77 DD 88"),
+                                      bytes.fromhex("06 87 06 56 20 00 00 00"),
+                                      bytes((6, 0x56, level)) + bytes(5)])
+            cmd = FakeDevice(65, 65, [])
+            cmd.caps["feature"] = 9
+            def send(data, event=event, cmd=cmd):
+                self.assertTrue(event.reads)
+                self.assertEqual(data, bytes.fromhex("00 80 FF 00 00 00 00 00 80"))
+                event.writes.append(data)
+                return 9
+            cmd.send_feature_report = send
+            devices[root.identity] = event, cmd
+        windows = SimpleNamespace(
+            paths_by_receiver=lambda roots: {r.identity: (r.identity+"e", r.identity+"c") for r in roots},
+            parent_for=lambda path: path[:-1],
+            metadata=lambda path, r: metadata(r.vid, r.pid, 0xFF01 if path.endswith("e") else 0xFF02, 1, path),
+        )
+        queue = iter(d for pair in devices.values() for d in pair)
+        gate = Gateway(SimpleNamespace(invoke=lambda action, _: action(), device=lambda: next(queue)), windows)
+        hid = ModuleType("hid")
+        gate.install(hid)
+        gate.update(roots)
+        with patch.object(mouse_receivers, "hid", hid):
+            statuses = ScopedProvider(mouse_receivers.BloodyR72Provider, gate).poll()
+        self.assertEqual([s.level for s in statuses], [90, 0, 100])
+        for root, status in zip(roots, statuses):
+            event, cmd = devices[root.identity]
+            self.assertEqual(event.opened, [(root.identity+"e").encode()])
+            self.assertEqual(cmd.opened, [(root.identity+"c").encode()])
+            self.assertEqual((event.closed, cmd.closed, len(event.writes)), (1, 1, 1))
+            self.assertEqual((status.kind, status.charging_known), ("mouse", False))
+            self.assertIsNotNone(status.ui_params["daozai_observed"])
+        self.assertFalse(devices[roots[-1].identity][0].opened)
+
+    def test_bloody_rejects_wrong_channels_busy_and_invalid_reports(self):
+        event = metadata(0x1956, 0x3031, 0xFF01, 1, "event")
+        cmd = metadata(0x1956, 0x3031, 0xFF02, 1)
+        provider = mouse_receivers.BloodyR72Provider()
+        for rows in ([event], [event, cmd, cmd], [event, dict(cmd, usage=2)],
+                     [event, dict(cmd, product_id=0x3079)], [event, dict(cmd, usage_page=0xFF00)]):
+            with patch.object(mouse_receivers, "hid", SimpleNamespace(enumerate=lambda *_: rows)):
+                self.assertEqual(provider.poll(), [])
+        for mode in ("busy", "length", "timeout", "invalid", "failed"):
+            reader = FakeDevice(0, 8, [b"\x06\x56\x01", b"\x06\x56\x65"+bytes(5),
+                                       b"\x06\x56\x32"+bytes(4)+b"\x01"] if mode == "invalid" else [])
+            writer = FakeDevice(65, 65, [])
+            writer.caps["feature"] = 8 if mode == "length" else 9
+            if mode == "busy":
+                writer.open_path = Mock(side_effect=OSError("占用"))
+            def send(data):
+                reader.writes.append(data)
+                return -1 if mode == "failed" else 9
+            writer.send_feature_report = send
+            hid = SimpleNamespace(enumerate=lambda *_: [event, cmd], device=iter((reader, writer)).__next__)
+            with patch.object(mouse_receivers, "hid", hid), patch.object(
+                    mouse_receivers, "monotonic", side_effect=(0, 0.1, 0.2, 0.3, 0.4, 1.1)):
+                self.assertEqual(provider.poll(), [])
+            self.assertEqual(len(reader.writes), 0 if mode in ("busy", "length") else 1)
+            self.assertEqual((reader.closed, writer.closed), (1, 1))
+
+    def test_aw610m_uses_interrupt_reports_on_the_confirmed_wireless_interface(self):
+        status_reply = bytes.fromhex("00 C0 0A 04 00 01 46 01 00 EC 02 42") + bytes(53)
+        unready = bytes.fromhex("00 C0 0A 03 00 01 FA 03")
+        rows = [
+            metadata(0x0461, 0x4EC0, 0xFF00, 1, "battery", 2),
+            metadata(0x0461, 0x4EC0, 1, 2, "mouse", 0),
+            metadata(0x0461, 0x4E9D, 0xFF00, 1, "cable", 2),
+        ]
+        device = FakeDevice(65, 65, [unready, status_reply[1:]])
+        device.caps["feature"] = 0
+        gateway = SimpleNamespace(enumerate=lambda *_: rows, device=lambda: device)
+        with patch.object(mouse_receivers, "hid", gateway):
+            provider = mouse_receivers.AlienwareAw610mProvider()
+            result, = provider.poll()
+            self.assertEqual((result.name, result.level, result.charging, result.kind),
+                             ("Alienware AW610M", 66, True, "mouse"))
+            self.assertEqual(device.opened, [b"battery"])
+            self.assertEqual(device.writes, [bytes.fromhex("00 C0 0A") + bytes(62)])
+            self.assertEqual(device.closed, 1)
+            rows.append(dict(rows[0], path=b"duplicate"))
+            self.assertEqual(provider.poll(), [])
+            self.assertEqual(device.opened, [b"battery"])
+
+    def test_mt760mini_reads_the_reported_connection_only(self):
+        row = metadata(0x24AE, 0x1871, 0xFF00, 0x000E)
+        device = FakeDevice(32, 32, [bytes.fromhex("BA 01 01 2D") + bytes(28)])
+        hid = SimpleNamespace(enumerate=lambda *_: [row], device=lambda: device)
+        with patch.object(mouse_receivers, "hid", hid), patch.object(mouse_receivers, "sleep"):
+            provider = mouse_receivers.RapooMt760MiniProvider()
+            self.assertEqual(provider.poll(), [])
+            row["rapoo_ba_report_verified"] = True
+            status, = provider.poll()
+            self.assertEqual((status.name, status.level, status.charging), ("雷柏 MT760mini", 45, False))
+            self.assertEqual(device.writes, [bytes.fromhex("BA A5 AA") + bytes(29)])
+            row["interface_number"] = 0
+            self.assertEqual(provider.poll(), [])
+            self.assertEqual(len(device.writes), 1)
+
+    def test_em905_pairs_only_verified_collections_and_reports_coarse_charge(self):
+        cmd = metadata(0x25A7, 0xFA93, 0xFF02, 2, "cmd")
+        rep = metadata(0x25A7, 0xFA93, 0xFF01, 0, "rep")
+        rows = [cmd, rep]
+        hid = SimpleNamespace(enumerate=lambda *_: rows)
+        frame = bytes.fromhex("09 04 00 00 00 02 09 00 00 00 00 00 00 00 00 00 3D")
+        with patch.object(mouse_receivers, "hid", hid):
+            provider = mouse_receivers.DareuEm905Provider()
+            with patch.object(provider, "_read", return_value=mouse_receivers.areson.parse_reply(frame)) as read:
+                self.assertEqual(provider.poll(), [])
+                cmd["em905_report_verified"] = rep["em905_report_verified"] = True
+                status, = provider.poll()
+                self.assertEqual((status.name, status.level, status.charging, status.approx), ("达尔优 EM905 双模", 90, False, "about 90%"))
+                rows.append(dict(cmd, path=b"other"))
+                self.assertEqual(provider.poll(), [])
+                rows.pop()
+                cmd["product_id"] = 0xFA94
+                self.assertEqual(provider.poll(), [])
+                read.assert_called_once_with(b"cmd", b"rep")
+
     def test_gm01_uses_the_battery_collection_and_leaves_charging_unknown(self):
         response = bytes.fromhex("4B 80 27 06 00 00 00 00 01 32") + bytes(54)
         device = FakeDevice(64, 64, [b"\x54" + bytes(63), response])
@@ -214,7 +337,7 @@ class MouseReceiversTests(unittest.TestCase):
         self.assertEqual(device.closed, 1)
 
     def test_rapoo_other_passive_models_open_read_only(self):
-        for pid in (0x1417, 0x1466):
+        for pid in (0x1417, 0x1464, 0x1466, 0x14A2, 0x1B01, 0x1B0C, 0x1B0D, 0x1B15, 0x1B20, 0x1B21):
             with self.subTest(pid=pid):
                 row = dict(metadata(0x24AE, pid, 0xFF00, 2),
                            rapoo_passive_vt_report_verified=True)
