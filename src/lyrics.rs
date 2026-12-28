@@ -113,6 +113,30 @@ impl Lyrics {
         self.lines.iter().skip(index+1).find(|line|line.t>start).map_or(fallback,|line|line.t)
     }
 
+    /// 供普通逐行歌词（无 `spans`）显式开启估算行内进度时使用的句尾估算；
+    /// 绝不写入 `spans`，对长间奏按字数合理封顶，避免整段间奏卡在半句。
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn estimated_line_end(&self,index:usize,fallback:f32)->f32 {
+        let line=&self.lines[index];
+        let start=line.t;
+        let next=self.lines.iter().skip(index+1).find(|candidate|candidate.t>start);
+        let (end_t,explicit_end)=if let Some(next)=next {
+            (next.t,next.text.trim().is_empty())
+        } else if fallback>start {
+            (fallback,false)
+        } else {
+            (start+4.0,false)
+        };
+        let raw_span=(end_t-start).max(0.05);
+        if explicit_end {
+            start+raw_span
+        } else {
+            let chars=line.text.chars().filter(|c|!c.is_whitespace()).count().max(1) as f32;
+            let max_sing=(chars*0.72).max(4.8);
+            start+(raw_span.min(max_sing)*0.94).max(0.25)
+        }
+    }
+
     /// 返回当前时间点应显示的行号。
     pub fn index_at(&self, secs: f32) -> Option<usize> {
         self.lines.iter().rposition(|line|line.t<=secs)
@@ -468,6 +492,57 @@ fn parse_krc(raw:&str)->Lyrics {
     Lyrics{synced:lines.iter().any(|line|!line.text.is_empty()),lines}
 }
 
+/// 解析网易云逐字歌词 YRC：`[start_ms,dur_ms](word_start_ms,word_dur_ms,0)字...`，生成真实分段时间戳 `spans`。
+pub(crate) fn parse_yrc(raw:&str)->Lyrics {
+    if raw.len()>MAX_TEXT || raw.lines().count()>MAX_LINES/2 {return rejected_lyrics();}
+    static LINE_TAG:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
+    static WORD_TAG:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
+    let line_tag=LINE_TAG.get_or_init(||regex::Regex::new(r"^\[(\d+),(\d+)\]").unwrap());
+    let word_tag=WORD_TAG.get_or_init(||regex::Regex::new(r"\((\d+),(\d+),\d+\)").unwrap());
+    let mut timed=Vec::new();
+    for line in raw.lines() {
+        let Some(c)=line_tag.captures(line) else{continue;};
+        let (Ok(start),Ok(length))=(c[1].parse::<u32>(),c[2].parse::<u32>()) else{continue;};
+        let Some(end)=start.checked_add(length).filter(|end|*end<=86_400_000) else{continue;};
+        let body=&line[c.get(0).unwrap().end()..];
+        let text=word_tag.replace_all(body,"");
+        let leading=text.len()-text.trim_start().len();
+        let text=text.trim().to_owned();
+        if text.len()>MAX_LINE_TEXT {return rejected_lyrics();}
+        let mut tags=word_tag.captures_iter(body).peekable();
+        let mut offset=tags.peek().map_or(0,|tag|tag.get(0).unwrap().start());
+        let mut spans=Vec::new();
+        while let Some(tag)=tags.next() {
+            let from=tag.get(0).unwrap().end();
+            let to=tags.peek().map_or(body.len(),|next|next.get(0).unwrap().start());
+            let begin=offset.saturating_sub(leading).min(text.len());
+            offset+=to-from;
+            let finish=offset.saturating_sub(leading).min(text.len());
+            let range=tag[1].parse::<u32>().ok().zip(tag[2].parse::<u32>().ok())
+                .and_then(|(word_start,len)|{
+                    if len==0 || word_start<start {return None;}
+                    word_start.checked_add(len).filter(|b|*b<=end).map(|b|(word_start,b))
+                });
+            if let Some((a,b))=range.filter(|_|begin<finish) {
+                spans.push(TimedSpan{from:begin,to:finish,start_ms:a,end_ms:b});
+            }
+        }
+        if !valid_spans(&text,&spans) { spans.clear(); }
+        timed.push((start,end,text,spans));
+    }
+    if timed.is_empty() {return Lyrics::default();}
+    timed.sort_by_key(|line|line.0);
+    let mut lines=Vec::new();
+    for (i,(start,end,text,spans)) in timed.iter().enumerate() {
+        lines.push(LyricsLine{t:*start as f32/1000.0,text:text.clone(),spans:spans.clone()});
+        if end>start && timed.get(i+1).is_none_or(|next|next.0.saturating_sub(*end)>=3000) {
+            lines.push(LyricsLine{t:*end as f32/1000.0,text:String::new(),spans:Vec::new()});
+        }
+    }
+    let body_timed=lines.iter().any(|line|!line.text.trim().is_empty() && !is_credit(&line.text));
+    Lyrics{synced:body_timed,lines}
+}
+
 pub fn fetch(track: &str, artist: &str, duration_secs: f64) -> Result<Lyrics, FetchError> {
     fetch_online(track,artist,duration_secs,Skip::None)
 }
@@ -765,9 +840,13 @@ fn fetch_netease(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,F
 }
 
 fn fetch_netease_song(base:&str,id:u64)->Result<Lyrics,FetchError>{
-    let result=request_json(&format!("{base}/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1"),base)?;
+    let result=request_json(&format!("{base}/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1&yv=-1"),base)?;
     if result.get("code").and_then(|v|v.as_i64())!=Some(200){return Err(FetchError::Unavailable("网易云取词未成功".into()));}
     if result.get("nolyric").and_then(|v|v.as_bool())==Some(true) || result.get("uncollected").and_then(|v|v.as_bool())==Some(true){return Err(FetchError::NotFound);}
+    if let Some(yrc_raw)=result.pointer("/yrc/lyric").and_then(|v|v.as_str()).filter(|s|!s.trim().is_empty()) {
+        let parsed=parse_yrc(yrc_raw);
+        if parsed.synced {return Ok(parsed);}
+    }
     let raw=result.pointer("/lrc/lyric").and_then(|v|v.as_str()).filter(|s|!s.trim().is_empty()).ok_or(FetchError::NotFound)?;
     Ok(lyrics_from_text(raw))
 }
@@ -1576,5 +1655,52 @@ mod tests {
     #[test]
     fn urlencode_escapes_spaces_and_symbols() {
         assert_eq!(urlencode("a b&c"), "a%20b%26c");
+    }
+
+    #[test]
+    fn yrc_preserves_measured_spans_through_fetch_and_cache_reload() {
+        let raw = "{\"t\":0,\"c\":[{\"tx\":\"作词: 示例\"}]}\n[10000,3000](10000,1000,0)晚(11000,1000,0)风(12000,1000,0)吹\n[18000,2000](18000,1000,0)星(19000,1000,0)河";
+        let yrc = parse_yrc(raw);
+        assert!(yrc.synced);
+        assert_eq!(yrc.lines[0].text, "晚风吹");
+        assert_eq!(yrc.lines[0].spans, vec![
+            TimedSpan { from: 0, to: 3, start_ms: 10000, end_ms: 11000 },
+            TimedSpan { from: 3, to: 6, start_ms: 11000, end_ms: 12000 },
+            TimedSpan { from: 6, to: 9, start_ms: 12000, end_ms: 13000 },
+        ]);
+        // 两句间隔 5s >= 3s，插入清屏空行
+        assert_eq!(yrc.lines[1].text, "");
+        assert!((yrc.lines[1].t - 13.0).abs() < 0.001);
+        assert_eq!(yrc.lines[2].text, "星河");
+
+        let path = std::env::temp_dir().join(format!("daozai-yrc-spans-{}-{:?}.lrc", std::process::id(), std::thread::current().id()));
+        write_cache(&path, &yrc);
+        let reloaded = read_cache(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reloaded.lines[0].spans, yrc.lines[0].spans);
+
+        let body = serde_json::json!({
+            "code": 200,
+            "yrc": {"lyric": raw},
+            "lrc": {"lyric": "[00:10.00]普通逐行"}
+        }).to_string();
+        let (base, worker) = serve(vec![("200 OK", body)]);
+        let fetched = fetch_netease_song(&base, 456).unwrap();
+        worker.join().unwrap();
+        assert_eq!(fetched.lines[0].text, "晚风吹");
+        assert_eq!(fetched.lines[0].spans.len(), 3);
+    }
+
+    #[cfg(feature = "sdk-js")]
+    #[test]
+    fn estimated_line_end_caps_long_interludes_without_fabricating_spans() {
+        let lrc = parse_lrc("[00:10.00]晚风轻吹\n[00:40.00]下一段\n[00:43.00]\n[01:00.00]尾声");
+        assert!(lrc.lines.iter().all(|l| l.spans.is_empty()), "普通 LRC 绝不伪造 spans");
+        // 30s 长间奏：4 字 → max_sing = max(4*0.72, 4.8) = 4.8s，0.94 倍约 4.512s
+        let est = lrc.estimated_line_end(0, 120.0);
+        assert!(est > 14.0 && est < 15.0, "长间奏应封顶，实际 est={est}");
+        // 下一行为显式空行（43.0s）：直接使用显式结束时间
+        let explicit = lrc.estimated_line_end(1, 120.0);
+        assert!((explicit - 43.0).abs() < 0.01, "显式空行应保留原始跨度，实际 {explicit}");
     }
 }

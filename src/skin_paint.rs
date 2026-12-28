@@ -101,6 +101,66 @@ pub(crate) fn keep_glass_chrome(color: Color32, palette: &Palette) -> Color32 {
     if palette.glass_chrome { color } else { map_color(color, palette) }
 }
 
+/// 歌词样式前景换色：中性色（未唱白字/灰字）沿用标准皮肤映射，
+/// 彩色高亮始终保留色相并在浅色皮肤下加深至可读对比度（不被替换成主题强调色）。
+#[cfg(any(feature = "sdk-js", test))]
+pub(crate) fn map_lyric_foreground(color: Color32, p: &Palette) -> Color32 {
+    let a = color.a();
+    if a == 0 {
+        return color;
+    }
+    let af = a as f32 / 255.0;
+    let c = [
+        (color.r() as f32 / 255.0 / af).min(1.0),
+        (color.g() as f32 / 255.0 / af).min(1.0),
+        (color.b() as f32 / 255.0 / af).min(1.0),
+    ];
+    let max = c[0].max(c[1]).max(c[2]);
+    let min = c[0].min(c[1]).min(c[2]);
+    if max - min < 0.14 || max < 0.14 {
+        return map_color(color, p);
+    }
+    let f = |v: [u8; 3]| [v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0];
+    let mut out = c;
+    let mut alpha = a as f32;
+    if light_paper(p) {
+        let paper = f(p.paper);
+        let seen = |rgb: [f32; 3], al: f32| {
+            let t = al / 255.0;
+            [
+                paper[0] + (rgb[0] - paper[0]) * t,
+                paper[1] + (rgb[1] - paper[1]) * t,
+                paper[2] + (rgb[2] - paper[2]) * t,
+            ]
+        };
+        let mut k = 1.0f32;
+        while k > 0.25 && contrast(seen(out, alpha), paper) < 3.2 {
+            k -= 0.05;
+            out = [c[0] * k, c[1] * k, c[2] * k];
+        }
+        if a >= 110 {
+            while alpha < 255.0 && contrast(seen(out, alpha), paper) < 3.2 {
+                alpha = (alpha * 1.15).min(255.0);
+            }
+        }
+        if contrast(seen(out, alpha), paper) < 3.0 {
+            let ink = f(p.ink);
+            let mut blend = 0.2f32;
+            while blend <= 1.0 && contrast(seen(out, alpha), paper) < 3.0 {
+                out = [
+                    out[0] + (ink[0] - out[0]) * blend,
+                    out[1] + (ink[1] - out[1]) * blend,
+                    out[2] + (ink[2] - out[2]) * blend,
+                ];
+                blend += 0.2;
+            }
+        }
+    }
+    let alpha = alpha.round().clamp(0.0, 255.0);
+    let to = |v: f32| (v.clamp(0.0, 1.0) * alpha).round() as u8;
+    Color32::from_rgba_premultiplied(to(out[0]), to(out[1]), to(out[2]), alpha as u8)
+}
+
 /// 映射单个颜色（Color32 为预乘 alpha）。
 pub fn map_color(color: Color32, p: &Palette) -> Color32 {
     let a = color.a();
@@ -422,5 +482,26 @@ mod tests {
         recolor(&mut shape, &CREAM);
         let Shape::Mesh(mesh) = shape else { unreachable!() };
         assert_eq!(mesh.vertices[0].color, Color32::WHITE);
+    }
+
+    #[test]
+    fn lyric_foreground_keeps_hue_and_contrast_on_light_skins() {
+        assert_eq!(map_lyric_foreground(Color32::WHITE, &CREAM), Color32::from_rgb(46, 32, 22));
+        assert_eq!(map_lyric_foreground(Color32::WHITE, &GLASS_DARK), Color32::WHITE);
+        let sky = map_lyric_foreground(Color32::from_rgb(56, 189, 248), &CREAM);
+        assert!(sky.b() > sky.r(), "晴空蓝歌词在奶油皮肤下应保留蓝色色相：{sky:?}");
+        for palette in [&CREAM, &GLASS_LIGHT, &GLASS_LIGHT_READABLE] {
+            for sample in [
+                Color32::from_rgb(56, 189, 248),
+                Color32::from_rgb(255, 226, 89),
+                Color32::from_rgb(0, 127, 0),
+            ] {
+                let mapped = map_lyric_foreground(sample, palette);
+                let paper = [palette.paper[0] as f32 / 255.0, palette.paper[1] as f32 / 255.0, palette.paper[2] as f32 / 255.0];
+                let fg = [mapped.r() as f32 / 255.0, mapped.g() as f32 / 255.0, mapped.b() as f32 / 255.0];
+                let cr = contrast(fg, paper);
+                assert!(cr >= 3.0, "浅色皮肤下歌词前景对比度不足：{cr:.2} ({sample:?} -> {mapped:?})");
+            }
+        }
     }
 }

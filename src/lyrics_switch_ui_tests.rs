@@ -404,3 +404,117 @@ fn composable_lyrics_style_draws_timed_segments_and_independent_static_surface()
     h.frame(vec![]);
     assert!(!static_appearance(&h));
 }
+
+#[cfg(feature="sdk-js")]
+#[test]
+fn lyrics_style_v2_ext_estimated_lrc_interlude_pause_seek_light_skin_and_recovery() {
+    use crate::model::Skin;
+    use crate::sdk_spike::local::appearance_assets::Kind;
+    use eframe::egui::Color32;
+    use std::fs;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());
+    let mut h=H::new();
+    lyrics_on(&mut h);
+    let dir=crate::model::config_dir().join("test-karaoke-v2-ext");
+    let manifest=dir.join("plugin.json");
+    let id="test.karaoke-v2-ext";
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("cover.png"),include_bytes!("../spike/examples/celadon-skin/cover.png")).unwrap();
+    fs::write(dir.join("lyrics.json"),serde_json::json!({
+        "version": 2,
+        "presets": [
+            {"id": "sky", "label": "晴空蓝", "colors": ["#38BDF8"]},
+            {"id": "rainbow", "label": "彩虹", "colors": ["#FF6086", "#FFE259", "#48CAFF"], "flowSpeed": 0.3}
+        ],
+        "defaultPreset": "sky",
+        "allowCustomColor": true,
+        "island": {
+            "base": "#FFFFFF",
+            "highlight": {"mode": "segment", "colors": ["#38BDF8"], "fallback": "estimated", "gradientScope": "line", "usePreset": true},
+            "offsetY": {"from": 0, "to": -1.5, "driver": "segment", "easing": "pulse"}
+        },
+        "expanded": {
+            "base": "#FFFFFF",
+            "highlight": {"mode": "segment", "colors": ["#38BDF8"], "fallback": "estimated", "gradientScope": "line", "usePreset": true}
+        }
+    }).to_string()).unwrap();
+    fs::write(&manifest,serde_json::json!({
+        "id":id,"name":"Karaoke Ext","author":"Test","version":"1.1.0","api":1,
+        "runtime":"assets","owner":"appearance","entry":"lyrics.json","cover":"cover.png",
+        "capabilities":["appearance.lyrics"],"dataVersion":1,"permissions":{},"settings":[],
+    }).to_string()).unwrap();
+    h.app.plugins.install(&manifest).unwrap();
+    h.app.plugins.enable(id,true).unwrap();
+    h.app.plugins.select_appearance(Kind::Lyrics,Some(id)).unwrap();
+
+    // 1. 普通逐行 LRC + 30 秒长间奏（无真实 spans）
+    let mut media=song("QQMusic.exe","Original Breeze","Original Singer",180.0);
+    media.position=7.0;
+    showing(&mut h,&media,"[00:05]听见风吹过海岸\n[00:35]远方的回声");
+    assert!(h.app.ly.lyrics.as_ref().unwrap().lines[0].spans.is_empty(),"普通 LRC 不伪造 spans");
+    let text_colors=|h:&H,target:&str| h.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text()==target => Some(text.galley.rows.iter()
+            .flat_map(|row|row.visuals.mesh.vertices.iter()).map(|v|v.color).collect::<Vec<_>>()),
+        _=>None,
+    }).flatten().collect::<Vec<_>>();
+    h.frame(vec![]);
+    let mid=text_colors(&h,"听见风吹过海岸");
+    assert!(mid.iter().any(|c| c.b()>200 && c.r()<100),"普通 LRC 行内估算中段应有已唱晴空蓝");
+    assert!(mid.contains(&Color32::WHITE),"普通 LRC 行内估算中段末尾仍保持未唱白色");
+
+    // 1b. 关闭「歌词跳动」开关：保留变色但不再产生垂直上浮位移
+    let glyph_min_y=|h:&H,target:&str| h.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text()==target => text.galley.rows.iter()
+            .flat_map(|row|row.visuals.mesh.vertices.iter()).map(|v|v.pos.y).reduce(f32::min),
+        _=>None,
+    }).next().unwrap();
+    let bounced_y=glyph_min_y(&h,"听见风吹过海岸");
+    h.app.settings.lyric_style_bounce=false;
+    h.frame(vec![]);
+    let flat_y=glyph_min_y(&h,"听见风吹过海岸");
+    let flat_colors=text_colors(&h,"听见风吹过海岸");
+    assert!(flat_colors.iter().any(|c| c.b()>200 && c.r()<100),"关闭跳动后仍保留变色效果");
+    assert!(flat_y > bounced_y + 0.1,"开启跳动时当前字应上浮（y 更小），关闭后恢复齐平：bounced={bounced_y}, flat={flat_y}");
+    h.app.settings.lyric_style_bounce=true;
+
+    // 2. 长间奏封顶：t=12s 远早于下一句 35s，应已唱完不再卡在半句
+    h.media.position=12.0;
+    h.frame(vec![]);
+    let after_cap=text_colors(&h,"听见风吹过海岸");
+    assert!(!after_cap.contains(&Color32::WHITE),"长间奏封顶后整句应已染完");
+
+    // 3. 跳转（seek 回句首附近）：立即重算进度，末尾回到未唱白色
+    h.media.position=4.8;
+    h.frame(vec![]);
+    let rewound=text_colors(&h,"听见风吹过海岸");
+    assert!(rewound.contains(&Color32::WHITE),"seek 回句首应重新计算");
+
+    // 4. 浅色皮肤（奶油）：晴空蓝保留蓝色色相，未唱白字映射为深色墨字
+    h.media.position=7.0;
+    h.app.settings.skin=Skin::Cream;
+    h.frame(vec![]);
+    let cream=text_colors(&h,"听见风吹过海岸");
+    assert!(cream.iter().any(|c| c.b()>c.r()+20),"奶油皮肤下晴空蓝应保留蓝色色相");
+    assert!(cream.iter().any(|c| c.r()<80 && c.g()<70 && c.b()<60),"奶油皮肤下未唱白字应映射为深色墨字");
+
+    // 5. 停用恢复：切回内置后恢复原生显示
+    h.app.settings.skin=Skin::Classic;
+    h.app.plugins.select_appearance(Kind::Lyrics,None).unwrap();
+    h.frame(vec![]);
+    let restored=text_colors(&h,"听见风吹过海岸");
+    assert!(!restored.iter().any(|c| c.b()>200 && c.r()<100),"切回内置后立刻恢复默认纯白歌词");
+
+    // 6. 展开页：暂停时不推进、纯文本无时间戳不动画、独立开关可单独关闭
+    h.app.plugins.select_appearance(Kind::Lyrics,Some(id)).unwrap();
+    h.app.settings.island_lyric_style=false;
+    h.media.playing=false;
+    h.media.position=7.0;
+    h.app.show_page(crate::app::MUSIC_PAGE);
+    h.hover(H::local(250.0,65.0),0.65);
+    let expanded_paused=text_colors(&h,"听见风吹过海岸");
+    assert!(expanded_paused.iter().any(|c| c.b()>200 && c.r()<100),"展开页暂停时保留当前估算着色状态");
+    h.app.ly.lyrics.as_mut().unwrap().synced=false;
+    h.frame(vec![]);
+    let unsynced=text_colors(&h,"听见风吹过海岸");
+    assert!(!unsynced.iter().any(|c| c.b()>200 && c.r()<100),"无时间戳纯文本歌词不启动估算动画");
+}
