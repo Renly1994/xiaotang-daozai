@@ -865,6 +865,9 @@ impl App {
             let room=right-tw-8.0-(x+32.0+lw+6.0);
             if room>18.0 {p.text(x+32.0+lw+6.0,ry+17.0,&p.fit(detail,9.5,W::Regular,room),9.5,W::Regular,theme::DIM,H::Left);}
             if hit.clicked() {pick=Some(Pick::City(position.clone()));}
+            if position.is_none() {
+                hit.on_hover_text(crate::tr!("仅当 Windows 返回坐标但缺少城市名时，才会把坐标发送给 BigDataCloud 解析城市名。", "Coordinates are sent to BigDataCloud only when Windows provides coordinates without a city name."));
+            }
         }
         let my=y+5.0+rows.len() as f32*row;
         p.seg((x+12.0,my+0.5),(x+w-12.0,my+0.5),0.7,Color32::from_white_alpha(18));
