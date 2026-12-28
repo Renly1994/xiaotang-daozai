@@ -389,9 +389,17 @@ impl App {
                     job.wrap.break_anywhere=true;
                     let galley=row.painter.layout_job(job);
                     let y=64.0+distance*29.0-galley.size().y/(2.0*c.s);
-                    crate::lyrics_style::draw(&row,row.pos(246.0,y),galley,&map,line,
-                        self.lyric_position(),lyrics.line_end(index,self.media.duration as f32),surface,ink,
-                        self.media.playing,lyrics.synced);
+                    let palette=self.plugins.active_lyrics_palette();
+                    let draw_state=crate::lyrics_style::DrawState {
+                        now: self.lyric_position(),
+                        end: lyrics.line_end(index,self.media.duration as f32),
+                        estimated_end: lyrics.estimated_line_end(index,self.media.duration as f32),
+                        anim_time: self.t as f32,
+                        playing: self.media.playing,
+                        allow_motion: lyrics.synced,
+                        palette: palette.as_ref(),
+                    };
+                    crate::lyrics_style::draw(&row,row.pos(246.0,y),galley,&map,line,surface,ink,&draw_state);
                     continue;
                 }
                 // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换（#200）。

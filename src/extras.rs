@@ -4264,6 +4264,7 @@ impl App {
                                             self.settings.expanded_lyric_style=!self.settings.expanded_lyric_style;
                                         }
                                     }
+                                    self.plugins.lyrics_style_controls(ui, self.settings.island_lyric_style, self.settings.expanded_lyric_style);
                                 }
                                 ui.separator();
                                 settings_search_focus::row(ui, Target::LyricsOffset, |ui| {

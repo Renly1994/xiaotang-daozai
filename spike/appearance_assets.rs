@@ -353,13 +353,17 @@ pub(super) struct Selection {
     pet_body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lyrics: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lyrics_preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lyrics_custom_color: Option<String>,
 }
 
 impl Selection {
     const FILE: &str = "active-appearance.json";
 
     pub(super) fn read(dir: &std::path::Path) -> Self {
-        super::read_preference(&dir.join(Self::FILE), 512)
+        super::read_preference(&dir.join(Self::FILE), 2048)
             .unwrap_or_else(|_| Self { unreadable: true, ..Self::default() })
     }
 
@@ -423,7 +427,7 @@ impl LocalPlugins {
     }
 
     fn reload_appearance(&mut self) -> Result<()> {
-        self.appearance = super::read_preference(&self.dir.join(Selection::FILE), 512)?;
+        self.appearance = super::read_preference(&self.dir.join(Selection::FILE), 2048)?;
         self.retain_available_appearance();
         Ok(())
     }
@@ -523,9 +527,190 @@ impl LocalPlugins {
         }
     }
 
+    pub(crate) fn lyrics_pack(&self) -> Option<&crate::lyrics_style::StylePack> {
+        match self.active_appearance(Kind::Lyrics) {
+            Some(Pack::Lyrics(pack)) => Some(pack),
+            _ => None,
+        }
+    }
+
     pub(crate) fn lyrics_surface(&self,island:bool) -> Option<&crate::lyrics_style::Surface> {
-        let Pack::Lyrics(pack)=self.active_appearance(Kind::Lyrics)? else {return None;};
+        let pack = self.lyrics_pack()?;
         if island {pack.island.as_ref()} else {pack.expanded.as_ref()}
+    }
+
+    pub(crate) fn active_lyrics_palette(&self) -> Option<crate::lyrics_style::ActivePalette> {
+        let pack = self.lyrics_pack()?;
+        let custom = self
+            .appearance
+            .lyrics_custom_color
+            .as_deref()
+            .and_then(crate::lyrics_style::parse_hex_color);
+        pack.resolve_palette(self.appearance.lyrics_preset.as_deref(), custom)
+    }
+
+    pub(crate) fn select_lyrics_preset(&mut self, preset: Option<&str>) -> Result<()> {
+        let Some(pack) = self.lyrics_pack().cloned() else {
+            return Err(fail("未选择歌词样式包"));
+        };
+        if let Some(id) = preset {
+            let valid = (id == "custom" && pack.allow_custom_color)
+                || pack.presets.iter().any(|p| p.id == id);
+            if !valid {
+                return Err(fail("所选歌词配色预设无效"));
+            }
+        }
+        if self.appearance.unreadable { self.reload_appearance()?; }
+        let mut selection = self.appearance.clone();
+        if selection.lyrics_preset.as_deref() == preset {
+            return Ok(());
+        }
+        selection.lyrics_preset = preset.map(str::to_owned);
+        self.save_appearance(selection)
+    }
+
+    pub(crate) fn set_lyrics_custom_color(&mut self, hex: &str) -> Result<()> {
+        let Some(pack) = self.lyrics_pack().cloned() else {
+            return Err(fail("未选择歌词样式包"));
+        };
+        if !pack.allow_custom_color {
+            return Err(fail("当前歌词样式包未启用自定义色号"));
+        }
+        let Some(color) = crate::lyrics_style::parse_hex_color(hex) else {
+            return Err(fail("自定义色号格式须为 #RRGGBB"));
+        };
+        let normalized = crate::lyrics_style::format_hex_color(color);
+        if self.appearance.unreadable { self.reload_appearance()?; }
+        let mut selection = self.appearance.clone();
+        if selection.lyrics_preset.as_deref() == Some("custom")
+            && selection.lyrics_custom_color.as_deref() == Some(normalized.as_str())
+        {
+            return Ok(());
+        }
+        selection.lyrics_preset = Some("custom".into());
+        selection.lyrics_custom_color = Some(normalized);
+        self.save_appearance(selection)
+    }
+
+    /// 在「设置 → 音乐 → 歌词」中渲染当前歌词样式包的配色色块、自定义取色盘与实时动态预览条。
+    pub(crate) fn lyrics_style_controls(&mut self, ui: &mut egui::Ui, island_on: bool, expanded_on: bool) {
+        let Some(pack) = self.lyrics_pack().cloned() else {
+            return;
+        };
+        if pack.version < 2 {
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        let accent = egui::Color32::from_rgb(108, 92, 231);
+        let text_primary = if dark { egui::Color32::WHITE } else { egui::Color32::from_rgb(30, 34, 41) };
+        let chip_bg = if dark { egui::Color32::from_rgb(42, 45, 54) } else { egui::Color32::from_rgb(245, 247, 251) };
+        let chip_border = if dark { egui::Color32::from_white_alpha(28) } else { egui::Color32::from_rgb(218, 223, 232) };
+
+        if pack.has_color_controls() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::tr!("已唱配色", "Highlight color")).size(12.5).color(text_primary));
+                super::ui::plugin_tag(ui);
+            });
+            ui.add_space(4.0);
+
+            let current_preset = pack
+                .effective_preset_id(self.appearance.lyrics_preset.as_deref())
+                .map(str::to_owned);
+            let custom_rgb_color = self
+                .appearance
+                .lyrics_custom_color
+                .as_deref()
+                .and_then(crate::lyrics_style::parse_hex_color)
+                .unwrap_or(egui::Color32::from_rgb(56, 189, 248));
+
+            let mut clicked_preset: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for preset in &pack.presets {
+                    let selected = current_preset.as_deref() == Some(preset.id.as_str());
+                    if draw_color_swatch_chip(ui, &preset.label, &preset.colors, selected, chip_bg, chip_border, accent, text_primary) {
+                        clicked_preset = Some(preset.id.clone());
+                    }
+                }
+                if pack.allow_custom_color {
+                    let selected = current_preset.as_deref() == Some("custom");
+                    let custom_stops = [custom_rgb_color];
+                    if draw_color_swatch_chip(
+                        ui,
+                        crate::tr!("自定义", "Custom"),
+                        &custom_stops,
+                        selected,
+                        chip_bg,
+                        chip_border,
+                        accent,
+                        text_primary,
+                    ) {
+                        clicked_preset = Some("custom".into());
+                    }
+                }
+            });
+            if let Some(target) = clicked_preset {
+                if self.select_lyrics_preset(Some(&target)).is_ok() {
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+
+            if pack.allow_custom_color && current_preset.as_deref() == Some("custom") {
+                ui.add_space(6.0);
+                let hex_id = ui.make_persistent_id("appearance-lyrics-custom-hex");
+                let mut rgb = [custom_rgb_color.r(), custom_rgb_color.g(), custom_rgb_color.b()];
+                let saved_hex = crate::lyrics_style::format_hex_color(custom_rgb_color);
+                let mut hex_buf = ui
+                    .data(|d| d.get_temp::<String>(hex_id))
+                    .unwrap_or_else(|| saved_hex.clone());
+                let mut updated_hex: Option<String> = None;
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(crate::tr!("自定义色号", "Custom hex")).size(12.0).color(text_primary));
+                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                        let c = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let formatted = crate::lyrics_style::format_hex_color(c);
+                        hex_buf = formatted.clone();
+                        updated_hex = Some(formatted);
+                    }
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut hex_buf)
+                            .desired_width(88.0)
+                            .hint_text("#38BDF8"),
+                    );
+                    if resp.changed() {
+                        if let Some(parsed) = crate::lyrics_style::parse_hex_color(&hex_buf) {
+                            updated_hex = Some(crate::lyrics_style::format_hex_color(parsed));
+                        }
+                    } else if resp.lost_focus() && crate::lyrics_style::parse_hex_color(&hex_buf).is_none() {
+                        hex_buf = saved_hex.clone();
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(hex_id, hex_buf));
+                if let Some(hex) = updated_hex {
+                    if self.set_lyrics_custom_color(&hex).is_ok() {
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+            }
+        }
+
+        if let Some(preview_surface) = pack.island.as_ref().or(pack.expanded.as_ref()) {
+            ui.add_space(8.0);
+            let palette = self.active_lyrics_palette();
+            let preview_w = ui.available_width().clamp(220.0, 460.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(preview_w, 34.0), egui::Sense::hover());
+            crate::lyrics_style::draw_preview(ui, rect, preview_surface, palette.as_ref(), island_on || expanded_on);
+            if pack.uses_estimated_fallback() {
+                crate::extras::settings_hint(
+                    ui,
+                    crate::tr!(
+                        "预览效果：带逐字时间戳的歌词（KRC / YRC）按真实词时推进；普通逐行歌词按句长平滑估算进度。",
+                        "Preview: lyrics with measured spans (KRC/YRC) follow exact word timing; plain line-timed LRC uses estimated line progress."
+                    ),
+                );
+            }
+        }
     }
 
     pub(crate) fn appearance_pet_body(&self) -> Option<Arc<super::pet_body::Body>> {
@@ -636,4 +821,54 @@ impl LocalPlugins {
         }
         true
     }
+}
+
+fn draw_color_swatch_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    stops: &[egui::Color32],
+    selected: bool,
+    bg: egui::Color32,
+    border: egui::Color32,
+    accent: egui::Color32,
+    text_color: egui::Color32,
+) -> bool {
+    let font = crate::theme::font(12.0, crate::theme::W::Regular);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
+    let swatch_w = 16.0;
+    let pad_x = 8.0;
+    let gap = 6.0;
+    let size = egui::vec2(pad_x * 2.0 + swatch_w + gap + galley.size().x, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected { accent.gamma_multiply(0.14) } else if response.hovered() { bg.gamma_multiply(0.95) } else { bg };
+        let stroke = if selected { egui::Stroke::new(1.5_f32, accent) } else { egui::Stroke::new(1.0_f32, border) };
+        ui.painter().rect(rect, 8.0, fill, stroke, egui::StrokeKind::Inside);
+
+        let sw = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + pad_x, rect.center().y - 5.0),
+            egui::vec2(swatch_w, 10.0),
+        );
+        if stops.len() <= 1 {
+            ui.painter().rect_filled(sw, 5.0, stops.first().copied().unwrap_or(egui::Color32::WHITE));
+        } else {
+            let slices = 6usize;
+            let step = sw.width() / slices as f32;
+            for i in 0..slices {
+                let u = (i as f32 + 0.5) / slices as f32;
+                let col = crate::lyrics_style::sample_gradient(stops, u);
+                let seg = egui::Rect::from_min_max(
+                    egui::pos2(sw.left() + i as f32 * step, sw.top()),
+                    egui::pos2(sw.left() + (i + 1) as f32 * step, sw.bottom()),
+                );
+                let r = if i == 0 || i + 1 == slices { 2.0 } else { 0.0 };
+                ui.painter().rect_filled(seg, r, col);
+            }
+        }
+        ui.painter().rect_stroke(sw, 4.0, egui::Stroke::new(0.8_f32, egui::Color32::from_black_alpha(30)), egui::StrokeKind::Inside);
+
+        let text_pos = egui::pos2(sw.right() + gap, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+    response.clicked()
 }

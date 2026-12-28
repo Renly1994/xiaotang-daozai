@@ -503,3 +503,87 @@ fn appearance_market_installs_and_updates_selected_resources() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn lyrics_v2_ext_presets_persist_and_upgrade_cleanly_from_v100_pack() -> Result<()> {
+    use super::super::market;
+    use eframe::egui::Color32;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixtures::new()?;
+    let id = "test.karaoke-upgrade";
+    let v100 = json!({
+        "version": 2,
+        "island": {"base": "#FFFFFF", "highlight": {"mode": "segment", "colors": ["#38BDF8", "#A78BFA"]}},
+        "expanded": {"base": "#FFFFFF", "highlight": {"mode": "segment", "colors": ["#38BDF8", "#A78BFA"]}}
+    });
+    let v110 = json!({
+        "version": 2,
+        "presets": [
+            {"id": "rainbow", "label": "彩虹", "colors": ["#FF6086", "#FFE259", "#48CAFF"], "flowSpeed": 0.4},
+            {"id": "aurora", "label": "极光", "colors": ["#3EF5D4", "#44B2FF", "#B87CFF"], "flowSpeed": 0.25}
+        ],
+        "defaultPreset": "rainbow",
+        "allowCustomColor": true,
+        "island": {
+            "base": "#FFFFFF",
+            "highlight": {"mode": "segment", "colors": ["#38BDF8"], "fallback": "estimated", "gradientScope": "line", "usePreset": true},
+            "offsetY": {"from": 0, "to": -1.5, "driver": "segment", "easing": "pulse"}
+        },
+        "expanded": {
+            "base": "#FFFFFF",
+            "highlight": {"mode": "segment", "colors": ["#38BDF8"], "fallback": "estimated", "gradientScope": "line", "usePreset": true}
+        }
+    });
+    let source = fixture.pack(id, Kind::Lyrics, v100)?;
+    let catalog = fixture.0.join("lyrics-catalog.json");
+    let state = fixture.0.join("installed-lyrics");
+    let mut host = LocalPlugins::open(state.clone());
+
+    for (version, body) in [("1.0.0", None), ("1.1.0", Some(v110))] {
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&source)?)?;
+        manifest["version"] = json!(version);
+        fs::write(&source, manifest.to_string())?;
+        if let Some(body) = body {
+            fs::write(source.with_file_name(Kind::Lyrics.entry()), body.to_string())?;
+        }
+        let zip = fixture.0.join(format!("lyrics-{version}.zip"));
+        market::pack(&source, &zip)?;
+        market::submit(&zip, &catalog)?;
+        host.set_market_catalog(&catalog)?;
+        host.market_action(false, id)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while host.market_busy() {
+            host.poll_market();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.installed(id).is_ok(), "{}", host.notice);
+        if version == "1.0.0" {
+            host.enable(id, true)?;
+            host.select_appearance(Kind::Lyrics, Some(id))?;
+            assert!(host.active_lyrics_palette().is_none());
+        }
+    }
+
+    // 1.0.0 -> 1.1.0 升级后原选中态保留，默认解析到 rainbow 预设
+    assert_eq!(host.appearance_id(Kind::Lyrics), Some(id));
+    let def = host.active_lyrics_palette().unwrap();
+    assert_eq!(def.colors.len(), 3);
+    assert!(host.select_lyrics_preset(Some("nonexistent")).is_err());
+    assert!(host.set_lyrics_custom_color("bad").is_err());
+
+    host.select_lyrics_preset(Some("aurora"))?;
+    let reopened = LocalPlugins::open(state.clone());
+    assert_eq!(reopened.active_lyrics_palette().unwrap().colors[0], Color32::from_rgb(0x3E, 0xF5, 0xD4));
+
+    host.set_lyrics_custom_color("#ff77b7")?;
+    let mut reopened = LocalPlugins::open(state);
+    assert_eq!(reopened.active_lyrics_palette().unwrap().colors, vec![Color32::from_rgb(0xFF, 0x77, 0xB7)]);
+
+    reopened.select_appearance(Kind::Lyrics, None)?;
+    assert!(reopened.lyrics_surface(true).is_none());
+    assert!(reopened.active_lyrics_palette().is_none());
+    Ok(())
+}

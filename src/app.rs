@@ -5549,9 +5549,18 @@ impl App {
             #[cfg(feature="sdk-js")]
             let styled=if let Some((i,lyrics,surface))=lyric.zip(self.ly.lyrics.as_ref()).zip(self.plugins.lyrics_surface(true))
                 .map(|((i,lyrics),surface)|(i,lyrics,surface)).filter(|_|self.settings.island_lyric_style && !self.island_lyric_style_map.is_empty()) {
+                let palette=self.plugins.active_lyrics_palette();
+                let draw_state=crate::lyrics_style::DrawState {
+                    now: self.lyric_position(),
+                    end: lyrics.line_end(i,self.media.duration as f32),
+                    estimated_end: lyrics.estimated_line_end(i,self.media.duration as f32),
+                    anim_time: self.t as f32,
+                    playing: self.media.playing,
+                    allow_motion: true,
+                    palette: palette.as_ref(),
+                };
                 crate::lyrics_style::draw(&c,position,galley.clone(),&self.island_lyric_style_map,
-                    &lyrics.lines[i],self.lyric_position(),lyrics.line_end(i,self.media.duration as f32),
-                    surface,ink,self.media.playing, true);
+                    &lyrics.lines[i],surface,ink,&draw_state);
                 true
             } else {false};
             #[cfg(not(feature="sdk-js"))]
