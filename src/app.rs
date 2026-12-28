@@ -3690,7 +3690,13 @@ impl App {
         self.page_scroll_area=self.page_scroll_area.filter(|area|self.open && !self.hover_lock
             && !env.fullscreen_hidden && !env.screen_locked && env.cursor.is_some_and(|c|area.contains(c))
             && !ctx.input(|i|i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)));
-        let page_hover=inside || near_strip || self.page_scroll_area.is_some();
+        // 只在上一帧画出的日程条上暂停悬停展开和切页，不改变点击或拖动。
+        let over_progress = self.office.progress_hit.take().is_some_and(|(edge, rect)|
+            self.settings.office_event_progress && self.office.meeting.is_some() && edge == dock
+                && can_keep_hover && !self.open && !self.drag_hot && self.notice.is_none()
+                && env.cursor.is_some_and(|cursor| rect.contains(cursor)));
+        if over_progress { crate::quota_ui::suppress_bar_tooltips(&ctx); }
+        let page_hover=!over_progress && (inside || near_strip || self.page_scroll_area.is_some());
         // 展开时，穿过面板到通知图标之间的空隙也算悬停；按钮仍只在图标本身响应点击。
         let on_notice=env.cursor.is_some_and(|c|badge.into_iter().chain(notice).any(|mut r|{
             if self.open {
@@ -3852,7 +3858,7 @@ impl App {
         self.pinned_entry_rects.clear();
         let was_open = self.open;
         // 上一帧实际绘制出的导航热区；收起时必须先选页再展开，避免旧页面闪现。
-        let hover_target=if hover_enabled
+        let hover_target=if hover_enabled && !over_progress
             && (was_open || !self.settings.expand_on_click) && !self.follow.minimal()
             && !self.hover_lock && !self.touch_hover_guard && self.t>=self.touch_recent_until
             && !editing && !sorting_shelf && !self.drag_hot && !plugin_drop_hovered
@@ -4227,8 +4233,8 @@ impl App {
             self.draw_notice(&Card::new(ui,rect.min,rect.intersect(ui.max_rect())),rect,&self.hud_notice.clone().unwrap(),&mut cmds,env);
             if ctx.input(|i|i.pointer.any_pressed()&&i.pointer.interact_pos().is_some_and(|p|!rect.contains(p)&&!notice_rect.is_some_and(|r|r.contains(p)))){self.notice_details=false;}
         }
-        if self.office.meeting.is_some() && self.notice.is_none() && self.hud_alpha<0.01 && !minimal_pill && !minimal_strip && pc<0.3 {
-            self.draw_meeting_line(&painter.with_clip_rect(win),panel,radius,1.0-smoothstep(0.0,0.3,pc),crate::calendar_ui::calendar_now(env));
+        if self.settings.office_event_progress && self.office.meeting.is_some() && self.notice.is_none() && self.hud_alpha<0.01 && !minimal_pill && !minimal_strip && pc<0.3 {
+            self.draw_meeting_line(&painter.with_clip_rect(win),panel,radius,1.0-smoothstep(0.0,0.3,pc),crate::calendar_ui::calendar_now(env),over_progress);
         }
         let pet_alpha=self.pet_a*(1.0-smoothstep(0.0,0.3,pc));
         if pet_alpha>0.004 && !minimal_pill {

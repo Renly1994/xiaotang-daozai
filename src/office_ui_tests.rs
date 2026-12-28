@@ -49,9 +49,12 @@ fn shot(h: &mut H, name: &str, clock: &str) {
     let (w, height) = if side { canvas.side } else { (canvas.width + 320.0, canvas.height) };
     let win = Rect::from_min_size(Pos2::ZERO, Vec2::new(if side { w } else { canvas.width }, height));
     let mut raster = feature_raster_sized(w, height);
+    // 预览画布与测试窗口的原点和尺寸不同，悬停点跟随进度条。
+    let hover_progress = h.app.office.progress_hit.zip(h.cursor).is_some_and(|((_, rect), p)| rect.contains(p));
     for frame in 0..55 {
         h.t += 1.0 / 60.0;
-        let env = Env { t: h.t, clock: format!("{clock}:00"), today: TODAY.into(), date: "10月28日 周三".into(), cursor: h.cursor, ..Default::default() };
+        let cursor = if hover_progress { h.app.office.progress_hit.map(|(_, rect)| rect.center()) } else { h.cursor };
+        let env = Env { t: h.t, clock: format!("{clock}:00"), today: TODAY.into(), date: "10月28日 周三".into(), cursor, ..Default::default() };
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, height))), time: Some(h.t), focused: true,
             viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(2.0), ..Default::default() })).collect(), ..Default::default() };
         let output = h.ctx.run(raw, |ctx| { egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| { h.app.frame(ui, win, &env); }); });
@@ -471,12 +474,134 @@ fn wrap_up_postpones_only_due_one_off_tasks_and_writes_a_report() {
     assert_eq!(due("下周体检").as_deref(), Some("2026-11-03 09:00"));
 }
 
+fn progress_office() -> H {
+    let mut h = office();
+    h.app.todos.items.clear();
+    h.app.alerts.clear();
+    h.app.notice = None;
+    h.app.hud_notice = None;
+    h
+}
+
+#[test]
+fn workbench_progress_is_opt_in_and_keeps_alerts() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = progress_office();
+    settle(&mut h);
+    assert!(h.app.office.meeting.is_some() && h.app.office.progress_hit.is_none(), "默认隐藏日程进度条");
+    h.t += 2.0;
+    h.frame_at_clock(vec![], 60.0, "10:11:00");
+    assert!(h.app.history.iter().any(|alert| alert.title == crate::office::ENDING_TITLE));
+}
+
+#[test]
+fn workbench_progress_hover_keeps_the_island_closed_and_respects_privacy() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for dock in Dock::ALL {
+        let mut h = progress_office();
+        h.app.settings.dock = dock;
+        h.app.settings.office_event_progress = true;
+        h.app.settings.hover_switch_pages = true;
+        settle(&mut h);
+        let point = h.app.office.progress_hit.expect("应绘制进度条").1.center();
+        let hit = h.hit;
+        h.hover(point, 0.8);
+        assert!(!h.app.open && shown(&h, "产品方案评审") && shown(&h, "还剩 34 分钟"), "{dock:?}");
+        assert_eq!(h.hit, hit, "悬停提示不应扩大点击范围");
+        let region = h.region.translate(h.window().min.to_vec2());
+        for shape in &h.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                if matches!(text.galley.text(), "产品方案评审" | "还剩 34 分钟") {
+                    assert!(region.contains_rect(text.visual_bounding_rect()), "{dock:?} 的提示被裁剪");
+                }
+            }
+        }
+        shot(&mut h, &format!("progress-{dock:?}"), "09:41");
+        h.app.office.manual = true;
+        h.hover(point, 0.12);
+        assert!(!shown(&h, "产品方案评审") && shown(&h, "日程进行中"));
+        h.app.settings.office_event_progress = false;
+        h.hover(point, 0.8);
+        assert!(h.app.open && h.app.office.progress_hit.is_none());
+    }
+}
+
+#[test]
+fn workbench_progress_yields_to_notifications_and_clicks() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = office();
+    h.app.settings.office_event_progress = true;
+    h.app.settings.expand_on_click = true;
+    for _ in 0..30 { h.frame(vec![]); }
+    assert!(h.app.notice.is_some() && h.app.office.progress_hit.is_none());
+    h.app.notice = None;
+    h.app.alerts.clear();
+    settle(&mut h);
+    let point = h.app.office.progress_hit.unwrap().1.center();
+    h.hover(point, 0.6);
+    assert!(!h.app.open && shown(&h, "产品方案评审"));
+    h.click(point);
+    assert!(h.app.open);
+    h.frame(vec![]);
+    assert!(h.app.office.progress_hit.is_none());
+}
+
+#[test]
+fn workbench_progress_takes_precedence_over_the_resident_tooltip() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = progress_office();
+    h.app.settings.office_event_progress = true;
+    h.app.settings.expand_speed = crate::model::ExpandSpeed::Fast;
+    h.app.settings.hover_switch_pages = true;
+    h.app.set_page_visible(crate::app::PERFORMANCE_PAGE, true);
+    h.app.settings.performance_bar = crate::performance::BarStyle::Pulse;
+    settle(&mut h);
+    let badge = h.ctx.read_response(egui::Id::new(("card", true, "performance-open"))).unwrap().rect;
+    let overlap = h.app.office.progress_hit.unwrap().1.intersect(badge);
+    assert!(overlap.is_positive());
+    h.hover(overlap.center(), 0.8);
+    assert!(!h.app.open && shown(&h, "产品方案评审"));
+    assert!(!shown(&h, "打开系统性能"), "同一位置只应出现一个悬停提示");
+    h.hover(badge.center(), 0.8);
+    assert!(h.app.open && h.app.page == crate::app::PERFORMANCE_PAGE);
+}
+
+#[test]
+fn workbench_progress_tracks_the_first_ending_event_and_hides_on_expiry() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = progress_office();
+    h.app.settings.office_event_progress = true;
+    h.app.settings.expand_on_click = true;
+    let mut all_day = event("全天活动", TODAY, "00:00", "23:59", None);
+    all_day.event.all_day = true;
+    h.app.calendar.local.push(all_day);
+    h.app.calendar.local.push(event("临时沟通", TODAY, "09:40", "09:42", None));
+    h.t += 2.0;
+    settle(&mut h);
+    let point = h.app.office.progress_hit.unwrap().1.center();
+    h.hover(point, 0.7);
+    assert!(shown(&h, "临时沟通") && shown(&h, "还剩 1 分钟"));
+    for _ in 0..4 { h.frame_at_clock(vec![], 60.0, "09:41:40"); }
+    assert!(shown(&h, "还剩 20 秒"));
+    h.t += 2.0;
+    for _ in 0..4 { h.frame_at_clock(vec![], 60.0, "09:42:00"); }
+    assert!(!shown(&h, "临时沟通") && shown(&h, "产品方案评审") && shown(&h, "还剩 33 分钟"));
+    h.t += 2.0;
+    for _ in 0..4 { h.frame_at_clock(vec![], 60.0, "10:15:00"); }
+    assert!(h.app.office.progress_hit.is_none() && !shown(&h, "产品方案评审"));
+}
+
 #[test]
 fn running_meeting_shows_progress_and_warns_before_it_ends() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut h = office();
-    assert_eq!(h.app.office.meeting, Some((at(TODAY, "09:30"), at(TODAY, "10:15"))));
+    let mut h = progress_office();
+    h.app.settings.office_event_progress = true;
+    assert_eq!(h.app.office.meeting.as_ref().map(|(start, end, _)| (*start, *end)), Some((at(TODAY, "09:30"), at(TODAY, "10:15"))));
     shot(&mut h, "meeting-line", "09:55");
+    settle(&mut h);
+    h.cursor = Some(h.app.office.progress_hit.expect("收起时显示日程进度条").1.center());
+    shot(&mut h, "meeting-hover", "09:55");
+    h.cursor = None;
     h.t += 2.0;
     h.frame_at_clock(vec![], 60.0, "10:11:00");
     let ending: Vec<_> = h.app.history.iter().filter(|alert| alert.title == crate::office::ENDING_TITLE).map(|alert| alert.body.clone()).collect();
@@ -491,13 +616,14 @@ fn workbench_settings_round_trip_and_follow_the_old_switch() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = office();
     h.app.settings.office_size = Size::Full;
+    h.app.settings.office_event_progress = true;
     h.app.settings.office_off_work = 1110;
     h.app.settings.office_hotkey = "Ctrl+Alt+K".into();
     h.app.settings.office_merged = [true, false, true];
     h.app.settings.skin = Skin::Rain;
     h.app.settings.save();
     let loaded = crate::model::Settings::load();
-    assert!(loaded.visible_pages[OFFICE_PAGE] && !loaded.office_auto_protect && !loaded.office_wrap);
+    assert!(loaded.visible_pages[OFFICE_PAGE] && !loaded.office_auto_protect && !loaded.office_wrap && loaded.office_event_progress);
     assert_eq!((loaded.office_size, loaded.office_off_work, loaded.office_hotkey.as_str()), (Size::Full, 1110, "Ctrl+Alt+K"));
     assert_eq!((loaded.office_merged, loaded.skin), ([true, false, true], Skin::Rain));
     // 上一个测试版里开过办公模式的，升级后工作台直接是开着的。
@@ -505,6 +631,7 @@ fn workbench_settings_round_trip_and_follow_the_old_switch() {
     std::fs::write(&path, "office_mode=1\nskin=daylight\nvisible_pages=111111111011\npage_order=0,1,2,3,4,5,6,7,8,11,9,10\n").unwrap();
     let old = crate::model::Settings::load();
     assert!(old.visible_pages[OFFICE_PAGE] && old.page_order[0] == OFFICE_PAGE && old.skin == Skin::Snow);
+    assert!(!old.office_event_progress);
     let _ = std::fs::remove_file(path);
 }
 
