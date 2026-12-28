@@ -30,6 +30,7 @@ pub mod resources;
 pub mod anim;
 pub mod oled_shift;
 pub mod app;
+mod hover_navigation;
 #[cfg(windows)]
 pub mod mcp;
 pub mod messenger;
@@ -56,6 +57,9 @@ pub mod lyrics;
 mod lyrics_style;
 #[cfg(feature="sdk-js")]
 pub(crate) mod music_bar;
+pub(crate) mod meeting_link;
+pub mod office;
+mod weather_skin;
 pub mod mail;
 pub mod mail_format;
 mod mail_reader;

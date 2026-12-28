@@ -1,4 +1,4 @@
-//! 音乐页空闲时，分页显示本机识别到的播放器和手动添加的应用。
+//! 从封面唤起当前播放器，空闲时分页显示本机识别到的播放器和手动添加的应用。
 use crate::app::Cmd;
 use crate::paint::{self, Card, H};
 use crate::theme::{self, W};
@@ -9,7 +9,15 @@ use crate::{avoidance::{Candidate,Picker}, model::Settings};
 use std::sync::mpsc;
 use std::time::Instant;
 
+#[cfg(windows)]
+mod window;
+
 const PAGE_SIZE:usize=8;
+
+pub(crate) fn can_open(source:&str)->bool {
+    !source.contains(['\\','/',':','\0']) && (crate::music_volume::executable(source).is_some()
+        || source.split_once('!').is_some_and(|(package,app)|!package.is_empty() && !app.is_empty()))
+}
 
 pub(crate) const PLAYERS: [&str; 8] = [
     "网易云音乐", "QQ音乐", "汽水音乐", "酷狗音乐", "酷我音乐", "波点音乐", "Apple Music", "Spotify",
@@ -43,7 +51,23 @@ pub(crate) struct Launcher {
     page: usize,
     icons: crate::icons::Cache,
     pending: Option<mpsc::Receiver<Vec<Player>>>,
+    #[cfg(windows)]
+    opening: Option<(String,mpsc::Receiver<bool>)>,
     scanned: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl crate::app::App {
+    pub fn open_music_player(&mut self,ctx:&egui::Context,source:String) {
+        if self.media.source!=source || self.music_launcher.opening.is_some(){return;}
+        let (tx,rx)=mpsc::channel();
+        self.music_launcher.opening=Some((source.clone(),rx));
+        let ctx=ctx.clone();
+        let _=std::thread::Builder::new().name("music-window".into()).spawn(move||{
+            let _=tx.send(window::open(&source));
+            ctx.request_repaint();
+        });
+    }
 }
 
 #[cfg(windows)]
@@ -122,6 +146,17 @@ pub(crate) fn browse()->Result<Option<Candidate>,&'static str>{
 }
 
 impl Launcher {
+    #[cfg(windows)]
+    pub(crate) fn take_open_failure(&mut self,current:&str)->bool {
+        let Some((source,rx))=&self.opening else{return false;};
+        let failed=match rx.try_recv(){
+            Err(mpsc::TryRecvError::Empty)=>return false,
+            result=>result!=Ok(true) && source==current,
+        };
+        self.opening=None;
+        failed
+    }
+
     #[cfg(windows)]
     fn update(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.pending {
@@ -283,6 +318,20 @@ impl Launcher {
         let players = discover(ctx);
         assert!(!players.is_empty());
         Self { players, ..Default::default() }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn music_cover_failed_request_reports_once_and_only_for_the_current_player(){
+    let mut launcher=Launcher::default();
+    for (current,success,notify) in [("QQMusic.exe",true,false),("cloudmusic.exe",false,false),("QQMusic.exe",false,true)]{
+        let (tx,rx)=mpsc::channel();
+        launcher.opening=Some(("QQMusic.exe".into(),rx));
+        assert!(!launcher.take_open_failure(current));
+        tx.send(success).unwrap();
+        assert_eq!(launcher.take_open_failure(current),notify);
+        assert!(!launcher.take_open_failure(current));
     }
 }
 

@@ -1132,6 +1132,19 @@ mod test_market {
 }
 
 #[test]
+fn local_install_explains_zip_before_manifest_size_check() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("daozai-zip-test-{}", std::process::id()));
+    fs::create_dir_all(&root)?;
+    let mut host = LocalPlugins::open(root.join("installed"));
+    let path = root.join("plugin.ZIP");
+    fs::write(&path, vec![0u8; 69 * 1024])?;
+    let error = host.install(&path).unwrap_err().to_string();
+    fs::remove_dir_all(root)?;
+    assert!(error.contains("解压") && error.contains("plugin.json"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn local_cover_requires_a_bounded_png_inside_the_package() -> Result<()> {
     use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 
@@ -1586,6 +1599,25 @@ mod material_tests {
         );
         fs::write(&shader, "a".repeat(MATERIAL_SOURCE_LIMIT as usize + 1))?;
         assert!(Package::read(&path).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn denied_plugin_uninstall_keeps_active_material_after_restart() -> Result<()> {
+        let root = root();
+        let mut host = LocalPlugins::open(root.clone());
+        let id = "cayww.liquid-glass";
+        host.install(&Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/liquid-glass/plugin.json"))?;
+        host.activate_material(Some(id), true)?;
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(host.path(id))?;
+        let results = [host.uninstall(id, true), host.uninstall(id, false)];
+        drop(lock);
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(host.selected_material_id(), Some(id));
+        assert!(LocalPlugins::startup_material(&root));
         fs::remove_dir_all(root)?;
         Ok(())
     }
