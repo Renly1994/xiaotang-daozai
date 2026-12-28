@@ -363,13 +363,25 @@ impl Validated {
     }
 }
 
+/// 协议处理器的命令形如 `"D:\Program Files\Trae CN\Trae CN.exe" "--open-url" "--" "%1"`，取出其中的主程序。
+fn command_exe(command: &str) -> &str {
+    let command = command.trim();
+    command.strip_prefix('"').and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| command.split_whitespace().next().unwrap_or("")).trim()
+}
+
 /// 打开 Trae CN 客户端，让用户在里面完成登录。
 #[cfg(windows)]
 fn open_client() -> Result<(), String> {
     use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let mut candidates: Vec<PathBuf> = crate::smtc::player_process::pids_named("Trae CN.exe").into_iter()
         .filter_map(crate::smtc::player_process::image_path).map(PathBuf::from).collect();
+    // 安装程序会把自己注册成 trae-cn 协议的处理程序，装到其他盘时只有这里能查到主程序。
+    if let Some(command) = crate::messenger::windows::registry_string(HKEY_CLASSES_ROOT, w!("trae-cn\\shell\\open\\command"), PCWSTR::null()) {
+        candidates.push(PathBuf::from(command_exe(&command)));
+    }
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(PathBuf::from(base).join("Programs").join("Trae CN").join("Trae CN.exe"));
     }
@@ -378,7 +390,8 @@ fn open_client() -> Result<(), String> {
             candidates.push(PathBuf::from(base).join("Trae CN").join("Trae CN.exe"));
         }
     }
-    let path = candidates.into_iter().find(|path| path.is_file())
+    let path = candidates.into_iter()
+        .find(|path| path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Trae CN.exe")) && path.is_file())
         .ok_or("未找到 Trae CN 客户端，请手动打开客户端登录")?;
     let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
     let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
@@ -395,10 +408,8 @@ fn open_client() -> Result<(), String> {
 
 /// 打开客户端后每秒读取一次本机登录，登录完成即验证并返回；取消或超时会结束等待。
 fn wait_for_login(alias: &str, expected: Option<&str>, cancel: &AtomicBool) -> Result<Validated, String> {
-    if storage_path().is_none_or(|path| !path.is_file()) {
-        return Err("未找到 Trae CN 客户端数据目录，请先安装并登录客户端".into());
-    }
-    let _ = open_client();
+    // 还没登录过的客户端不会写 storage.json，先打开客户端；打不开就当场说明原因，不要空等。
+    open_client()?;
     let started = Instant::now();
     let mut reason = String::new();
     while started.elapsed() < Duration::from_secs(600) {
@@ -593,6 +604,14 @@ mod tests {
         assert_ne!(first, slot("3798171703320828"));
         assert_eq!(credential_path(&first).unwrap().file_name().unwrap().to_string_lossy().to_string(), format!("trae-{first}.bin"));
         assert!(credential_path("../../other").is_err());
+    }
+
+    #[test]
+    fn trae_protocol_command_keeps_the_client_exe() {
+        assert_eq!(command_exe(r#""D:\Program Files\Trae CN\Trae CN.exe" "--open-url" "--" "%1""#), r"D:\Program Files\Trae CN\Trae CN.exe");
+        assert_eq!(command_exe(r#"  "C:\Trae CN\Trae CN.exe"  "#), r"C:\Trae CN\Trae CN.exe");
+        assert_eq!(command_exe(r"C:\Trae\TraeCN.exe --open-url"), r"C:\Trae\TraeCN.exe");
+        assert_eq!(command_exe("  "), "");
     }
 
     #[test]
