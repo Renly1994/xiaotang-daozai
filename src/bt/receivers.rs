@@ -753,6 +753,8 @@ fn run_scans(
                 .snapshot(now)
                 .and_then(|snapshot| merge_enhanced(devices, &snapshot, enhancement.started?, now));
             let devices = enhanced.as_ref().unwrap_or(devices);
+            let pairs = battery.expand_pairs(devices, now);
+            let devices = pairs.as_ref().unwrap_or(devices);
             if published.as_ref() != Some(devices) {
                 match tx.try_send(devices.clone()) {
                     Ok(()) => {
