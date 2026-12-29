@@ -13,7 +13,7 @@ use eframe::{
 };
 use std::{sync::Arc, time::Duration};
 
-const FRAME: Duration = Duration::from_nanos(33_333_334);
+const FRAME: Duration = crate::display_layout::DEFAULT_INTERACTION_INTERVAL;
 
 pub(super) struct Placement {
     pub id: Option<String>,
@@ -85,7 +85,8 @@ impl DrawPets<'_> {
         runner.previous_draw = animate.then_some(self.time);
         runner.native.expressions.set_sheets(self.sheets.clone());
 
-        let mut next = if pet.motion != PetMotion::None && animate {
+        let breathing = pet.mood == PetMood::Sleeping;
+        let mut next = if (pet.motion != PetMotion::None || breathing) && animate {
             Some(FRAME)
         } else {
             None
@@ -103,9 +104,13 @@ impl DrawPets<'_> {
             _ => PetState::Awake,
         };
         let sampled = (runner.age * 30.0).floor() / 30.0;
-        runner.native.step(state, sampled, 0.65, [0.0; 2], false);
+        if breathing && animate {
+            runner.native.step(state, runner.age, dt as f32, [0.0; 2], true);
+        } else {
+            runner.native.step(state, sampled, 0.65, [0.0; 2], false);
+        }
 
-        let pose = pose(pet.motion, sampled as f32);
+        let pose = pose(pet.motion, runner.age as f32);
         let mut card = c.faded(pet.opacity);
         card.painter.set_clip_rect(clip);
         card.s = pet.size / 38.0;
@@ -290,5 +295,14 @@ mod tests {
         let stationary = pose(PetMotion::None, 1.0);
         assert_eq!(stationary.lift, 0.0);
         assert_eq!(stationary.dust, 0.0);
+    }
+
+    #[test]
+    fn plugin_canvas_pet_run_advances_between_sixty_hertz_frames() {
+        let before = pose(PetMotion::Run, 0.0);
+        let first_frame = pose(PetMotion::Run, 1.0 / 60.0);
+        let second_frame = pose(PetMotion::Run, 2.0 / 60.0);
+        assert!(first_frame.lift > before.lift);
+        assert!(second_frame.lift > first_frame.lift);
     }
 }
