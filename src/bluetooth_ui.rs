@@ -10,6 +10,8 @@ use std::time::Instant;
 pub(crate) struct WirelessFx {
     /// 电量变化：从哪个百分比缓动过来。
     pub morph:Option<(u8,f64)>,
+    /// 本次低电常驻只在原读数仍然有效时允许小幅回升。
+    low_pin_until:Option<Instant>,
     last_level:Option<(BatterySource,u8)>,
     last_charge:Option<ChargeReport>,
     band_level:u8,
@@ -361,6 +363,36 @@ impl App {
         },false);
     }
 
+    fn wireless_low_limit(&self)->Option<u8> {
+        let s=&self.settings;
+        (s.show_bluetooth&&!s.bluetooth_resident_custom&&s.bluetooth_resident_low_only&&self.module_on(BLUETOOTH_PAGE))
+            .then_some(s.bluetooth_resident_limit)
+    }
+
+    /// 在快照或设置变化时更新。回升 3 个百分点才退出，切换模式或改阈值则重新判断。
+    pub(crate) fn sync_wireless_low_pins(&mut self,changed:bool) {
+        let limit=self.wireless_low_limit();
+        let reset=self.wireless_low_limit_applied!=limit;
+        if !changed&&!reset {return;}
+        self.wireless_low_limit_applied=limit;
+        let Some(limit)=limit else {return};
+        let now=Instant::now();
+        for d in self.wireless_devices.iter().filter(|d|d.connected) {
+            let fx=self.wireless_fx.get(&d.id);
+            let held=!reset&&fx.and_then(|f|f.low_pin_until).is_some_and(|until|now<=until);
+            // 只按有时效的百分比判断，Xbox 手柄的电量档位不换算成百分比。
+            let until=d.reading.as_ref().filter(|_|d.xbox_battery.is_none()&&!d.stale_at(now)&&!charging(d,fx))
+                .filter(|_|d.battery.is_some_and(|v|v<100&&(v<=limit||(held&&v<limit.saturating_add(3)))))
+                .and_then(|r|r.observed.checked_add(r.fresh_for));
+            if let Some(fx)=self.wireless_fx.get_mut(&d.id) {
+                fx.low_pin_until=until;
+            } else if until.is_some() {
+                // USB 接收器不经过蓝牙提醒路径，首次低电时才需要记录状态。
+                self.wireless_fx.entry(d.id.clone()).or_default().low_pin_until=until;
+            }
+        }
+    }
+
     /// 常驻候选：自动模式取有电量读数的设备，自定义只取勾选的；按电量从低到高，最多两台。
     pub(crate) fn wireless_resident(&self)->Vec<&Device> {
         if !self.settings.show_bluetooth||!self.module_on(BLUETOOTH_PAGE){return vec![];}
@@ -373,6 +405,8 @@ impl App {
             if !d.connected||!wireless_resident_eligible(d,now){continue;}
             if custom {
                 if !self.settings.bluetooth_pinned.contains(&d.id){continue;}
+            } else if self.settings.bluetooth_resident_low_only {
+                if d.stale_at(now)||self.wireless_fx.get(&d.id).and_then(|fx|fx.low_pin_until).is_none_or(|until|now>until){continue;}
             } else if d.xbox_battery.is_none()&&(d.battery.is_none()||d.reading.as_ref().is_some_and(|r|r.source==BatterySource::Plugin&&d.stale_at(now))){continue;}
             let key=priority(d);
             let index=selected.partition_point(|other|priority(other)<=key);
@@ -593,6 +627,7 @@ impl App {
             if let Some(devices)=automatic {
                 self.settings.bluetooth_pinned=if on {devices.into_iter().map(|d|d.id.clone()).collect()}else{Vec::new()};
                 self.settings.bluetooth_resident_custom=true;
+                self.settings.bluetooth_resident_low_only=false;
             }
             if on {
                 self.settings.bluetooth_pinned.retain(|id|id!=&device.id);
@@ -616,11 +651,24 @@ impl App {
         self.settings.bluetooth_resident_style=style;
         settings_hint(ui,if style==0 {crate::tr!("显示电量环和读数", "Show the battery ring and level")} else {crate::tr!("电量偏低或充电时显示读数", "Show the battery level when low or charging")});
         ui.separator();
-        let mut custom=self.settings.bluetooth_resident_custom;
-        settings_control_row_right(ui,crate::tr!("常驻设备", "Pinned devices"),|ui|{settings_segmented(ui,&mut custom,&[(false,crate::tr!("自动", "Auto")),(true,crate::tr!("自定义", "Custom"))],62.0);});
-        self.settings.bluetooth_resident_custom=custom;
-        settings_hint(ui,if custom {crate::tr!("优先显示所选设备中电量较低的设备", "Prioritize selected devices with the lowest battery")} else {crate::tr!("自动挑电量最低的设备常驻", "Automatically show devices with the lowest battery")});
-        if custom {
+        #[derive(Clone,Copy,PartialEq)]
+        enum Mode {Auto,Low,Custom}
+        let mut mode=if self.settings.bluetooth_resident_custom {Mode::Custom}
+            else if self.settings.bluetooth_resident_low_only {Mode::Low} else {Mode::Auto};
+        settings_control_row_right(ui,crate::tr!("常驻设备", "Pinned devices"),|ui|{
+            if settings_segmented(ui,&mut mode,&[(Mode::Auto,crate::tr!("自动", "Auto")),
+                (Mode::Low,crate::tr!("低电量", "Low battery")),(Mode::Custom,crate::tr!("自定义", "Custom"))],62.0) {
+                self.settings.bluetooth_resident_custom=mode==Mode::Custom;
+                self.settings.bluetooth_resident_low_only=mode==Mode::Low;
+            }
+        });
+        if mode==Mode::Low {
+            settings_hint(ui,crate::tr!("电量降至设定值时常驻，充电时隐藏。电量提醒单独设置。", "Show at or below the threshold. Hide while charging. Alerts are separate."));
+            crate::extras::setting_number(ui,crate::tr!("常驻阈值", "Threshold"),&mut self.settings.bluetooth_resident_limit,1,99,"%",1.0);
+        } else if mode==Mode::Auto {
+            settings_hint(ui,crate::tr!("自动挑电量最低的设备常驻", "Automatically show devices with the lowest battery"));
+        } else {
+            settings_hint(ui,crate::tr!("优先显示所选设备中电量较低的设备", "Prioritize selected devices with the lowest battery"));
             let now=Instant::now();
             let mut devices=self.wireless_devices.iter().filter(|d|wireless_resident_eligible(d,now)).peekable();
             if devices.peek().is_none() {settings_hint(ui,crate::tr!("连接可常驻的无线设备后可以在这里勾选", "Connect an eligible wireless device to select it here"));}

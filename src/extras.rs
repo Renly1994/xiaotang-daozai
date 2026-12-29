@@ -2133,7 +2133,7 @@ fn mail_connection_choice(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, use_
     });
     *use_windows_proxy != before
 }
-fn setting_number<N:egui::emath::Numeric>(ui:&mut egui::Ui,title:&str,value:&mut N,min:N,max:N,suffix:&str,speed:f64)->bool{
+pub(crate) fn setting_number<N:egui::emath::Numeric>(ui:&mut egui::Ui,title:&str,value:&mut N,min:N,max:N,suffix:&str,speed:f64)->bool{
     let mut changed=false;
     settings_control_row(ui,title,80.0,|ui|{
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
@@ -2384,7 +2384,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::PerformanceView, ("展开页", "Expanded page"), ("性能展开页", "Performance expanded page")),
         ],
         SETTINGS_TAB_WIRELESS => &[
-            (Target::WirelessBattery, ("无线设备电量", "Wireless Battery Levels"), ("蓝牙|蓝牙电量", "Bluetooth|Bluetooth battery")),
+            (Target::WirelessBattery, ("无线设备电量", "Wireless Battery Levels"), ("蓝牙|蓝牙电量|低电量|常驻阈值|电量阈值", "Bluetooth|Bluetooth battery|Low battery|Battery threshold")),
             (Target::IslandAlerts, ("岛上提示", "Island Alerts"), ("电量提醒", "Battery Alerts")),
         ],
         SETTINGS_TAB_TIME_ISLAND => &[(Target::TimeIsleShortcut, TIME_ISLE_SHORTCUT_LABEL, NO_SEARCH_ALIAS)],
