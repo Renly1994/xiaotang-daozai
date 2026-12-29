@@ -12,6 +12,7 @@ mod feature_mice;
 mod hyperx;
 mod inphic;
 mod mchose;
+mod rog_omni;
 mod steelseries;
 mod xm2we;
 
@@ -31,12 +32,16 @@ static HIDPP_SOFTWARE_ID_SEQUENCE: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Default)]
 pub(super) struct NativeRead {
+    pub(super) paired_keyboard: Option<(u8, Option<bool>)>,
     pub(super) battery: Option<(u8, Option<bool>)>,
     pub(super) device_name: Option<&'static str>,
     pub(super) ambiguous: bool,
 }
 
 pub(super) fn read(instance: &str, protocol: BatteryProtocol, identify: bool) -> NativeRead {
+    if protocol == BatteryProtocol::RogOmni {
+        return rog_omni::read(instance);
+    }
     if protocol == BatteryProtocol::InphicOm6239 {
         return inphic::read_om6239(instance);
     }
@@ -59,7 +64,7 @@ fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option
         BatteryProtocol::CompXKeyboard => compx_keyboard::read(instance),
         BatteryProtocol::VgnV98Pro => read_v98_pro(instance),
         BatteryProtocol::InphicIn10 => inphic::read_in10(instance),
-        BatteryProtocol::InphicOm6239 | BatteryProtocol::LogitechHidpp20 => None,
+        BatteryProtocol::RogOmni | BatteryProtocol::InphicOm6239 | BatteryProtocol::LogitechHidpp20 => None,
         BatteryProtocol::EndgameXm2we => xm2we::read(instance),
         BatteryProtocol::HyperXCloudIiCore => hyperx::read_cloud_ii_core(instance),
         BatteryProtocol::HyperXCloudIiiS => hyperx::read_cloud_iii_s(instance),

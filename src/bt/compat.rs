@@ -28,6 +28,7 @@ pub(super) enum BatteryProtocol {
     MchoseM7Ultra,
     MchoseA5ProMax,
     Haute4ds,
+    RogOmni,
     AlienwareAw610m,
 }
 
