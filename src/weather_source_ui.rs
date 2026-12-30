@@ -250,7 +250,7 @@ impl App {
             ui.add_space(5.0);
             settings_hint(ui,&crate::tr!("当前生效：{}{}", "Active source: {}{}";self.weather_source.displayed.name(),if self.weather_source.selected!=self.weather_source.displayed{crate::tr!(" · 所选来源尚未应用", " · selection not applied")}else{""}));
             if self.weather_source.selected==Provider::OpenMeteo {
-                settings_hint(ui,crate::tr!("无需 Key。点击应用后使用 Open-Meteo 自己的城市与定位设置。", "No API key needed. Apply to use the city and location settings for Open-Meteo."));
+                settings_hint(ui,crate::tr!("Open-Meteo 使用坐标查询天气。自动定位时，仅当 Windows 返回坐标但缺少城市名，才会把坐标发送给 BigDataCloud 解析城市名。拒绝、关闭或超时则按网络出口估算。手选城市可跳过自动定位。", "Open-Meteo uses coordinates for forecasts. Auto-detect sends coordinates to BigDataCloud only if Windows supplies no city name with them. If location is denied, off or times out, your network is used instead. Select a city to skip auto-detection."));
                 if self.weather_source.displayed!=Provider::OpenMeteo&&ui.button(crate::tr!("应用 Open-Meteo", "Apply Open-Meteo")).clicked(){self.apply_weather_source();}
                 return;
             }

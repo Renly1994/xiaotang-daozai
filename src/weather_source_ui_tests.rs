@@ -167,7 +167,10 @@ fn qweather_apply_switches_only_after_validation_and_module_switch_controls_sour
     h.app.weather_source.selected=Provider::Qweather;h.app.weather_source.config_open=false;
     h.app.weather_source.mock_verified();
     for _ in 0..3{draw(&mut h,vec![],egui::vec2(740.0,1100.0),1.0);}
+    let (late, current) = h.app.weather.begin_request(true);
     click(&mut h,"保存并启用");assert!(h.app.weather_source.displayed==Provider::Qweather);assert!(h.app.weather.snapshot.is_none(),"切换后立即清除默认源天气");
+    assert!(current.upgrade().is_none());
+    assert!(late.send(Ok(crate::weather::Snapshot { place: "旧定位".into(), ..Default::default() })).is_err());
     assert!(h.app.settings.weather_saved.is_empty(),"和风城市不能写进默认源列表");assert_eq!(h.app.weather_source.config.saved[0].position.label,"余杭");
     h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"余杭".into(),..Default::default()});h.app.settings.show_weather=true;
     assert!(h.app.weather_pill().is_some());h.app.settings.show_weather=false;assert!(h.app.weather_pill().is_none());h.app.settings.show_weather=true;
@@ -175,6 +178,9 @@ fn qweather_apply_switches_only_after_validation_and_module_switch_controls_sour
     h.app.settings.visible_pages[8]=true;h.app.weather_tick();assert!(h.app.weather_source.client.as_ref().unwrap().gate.load(std::sync::atomic::Ordering::SeqCst));
     h.app.weather_source.selected=Provider::OpenMeteo;for _ in 0..3{draw(&mut h,vec![],egui::vec2(740.0,1100.0),1.0);}
     click(&mut h,"应用 Open-Meteo");assert!(h.app.weather_source.displayed==Provider::OpenMeteo);
+    h.app.weather_tick();
+    assert!(h.app.weather.snapshot.is_none());
+    assert!(h.app.weather.cached_for("", None).is_none());
 }
 
 #[test]
@@ -290,4 +296,32 @@ fn qweather_frontend_gallery(){
     let mut h=H::new();h.app.settings.pet=false;qweather_data_fixture(&mut h);
     h.app.show_page(8);let mut raster=feature_raster();
     shoot_feature(&mut h,&mut raster,&dest,"qweather-attribution",90,Some(H::local(180.0,185.0)),&chrono::Local::now().format("%Y-%m-%d").to_string());
+}
+
+#[test]
+fn weather_source_round_trip_preserves_manual_city_and_explains_coordinate_sharing() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = fixture(SettingsTheme::Dark);
+    let city = district("杭州", 1).position;
+    h.app.settings.weather_saved.push(city.clone());
+    h.app.switch_weather_city(Some(city.clone()));
+    let render = |h: &mut H| {
+        for _ in 0..3 { draw(h, vec![], egui::vec2(740.0, 1100.0), 1.0); }
+    };
+    render(&mut h);
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text().contains("缺少城市名") && t.galley.text().contains("发送给 BigDataCloud"))));
+    h.app.weather_source.selected = Provider::Qweather;
+    h.app.weather_source.config_open = false;
+    h.app.weather_source.mock_verified();
+    render(&mut h);
+    click(&mut h, "保存并启用");
+    assert!(h.app.weather_source.displayed == Provider::Qweather);
+    h.app.weather_source.selected = Provider::OpenMeteo;
+    render(&mut h);
+    click(&mut h, "应用 Open-Meteo");
+    assert!(h.app.weather_source.displayed == Provider::OpenMeteo);
+    assert_eq!(h.app.settings.weather_city, "杭州");
+    assert_eq!(h.app.weather.picked_city(), Some(&city));
+    assert_eq!(crate::model::Settings::load().weather_position, Some(city));
 }

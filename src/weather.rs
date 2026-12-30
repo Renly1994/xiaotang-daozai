@@ -1,4 +1,5 @@
-//! 天气：按城市（留空时按网络出口定位）读取 Open-Meteo 的实况、逐小时与七日预报。
+//! 天气：按城市（留空时自动定位）读取 Open-Meteo 的实况、逐小时与七日预报；自动定位优先使用
+//! Windows 系统定位，系统定位不可用时才回退到网络出口。
 //! 只保留最近一次结果用于离线展示，不读取、也不上传任何账号信息。
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,6 +7,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
+use std::sync::Arc;
 
 /// 自动刷新的间隔（秒）：Open-Meteo 的实况本身每 15 分钟更新一次。
 pub const INTERVAL: i64 = 900;
@@ -329,6 +331,149 @@ fn parse_location(value: &Value, backup: bool) -> Result<Position,String> {
     Ok(position)
 }
 
+/// Windows 系统定位：优先使用 Wi-Fi/GPS 等系统位置，避免公共网络出口把城市判错。
+/// 用户未授权、系统定位关闭或超时时返回错误，由调用方回退到网络出口。
+#[cfg(windows)]
+fn system_position() -> Result<SystemLocation, String> {
+    use windows::Devices::Geolocation::{Geolocator, GeolocationAccessStatus};
+    use windows::Foundation::{AsyncStatus, IAsyncOperation, TimeSpan};
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    fn wait<T: windows::core::RuntimeType + 'static>(operation: &IAsyncOperation<T>, timeout: Duration) -> Result<T, String> {
+        let started = std::time::Instant::now();
+        loop {
+            match operation.Status() {
+                Ok(AsyncStatus::Started) => {
+                    if started.elapsed() >= timeout {
+                        let _ = operation.Cancel();
+                        return Err("系统定位等待超时".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(_) => return operation.GetResults().map_err(|error| format!("系统定位失败：{error}")),
+                Err(error) => return Err(format!("系统定位状态读取失败：{error}")),
+            }
+        }
+    }
+
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { RoUninitialize(); }
+            }
+        }
+    }
+
+    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
+    let _apartment = Apartment(initialized);
+    let access = wait(
+        &Geolocator::RequestAccessAsync().map_err(|error| format!("系统定位初始化失败：{error}"))?,
+        Duration::from_secs(10),
+    )?;
+    if access != GeolocationAccessStatus::Allowed {
+        return Err("系统定位未授权".into());
+    }
+
+    let locator = Geolocator::new().map_err(|error| format!("系统定位初始化失败：{error}"))?;
+    let position = wait(
+        &locator.GetGeopositionAsyncWithAgeAndTimeout(
+            TimeSpan { Duration: 0 },
+            TimeSpan { Duration: 100_000_000 },
+        )
+        .map_err(|error| format!("系统定位请求失败：{error}"))?,
+        Duration::from_secs(12),
+    )?;
+    let point = position
+        .Coordinate()
+        .map_err(|error| format!("系统定位坐标无效：{error}"))?
+        .Point()
+        .map_err(|error| format!("系统定位坐标无效：{error}"))?
+        .Position()
+        .map_err(|error| format!("系统定位坐标无效：{error}"))?;
+    let civic = position.CivicAddress().ok();
+    let city = civic.as_ref()
+        .and_then(|address| address.City().ok())
+        .map(|city| city.to_string_lossy())
+        .unwrap_or_default();
+    let state = civic.as_ref()
+        .and_then(|address| address.State().ok())
+        .map(|state| state.to_string_lossy())
+        .unwrap_or_default();
+    let label = if city.trim().is_empty() { "当前位置".into() } else { city.trim().to_string() };
+    let region = if state.trim().is_empty() {
+        "Windows 系统定位".into()
+    } else {
+        format!("{} · Windows 系统定位", state.trim())
+    };
+    let position = Position { lat: point.Latitude, lon: point.Longitude, label, region };
+    if !position.valid() {
+        return Err("系统定位坐标无效".into());
+    }
+    Ok(SystemLocation { position, missing_city: city.trim().is_empty() })
+}
+
+struct SystemLocation {
+    position: Position,
+    missing_city: bool,
+}
+
+/// BigDataCloud 反向地理编码：只把刚从系统定位取得的坐标换成城市名，失败时保留「当前位置」。
+fn reverse_geocode(agent: &ureq::Agent, position: Position) -> Result<Position, String> {
+    let mut url = url::Url::parse("https://api.bigdatacloud.net/data/reverse-geocode-client")
+        .map_err(|_| "反向地理编码地址无效")?;
+    url.query_pairs_mut()
+        .append_pair("latitude", &format!("{:.5}", position.lat))
+        .append_pair("longitude", &format!("{:.5}", position.lon))
+        .append_pair("localityLanguage", "zh-CN");
+    let value = get(agent, &url, "反向地理编码")?;
+    reverse_position(position, &value).ok_or_else(|| "反向地理编码没有返回城市名".into())
+}
+
+fn reverse_position(base: Position, value: &Value) -> Option<Position> {
+    let text = |key: &str| value[key].as_str().map(str::trim).filter(|text| !text.is_empty());
+    let label = text("city")
+        .or_else(|| text("locality"))
+        .or_else(|| text("principalSubdivision"))?
+        .to_string();
+    let mut region = Vec::new();
+    if let Some(subdivision) = text("principalSubdivision") {
+        region.push(subdivision.to_string());
+    }
+    if let Some(country) = text("countryName") {
+        if country != "中华人民共和国" && country != "中国" {
+            region.push(country.to_string());
+        }
+    }
+    let region = if region.is_empty() {
+        "Windows 系统定位".into()
+    } else {
+        format!("{} · Windows 系统定位", region.join(" · "))
+    };
+    Some(Position { label, region, ..base })
+}
+
+// 系统定位可能阻塞数秒。切换城市或来源后，不再拿迟到的坐标发起下一次请求。
+fn resolve_location(
+    system: Result<SystemLocation, String>,
+    active: impl Fn() -> bool,
+    reverse: impl FnOnce(Position) -> Result<Position, String>,
+    network: impl FnOnce() -> Result<Position, String>,
+) -> Result<Position, String> {
+    if !active() { return Err("定位已取消".into()); }
+    let Ok(SystemLocation { position, missing_city }) = system else { return network(); };
+    if !missing_city { return Ok(position); }
+    Ok(reverse(position.clone()).unwrap_or(position))
+}
+
+fn auto_position(agent: &ureq::Agent, active: impl Fn() -> bool) -> Result<Position, String> {
+    #[cfg(windows)]
+    let system = system_position();
+    #[cfg(not(windows))]
+    let system = Err("系统定位不可用".into());
+    resolve_location(system, active, |p| reverse_geocode(agent, p), || locate(agent))
+}
+
 /// 中文行政区后缀：输入「广州市」时还要查「广州」，地理库里很多城市只收录了不带后缀的名字。
 const ADMIN_SUFFIXES: [char; 4] = ['市', '县', '区', '省'];
 
@@ -447,11 +592,25 @@ pub fn fetch(agent: &ureq::Agent, city: &str) -> Result<Snapshot, String> {
 }
 
 fn fetch_at(agent: &ureq::Agent, city: &str, selected: Option<&Position>) -> Result<Snapshot, String> {
-    let city = city.trim();
-    let position = if city.is_empty() { locate(agent)? }
-        else if let Some(position)=selected.filter(|p|p.valid() && p.label==city) {position.clone()}
-        else { geocode(agent, city)? };
+    fetch_current(agent, city, selected, || true)
+}
+
+fn fetch_current(agent: &ureq::Agent, city: &str, selected: Option<&Position>, active: impl Fn() -> bool) -> Result<Snapshot, String> {
+    let position = select_position(city, selected, || auto_position(agent, &active), |name| geocode(agent, name))?;
+    if !active() { return Err("天气请求已取消".into()); }
     fetch_forecast(agent, position)
+}
+
+fn select_position(
+    city: &str,
+    selected: Option<&Position>,
+    auto: impl FnOnce() -> Result<Position, String>,
+    search: impl FnOnce(&str) -> Result<Position, String>,
+) -> Result<Position, String> {
+    let city = city.trim();
+    if city.is_empty() { return auto(); }
+    if let Some(p) = selected.filter(|p| p.valid() && p.label == city) { return Ok(p.clone()); }
+    search(city)
 }
 
 /// 已知坐标时只请求一次预报接口。
@@ -632,7 +791,7 @@ pub struct State {
     /// 上一次请求使用的城市。
     last_city: Option<String>,
     last_position: Option<Position>,
-    rx: Option<(Receiver<Result<Snapshot, String>>, bool)>,
+    rx: Option<(Receiver<Result<Snapshot, String>>, bool, Arc<()>)>,
     cache: Option<PathBuf>,
     /// 各城市最近一次的天气；切换城市时先显示这里的数据，不等网络。
     cached: Vec<Snapshot>,
@@ -747,6 +906,16 @@ impl State {
         self.refresh_inner(city,t,true)
     }
 
+    // 接收端独占强引用，切换城市或来源时丢弃接收端，后台任务随即失效。
+    pub(crate) fn begin_request(&mut self, fresh_location: bool) -> (mpsc::Sender<Result<Snapshot, String>>, std::sync::Weak<()>) {
+        let (tx, rx) = mpsc::channel();
+        let lifetime = Arc::new(());
+        let current = Arc::downgrade(&lifetime);
+        self.rx = Some((rx, fresh_location, lifetime));
+        self.loading = true;
+        (tx, current)
+    }
+
     fn refresh_inner(&mut self, city: &str, t: f64, manual: bool) -> bool {
         if !self.can_refresh(city,t) { return false; }
         let city = city.trim().to_string();
@@ -759,16 +928,13 @@ impl State {
         let now=chrono::Utc::now().timestamp();
         let proxy=network_proxy();
         let located=self.cached_location(&city,now,proxy.as_deref(),manual);
-        let (tx, rx) = mpsc::channel();
-        let fresh_location=city.is_empty() && located.is_none();
-        self.rx = Some((rx,fresh_location));
-        self.loading = true;
+        let (tx, current) = self.begin_request(city.is_empty() && located.is_none());
         self.last_start = t;
         std::thread::spawn(move || {
             let agent = http_agent();
             let _ = tx.send(match located {
                 Some(located) => fetch_forecast(&agent, located),
-                None => fetch_at(&agent, &city, position.as_ref()),
+                None => fetch_current(&agent, &city, position.as_ref(), || current.upgrade().is_some()),
             });
         });
         true
@@ -776,7 +942,7 @@ impl State {
 
     /// 是否有新结果（外壳据此立即重绘）。
     pub fn poll(&mut self, city: &str, enabled: bool) -> bool {
-        let Some((rx,fresh_location)) = &self.rx else { return false; };
+        let Some((rx,fresh_location,_)) = &self.rx else { return false; };
         let fresh_location=*fresh_location;
         match rx.try_recv() {
             Ok(result) => {
@@ -1046,15 +1212,15 @@ mod tests {
             assert!(state.should_refresh("",wait,now,true));
         }
         assert!(state.can_refresh("",120.0),"手动刷新不受自动退避限制");
-        let (tx,rx)=mpsc::channel();state.rx=Some((rx,true));state.loading=true;
+        let (tx,rx)=mpsc::channel();state.rx=Some((rx,true,Arc::new(())));state.loading=true;
         tx.send(Ok(Snapshot{position:Some(Position{lat:30.0,lon:120.0,label:"杭州".into(),region:String::new()}),at:now,..Default::default()})).unwrap();
         assert!(state.poll("",true));assert_eq!(state.failures,0);assert_eq!(state.backoff(),0.0);
         assert!(state.located.as_ref().is_some_and(|(p,at)|p.label=="杭州"&&*at==now),"自动定位结果应缓存复用");
         let position=state.snapshot.as_ref().unwrap().position.clone();
-        let (tx,rx)=mpsc::channel();state.rx=Some((rx,true));
+        let (tx,rx)=mpsc::channel();state.rx=Some((rx,true,Arc::new(())));
         tx.send(Ok(Snapshot{position:position.clone(),at:now+LOCATE_TTL+1,..Default::default()})).unwrap();
         assert!(state.poll("",true));assert_eq!(state.located.as_ref().unwrap().1,now+LOCATE_TTL+1);
-        let (tx,rx)=mpsc::channel();state.rx=Some((rx,false));
+        let (tx,rx)=mpsc::channel();state.rx=Some((rx,false,Arc::new(())));
         tx.send(Ok(Snapshot{position,at:now+LOCATE_TTL+900,..Default::default()})).unwrap();
         assert!(state.poll("",true));assert_eq!(state.located.as_ref().unwrap().1,now+LOCATE_TTL+1);
         state.forget_location();assert!(state.located.is_none());
@@ -1130,7 +1296,7 @@ mod tests {
         let first=Position{lat:28.73401,lon:98.80612,label:"佛山".into(),region:"云南".into()};
         let second=Position{lat:30.04572,lon:106.41138,label:"佛山".into(),region:"重庆".into()};
         let (tx,rx)=mpsc::channel();
-        let mut state=State{last_city:Some("佛山".into()),last_position:Some(first.clone()),active_position:Some(first),selected_city:Some(second.clone()),city_input:"佛山".into(),manual_city:true,last_start:100.0,rx:Some((rx,false)),..Default::default()};
+        let mut state=State{last_city:Some("佛山".into()),last_position:Some(first.clone()),active_position:Some(first),selected_city:Some(second.clone()),city_input:"佛山".into(),manual_city:true,last_start:100.0,rx:Some((rx,false,Arc::new(()))),..Default::default()};
         assert!(state.can_apply(101.0),"同名但不同地区的选择可以立即应用");
         state.active_position=Some(second);assert!(state.city_changed("佛山"));
         tx.send(Ok(Snapshot{code:73,..Default::default()})).unwrap();assert!(state.poll("佛山",true));assert!(state.snapshot.is_none());
@@ -1181,7 +1347,7 @@ mod tests {
             let (tx,rx)=mpsc::channel();
             let path=std::env::temp_dir().join(format!("daozai-weather-discard-{}-{enabled}.json",std::process::id()));
             let mut state=State{snapshot:Some(Snapshot{place:"上次天气".into(),..Default::default()}),
-                loading:true,last_city:Some("杭州".into()),rx:Some((rx,false)),cache:Some(path.clone()),..Default::default()};
+                loading:true,last_city:Some("杭州".into()),rx:Some((rx,false,Arc::new(()))),cache:Some(path.clone()),..Default::default()};
             tx.send(Ok(Snapshot{place:"杭州".into(),..Default::default()})).unwrap();
             assert!(state.poll(city,enabled));
             assert!(!state.loading);
@@ -1193,7 +1359,7 @@ mod tests {
     #[test]
     fn weather_current_result_updates_the_snapshot_and_clears_errors(){
         let (tx,rx)=mpsc::channel();
-        let mut state=State{last_city:Some("杭州".into()),loading:true,rx:Some((rx,false)),error:Some("旧错误".into()),..Default::default()};
+        let mut state=State{last_city:Some("杭州".into()),loading:true,rx:Some((rx,false,Arc::new(()))),error:Some("旧错误".into()),..Default::default()};
         tx.send(Ok(Snapshot{place:"杭州".into(),temp:9.0,..Default::default()})).unwrap();
         assert!(state.poll(" 杭州 ",true));
         assert_eq!(state.snapshot.as_ref().unwrap().temp,9.0);
@@ -1386,6 +1552,85 @@ mod tests {
         assert!(!state.city_changed(" 杭州 "), "首尾空格不应算作换城市");
     }
 
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore="按需联网核验系统定位与反向地理编码"]
+    fn weather_reverse_probe(){
+        let agent=http_agent();
+        let system=system_position().expect("Windows 系统定位失败");
+        if !system.missing_city { return; }
+        let position=system.position;
+        let position=reverse_geocode(&agent,position).expect("反向地理编码失败");
+        eprintln!("reverse_place={} region={} lat={:.4} lon={:.4}",position.label,position.region,position.lat,position.lon);
+    }
+
+    fn test_city(label: &str) -> Position {
+        Position { lat: 30.27, lon: 120.15, label: label.into(), region: String::new() }
+    }
+
+    #[test]
+    fn weather_denied_or_timed_out_uses_network_without_reverse_lookup() {
+        for error in ["系统定位未授权", "系统定位等待超时"] {
+            let result = resolve_location(Err(error.into()), || true, |_| panic!("不应反查"), || Ok(test_city("网络城市")));
+            assert_eq!(result.unwrap(), test_city("网络城市"));
+        }
+    }
+
+    #[test]
+    fn weather_only_reverse_geocodes_missing_city_and_keeps_position_on_failure() {
+        let named = SystemLocation { position: test_city("杭州"), missing_city: false };
+        let result = resolve_location(Ok(named), || true, |_| panic!("已有城市名"), || panic!("无需网络定位"));
+        assert_eq!(result.unwrap(), test_city("杭州"));
+        let unnamed = SystemLocation { position: test_city("当前位置"), missing_city: true };
+        let mut called = false;
+        let result = resolve_location(Ok(unnamed), || true, |p| {
+            called = true;
+            assert_eq!(p, test_city("当前位置"));
+            Err("服务不可用".into())
+        }, || panic!("无需网络定位"));
+        assert!(called);
+        assert_eq!(result.unwrap(), test_city("当前位置"));
+    }
+
+    #[test]
+    fn weather_manual_city_survives_late_auto_result_and_reload() {
+        let city = test_city("杭州");
+        let mut state = State::default();
+        let (tx, current) = state.begin_request(true);
+        let saved = Snapshot { place: city.label.clone(), position: Some(city.clone()), at: 100, ..Default::default() };
+        state.cached.push(saved.clone());
+        state.switch("杭州", Some(city.clone()), 101);
+        let late = SystemLocation { position: test_city("当前位置"), missing_city: true };
+        assert!(resolve_location(Ok(late), || current.upgrade().is_some(), |_| panic!("不应反查"), || panic!("不应回退")).is_err());
+        assert!(tx.send(Ok(Snapshot { place: "旧定位".into(), auto: true, ..Default::default() })).is_err());
+        assert!(!state.poll("杭州", true));
+        assert_eq!(state.snapshot.as_ref(), Some(&saved));
+        assert_eq!(state.cached, vec![saved]);
+        assert!(state.located.is_none() && !state.loading);
+        let loaded = State::load("杭州", Some(&city));
+        let selected = select_position("杭州", loaded.position_for("杭州"), || panic!("不应自动定位"), |_| panic!("已有坐标"));
+        assert_eq!(selected.unwrap(), city);
+    }
+
+    #[test]
+    fn reverse_geocode_prefers_city_and_keeps_coordinates(){
+        let base=Position{lat:29.6767,lon:116.0095,label:"当前位置".into(),region:"Windows 系统定位".into()};
+        let value=json!({"city":"九江市","locality":"濂溪區","principalSubdivision":"江西省","countryName":"中华人民共和国"});
+        let position=reverse_position(base,&value).expect("应解析出城市名");
+        assert_eq!(position.label,"九江市");
+        assert_eq!(position.lat,29.6767);
+        assert!(position.region.contains("江西省"));
+        assert!(position.region.contains("Windows 系统定位"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore="按需核验 Windows 系统定位"]
+    fn weather_system_location_probe(){
+        let position=system_position().expect("Windows 系统定位失败").position;
+        eprintln!("system_place={} region={} lat={:.4} lon={:.4}",position.label,position.region,position.lat,position.lon);
+    }
 
     #[test]
     #[ignore="按需联网验证主定位不可用时的备用定位与天气"]
