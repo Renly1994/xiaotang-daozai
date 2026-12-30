@@ -730,6 +730,138 @@ fn wireless_legacy_pins_migrate_unless_mode_is_explicit() {
     }
 }
 
+#[test]
+fn wireless_low_resident_is_independent_of_alerts_and_manual_pins() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.bt=fixture();
+    h.app.settings.bluetooth_notifications=false;
+    h.frame(vec![]);
+    assert_eq!(h.app.wireless_resident().len(),2);
+    assert_eq!(h.app.settings.bluetooth_resident_limit,20);
+    assert!(h.app.history.iter().any(|alert|alert.body.contains("电量偏低")));
+    h.app.settings.bluetooth_resident_low_only=true;
+    h.app.settings.bluetooth_resident_limit=10;
+    h.frame(vec![]);
+    assert!(h.app.wireless_resident().is_empty(),"已有提醒不强制常驻");
+    h.app.settings.bluetooth_battery_notifications=false;
+    for (v,visible) in [(11,false),(10,true),(12,true),(13,false),(11,false),(0,true)] {
+        set_level(&mut h.bt[1],v);
+        h.frame(vec![]);
+        assert_eq!(!h.app.wireless_resident().is_empty(),visible,"{v}%");
+    }
+    set_level(&mut h.bt[1],11);
+    h.frame(vec![]);
+    h.app.settings.bluetooth_resident_limit=9;
+    h.frame(vec![]);
+    assert!(h.app.wireless_resident().is_empty(),"改阈值后不沿用之前的回升区间");
+    h.app.settings.bluetooth_resident_limit=11;
+    h.frame(vec![]);
+    assert_eq!(h.app.wireless_resident()[0].id,"device-1");
+    h.app.settings.bluetooth_resident_custom=true;
+    h.app.settings.bluetooth_pinned=vec!["device-0".into()];
+    h.frame(vec![]);
+    assert_eq!(h.app.wireless_resident()[0].id,"device-0");
+}
+
+#[test]
+fn wireless_low_resident_skips_charging_stale_disconnected_and_unmeasured_devices() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.bluetooth_resident_low_only=true;
+    h.bt=fixture();
+    set_level(&mut h.bt[0],20);
+    set_level(&mut h.bt[2],8);
+    h.bt[2].reading.as_mut().unwrap().fresh=false;
+    let mut usb=powered_receiver_fixture();
+    set_level(&mut usb,0);
+    h.receivers=vec![usb,Device{id:"xbox:fixture".into(),xbox_battery:Some(crate::bt::XboxBattery::Critical),..Default::default()}];
+    let ids=|h:&H|h.app.wireless_resident().iter().map(|d|d.id.clone()).collect::<Vec<_>>();
+    h.frame(vec![]);
+    assert_eq!(ids(&h),["device-1","device-0"]);
+    h.receivers[0].reading.as_mut().unwrap().charging=Some(false);
+    h.frame(vec![]);
+    assert_eq!(ids(&h),["usb:test","device-1"]);
+    h.bt[1].reading.as_mut().unwrap().charging=Some(true);
+    h.bt[0].connected=false;
+    h.frame(vec![]);
+    assert_eq!(ids(&h),["usb:test"]);
+    h.app.wireless_devices.iter_mut().find(|d|d.id=="usb:test").unwrap().reading.as_mut().unwrap().observed-=crate::bt::FRESH_FOR;
+    assert!(ids(&h).is_empty(),"即使没有新快照，过期读数也要退出");
+    h.receivers[0].reading.as_mut().unwrap().fresh=false;
+    h.frame(vec![]);
+    h.receivers[0].reading.as_mut().unwrap().fresh=true;
+    set_level(&mut h.receivers[0],21);
+    h.frame(vec![]);
+    assert!(ids(&h).is_empty(),"缓存恢复时从实际阈值重新判断");
+    h.receivers.clear();
+    h.bt[0].connected=true;
+    set_level(&mut h.bt[0],21);
+    h.frame(vec![]);
+    assert!(ids(&h).is_empty(),"重连不继承上次的低电状态");
+    h.app.settings.bluetooth_resident_limit=99;
+    set_level(&mut h.bt[0],99);
+    h.frame(vec![]);
+    assert_eq!(ids(&h),["device-0"]);
+    set_level(&mut h.bt[0],100);
+    h.frame(vec![]);
+    assert!(ids(&h).is_empty());
+}
+
+#[test]
+fn wireless_low_resident_settings_round_trip() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let path=crate::model::config_dir().join("settings.txt");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for (raw,expected) in [("0",1),("100",99),("invalid",20)] {
+        std::fs::write(&path,format!("bluetooth_resident_limit={raw}")).unwrap();
+        let loaded=crate::model::Settings::load();
+        assert!(!loaded.bluetooth_resident_low_only);
+        assert_eq!(loaded.bluetooth_resident_limit,expected);
+    }
+    h.app.settings.bluetooth_resident_low_only=true;
+    h.app.settings.bluetooth_resident_limit=10;
+    h.app.settings.save();
+    let saved=crate::model::Settings::load();
+    assert!(saved.bluetooth_resident_low_only&&!saved.bluetooth_resident_custom);
+    assert_eq!(saved.bluetooth_resident_limit,10);
+}
+
+#[test]
+fn wireless_low_resident_settings_preview() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;
+    h.app.settings.bluetooth_resident_low_only=true;
+    h.app.settings.bluetooth_resident_limit=10;
+    let output=wireless_settings_capture(&mut h,710.0);
+    let mut raster=crate::preview_raster::Raster::new(690,710);
+    h.app.settings_tab=crate::extras::SETTINGS_TAB_WIRELESS;
+    for (language,name,labels) in [
+        (crate::locale::Language::Chinese,"zh",["常驻设备","低电量","常驻阈值","电量提醒"]),
+        (crate::locale::Language::English,"en",["Pinned devices","Low battery","Threshold","Battery Alerts"]),
+    ] {
+        h.app.settings.language=language;
+        crate::locale::set(language);
+        for _ in 0..3 {
+            let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
+            let frame=output.lock().unwrap().take().unwrap();
+            raster.update_textures(&frame.textures_delta);
+            h.shapes=frame.shapes;
+        }
+        let visible=texts(&h);
+        for label in labels {assert!(visible.iter().any(|s|s==label),"缺少 {label} {visible:?}");}
+        if let Some(dest)=std::env::var_os("DAOZAI_BLUETOOTH_PREVIEW_DIR") {
+            std::fs::create_dir_all(&dest).unwrap();
+            raster.buf.fill([0.10,0.10,0.11,1.0]);
+            raster.draw(&h.ctx.tessellate(h.shapes.clone(),1.0),1.0);
+            let mut bytes=vec![];raster.to_rgba8(&mut bytes);
+            image::save_buffer(std::path::PathBuf::from(dest).join(format!("low-{name}.png")),&bytes,690,710,image::ColorType::Rgba8).unwrap();
+        }
+    }
+}
+
 fn wireless_settings_capture(h:&mut H,height:f32)->std::sync::Arc<Mutex<Option<egui::FullOutput>>> {
     h.app.open_settings();
     h.ctx.set_embed_viewports(false);
