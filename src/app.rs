@@ -2005,7 +2005,7 @@ impl App {
     pub fn prepare_dida_snapshot(&mut self) -> crate::dida_sync::LocalSnapshot {
         let mut assigned = false;
         for item in &mut self.todos.items {
-            if item.sync_id.is_none() {
+            if item.sync_id.is_none() && !crate::dida_sync::is_completed_one_off(item) {
                 item.sync_id = Some(crate::dida_sync::generate_local_todo_id());
                 assigned = true;
             }
@@ -2066,7 +2066,7 @@ impl App {
             }
             Event::Disconnected => {
                 self.dida = crate::dida_sync::UiState {
-                    status: crate::tr!("已断开滴答清单连接。", "Disconnected from Dida365.").into(),
+                    status: crate::tr!("已断开滴答清单", "Disconnected from Dida365").into(),
                     ..Default::default()
                 };
                 self.settings.dida_enabled = false;
@@ -7239,10 +7239,13 @@ fn dida_delta_preserves_local_rows_and_is_idempotent() {
     app.todos.items = vec![TodoItem::new("same"), TodoItem {
         reminded: true, reminded_on: Some("2026-12-30".into()), request_id: Some("local".into()),
         message_id: Some(42), source_image: Some("source.png".into()), ..TodoItem::new("same")
-    }];
+    }, TodoItem { done_on: Some("2026-12-29".into()), ..TodoItem::new("history") }];
     let snap = app.prepare_dida_snapshot();
     assert_ne!(snap.todos[0].sync_id, snap.todos[1].sync_id);
-    assert_eq!(model::TodoList::load().items[1].sync_id, snap.todos[1].sync_id);
+    assert!(snap.todos[2].sync_id.is_none());
+    let saved = model::TodoList::load();
+    assert_eq!(saved.items[1].sync_id, snap.todos[1].sync_id);
+    assert!(saved.items[2].sync_id.is_none());
     app.todos.items.push(TodoItem::new("added after snapshot"));
     app.editing = Some(1);
     let event = LocalEvent {
@@ -7268,7 +7271,9 @@ fn dida_delta_preserves_local_rows_and_is_idempotent() {
     assert_eq!(item.message_id, Some(42));
     assert_eq!(item.source_image, snap.todos[1].source_image);
     assert!(!item.reminded && item.reminded_on.is_none());
-    assert_eq!(app.todos.items[1].text, "added after snapshot");
+    assert_eq!(app.todos.items[1].text, "history");
+    assert_eq!(app.todos.items[1].done_on.as_deref(), Some("2026-12-29"));
+    assert_eq!(app.todos.items[2].text, "added after snapshot");
     assert_eq!(app.dida_local_events(), vec![event.clone()]);
     assert!(!app.dida_event(synced()));
 }

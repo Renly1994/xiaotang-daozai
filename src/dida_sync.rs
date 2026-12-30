@@ -1,7 +1,7 @@
 //! Dida365 Open API v1. Only the worker owns the sync file. The UI owns native
 //! todos and calendar entries and applies a delta against its snapshot revision.
 use crate::model::{self, TodoItem, REPEAT_ALL};
-use chrono::{DateTime, Local, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -23,17 +23,17 @@ pub mod secrets {
 
     fn entry() -> Result<keyring::Entry, String> {
         keyring::Entry::new(SERVICE_NAME, ACCOUNT_NAME)
-            .map_err(|_| crate::tr!("凭据管理器不可用", "Credential Manager is unavailable.").into())
+            .map_err(|_| crate::tr!("Windows 凭据管理器不可用", "Windows Credential Manager is unavailable").into())
     }
 
     pub fn save(token: &str) -> Result<(), String> {
         entry()?.set_password(token)
-            .map_err(|_| crate::tr!("无法保存滴答清单令牌", "Could not save the Dida365 token.").into())
+            .map_err(|_| crate::tr!("无法保存滴答清单密钥", "Could not save the Dida365 token").into())
     }
 
     pub fn load() -> Result<String, String> {
         entry()?.get_password()
-            .map_err(|_| crate::tr!("请重新连接滴答清单", "Please reconnect Dida365.").into())
+            .map_err(|_| crate::tr!("请重新连接滴答清单", "Please reconnect to Dida365").into())
     }
 
     pub fn delete() {
@@ -50,7 +50,7 @@ pub mod secrets {
 #[cfg(not(windows))]
 pub mod secrets {
     fn unsupported() -> String {
-        crate::tr!("仅 Windows 支持凭据管理器", "Credential Manager is only available on Windows.").into()
+        crate::tr!("仅可在 Windows 上保存密钥", "Tokens can only be saved on Windows").into()
     }
     pub fn save(_token: &str) -> Result<(), String> { Err(unsupported()) }
     pub fn load() -> Result<String, String> { Err(unsupported()) }
@@ -123,7 +123,7 @@ impl From<&LocalEvent> for crate::local_calendar::Entry {
 #[derive(Clone, Debug)]
 pub struct LocalSnapshot {
     pub rev: u64,
-    /// Assign and persist a unique sync_id on each native todo before enqueueing.
+    /// Assign and persist a unique sync_id on each eligible todo before enqueueing.
     /// A worker receiving a copy cannot safely identify two identical unkeyed rows.
     pub todos: Vec<TodoItem>,
     pub events: Vec<LocalEvent>,
@@ -213,6 +213,10 @@ pub fn generate_local_todo_id() -> String {
     format!("td-{}-{nanos}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+pub(crate) fn is_completed_one_off(todo: &TodoItem) -> bool {
+    !todo.is_repeating() && todo.done_on.is_some()
+}
+
 pub fn local_fingerprint(todos: &[TodoItem], events: &[LocalEvent]) -> u64 {
     // Length prefixes distinguish adjacent fields, None and an empty string.
     let mut hash = 0xcbf29ce484222325_u64;
@@ -296,17 +300,17 @@ pub enum ApiError {
 
 impl ApiError {
     fn offline() -> Self {
-        Self::Offline(crate::tr!("无法连接滴答清单，请检查网络", "Could not reach Dida365. Check your connection.").into())
+        Self::Offline(crate::tr!("无法连接滴答清单，请检查网络", "Could not reach Dida365. Check your connection").into())
     }
 
     fn invalid_response() -> Self {
-        Self::Other(crate::tr!("滴答清单返回的数据无效", "Invalid response from Dida365.").into())
+        Self::Other(crate::tr!("无法识别滴答清单返回的数据", "Could not read the response from Dida365").into())
     }
 
     fn message(&self) -> String {
         match self {
             Self::Auth(s) | Self::Offline(s) | Self::Other(s) => s.clone(),
-            Self::RateLimited => crate::tr!("滴答清单请求过于频繁，请稍后重试", "Dida365 rate limit reached. Try again later.").into(),
+            Self::RateLimited => crate::tr!("滴答清单请求过于频繁，请稍后重试", "Too many requests to Dida365. Try again later").into(),
         }
     }
 }
@@ -340,7 +344,7 @@ impl HttpDidaApi {
         -> Result<Option<ureq::Response>, ApiError>
     {
         if self.token.is_empty() || !self.token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(ApiError::Auth(crate::tr!("请检查滴答清单令牌", "Check the Dida365 token.").into()));
+            return Err(ApiError::Auth(crate::tr!("请检查滴答清单密钥", "Check your Dida365 token").into()));
         }
         let request = self.agent.request(method, &format!("{DEFAULT_BASE_URL}{path}"))
             .set("Authorization", &format!("Bearer {}", self.token))
@@ -359,7 +363,7 @@ impl HttpDidaApi {
         match response.status() {
             200..=299 => Ok(Some(response)),
             404 if allow_missing => Ok(None),
-            401 | 403 => Err(ApiError::Auth(crate::tr!("滴答清单授权已失效，请重新连接", "Dida365 authorization failed. Please reconnect.").into())),
+            401 | 403 => Err(ApiError::Auth(crate::tr!("滴答清单密钥无效，请重新连接", "Dida365 rejected the token. Please reconnect").into())),
             429 => Err(ApiError::RateLimited),
             code => {
                 if code == 500 {
@@ -369,7 +373,7 @@ impl HttpDidaApi {
                         return Err(ApiError::RateLimited);
                     }
                 }
-                Err(ApiError::Other(crate::tr!("滴答清单请求失败（HTTP {code}）", "Dida365 request failed (HTTP {code}).";)))
+                Err(ApiError::Other(crate::tr!("滴答清单请求失败（{code}）", "Dida365 request failed ({code})";)))
             }
         }
     }
@@ -470,7 +474,7 @@ fn timestamp(date: Option<&str>) -> Option<i64> {
 }
 
 fn invalid_date() -> ApiError {
-    ApiError::Other(crate::tr!("请检查待办或日程的日期和时区", "Check the task or event date and time zone.").into())
+    ApiError::Other(crate::tr!("请检查待办或日程的日期和时区", "Check the date and time zone for this task or event").into())
 }
 
 fn wire_time(seconds: i64, tz: Tz) -> Result<String, ApiError> {
@@ -529,14 +533,40 @@ fn trigger(minutes: u32) -> String {
     if minutes == 0 { "TRIGGER:PT0S".into() } else { format!("TRIGGER:-PT{minutes}M") }
 }
 
-fn block_times(task: &DidaTask) -> Option<(i64, i64)> {
-    let start = timestamp(task.start_date.as_deref())?;
-    let end = timestamp(task.due_date.as_deref())?;
+// Dida's all-day due date includes the last day. Either date can stand alone.
+fn block_bounds(task: &DidaTask) -> Option<(i64, i64)> {
+    let start = timestamp(task.start_date.as_deref());
+    let due = timestamp(task.due_date.as_deref());
+    if task.is_all_day == Some(true) {
+        let start = start.or(due)?;
+        return Some((start, due.unwrap_or(start)));
+    }
+    let (start, end) = (start?, due?);
     (start < end).then_some((start, end))
 }
 
 pub fn is_time_block(task: &DidaTask) -> bool {
-    block_times(task).is_some()
+    block_bounds(task).is_some()
+}
+
+fn all_day_dates(start: i64, last: i64, tz: Tz) -> Option<(NaiveDate, NaiveDate)> {
+    let first = DateTime::from_timestamp(start, 0)?.with_timezone(&tz).date_naive();
+    let last = DateTime::from_timestamp(last, 0)?.with_timezone(&tz).date_naive();
+    Some((first, last.max(first)))
+}
+
+fn midnight(day: NaiveDate, tz: Tz) -> Option<DateTime<Tz>> {
+    day.and_hms_opt(0, 0, 0)?.and_local_timezone(tz).earliest()
+}
+
+fn block_times(task: &DidaTask, tz: Tz) -> Option<(i64, i64)> {
+    let (start, due) = block_bounds(task)?;
+    if task.is_all_day != Some(true) { return Some((start, due)); }
+    let (first, last) = all_day_dates(start, due, tz)?;
+    // Advance the calendar date, since a local day need not last 24 hours.
+    let start = midnight(first, tz)?.timestamp();
+    let end = midnight(last.succ_opt()?, tz)?.timestamp();
+    (start < end).then_some((start, end))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -570,13 +600,12 @@ impl Shared {
 
     fn remote(task: &DidaTask, tz: Tz) -> Self {
         let all_day = task.is_all_day.unwrap_or(false);
-        let schedule = if let Some((start, end)) = block_times(task) {
+        let schedule = if let Some((start, end)) = block_times(task, tz) {
             Schedule::Event {
                 start, end, all_day,
                 reminder: task.reminders.iter().flatten().find_map(|r| reminder_minutes(r)),
             }
         } else {
-            // A single all-day date is deliberately invisible to native alarms.
             let due = if all_day { None } else {
                 task.due_date.as_deref().and_then(parse_date)
                     .or_else(|| task.start_date.as_deref().and_then(parse_date))
@@ -784,7 +813,7 @@ fn state_path() -> PathBuf {
 
 impl SyncStateFile {
     fn read(path: &Path) -> Result<Self, ApiError> {
-        let error = || ApiError::Other(crate::tr!("无法读取滴答清单同步记录", "Could not read the Dida365 sync history.").into());
+        let error = || ApiError::Other(crate::tr!("无法读取滴答清单同步记录", "Could not read the Dida365 sync history").into());
         match fs::read(path) {
             Ok(bytes) => {
                 let state: Self = serde_json::from_slice(&bytes).map_err(|_| error())?;
@@ -797,7 +826,7 @@ impl SyncStateFile {
     }
 
     fn save(&self, path: &Path) -> Result<(), ApiError> {
-        let error = || ApiError::Other(crate::tr!("无法保存滴答清单同步记录，请检查磁盘和权限", "Could not save the Dida365 sync history. Check disk space and permissions.").into());
+        let error = || ApiError::Other(crate::tr!("无法保存滴答清单同步记录，请检查磁盘空间和权限", "Could not save the Dida365 sync history. Check disk space and permissions").into());
         let body = serde_json::to_vec(self).map_err(|_| error())?;
         if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|_| error())?; }
         model::atomic_write(path, &body).map_err(|_| error())
@@ -824,9 +853,17 @@ fn payload(mut task: DidaTask, desired: &Shared, tz: Tz) -> Result<DidaTask, Api
         }
         Schedule::Event { start, end, all_day, reminder } => {
             if start >= end { return Err(invalid_date()); }
-            // local_calendar already uses an exclusive all-day end.
-            task.start_date = Some(wire_time(*start, tz)?);
-            task.due_date = Some(wire_time(*end, tz)?);
+            if *all_day {
+                // The last second before the exclusive end belongs to the final included day.
+                let (first, last) = all_day_dates(*start, *end - 1, tz).ok_or_else(invalid_date)?;
+                let wire_day = |day| midnight(day, tz).ok_or_else(invalid_date)
+                    .map(|dt| dt.format(WIRE_DATE).to_string());
+                task.start_date = Some(wire_day(first)?);
+                task.due_date = Some(wire_day(last)?);
+            } else {
+                task.start_date = Some(wire_time(*start, tz)?);
+                task.due_date = Some(wire_time(*end, tz)?);
+            }
             task.time_zone = Some(tz.to_string());
             task.is_all_day = Some(*all_day);
             let current = task.reminders.iter().flatten().find_map(|s| reminder_minutes(s));
@@ -879,13 +916,21 @@ fn scan<'a>(state: &mut SyncStateFile, cfg: &SyncConfig, snapshot: &'a LocalSnap
     -> Result<LocalIndex<'a>, ApiError>
 {
     let mut index = HashMap::new();
-    let mut keys = Vec::new();
+    let known: HashMap<_, _> = state.mappings.iter()
+        .map(|m| ((m.local_kind, m.local_id.as_str()), m)).collect();
+    let mut new_keys = Vec::new();
     let mut insert = |kind: LocalKind, id: &str, item: Native<'a>| {
-        let key = (kind, id.to_owned());
-        if id.is_empty() || index.insert(key.clone(), item).is_some() {
-            return Err(ApiError::Other(crate::tr!("本地同步标识缺失或重复", "A local sync ID is missing or duplicated.").into()));
+        let mapping = known.get(&(kind, id));
+        // Keep history local. Active mappings still need to send completions.
+        if mapping.is_none_or(|m| m.tombstone)
+            && matches!(item, Native::Todo(todo) if is_completed_one_off(todo))
+        {
+            return Ok(());
         }
-        keys.push(key);
+        if id.is_empty() || index.insert((kind, id.to_owned()), item).is_some() {
+            return Err(ApiError::Other(crate::tr!("无法识别本地待办或日程", "Could not identify a local task or event").into()));
+        }
+        if mapping.is_none() { new_keys.push((kind, id.to_owned())); }
         Ok(())
     };
     // The UI assigns and saves stable IDs before submitting its snapshot.
@@ -895,12 +940,9 @@ fn scan<'a>(state: &mut SyncStateFile, cfg: &SyncConfig, snapshot: &'a LocalSnap
     for event in &snapshot.events {
         insert(LocalKind::Event, &event.uid, Native::Event(event))?;
     }
-    let mut known = HashSet::new();
     state.mappings.retain_mut(|m| {
-        let key = (m.local_kind, m.local_id.clone());
-        known.insert(key.clone());
         if m.tombstone { return true; }
-        let Some(&native) = index.get(&key) else {
+        let Some(&native) = index.get(&(m.local_kind, m.local_id.clone())) else {
             if m.dida_task_id.is_none() { return false; }
             m.pending_op = Some(PendingOp::Delete);
             return true;
@@ -922,9 +964,11 @@ fn scan<'a>(state: &mut SyncStateFile, cfg: &SyncConfig, snapshot: &'a LocalSnap
         };
         true
     });
-    for (kind, id) in keys.into_iter().filter(|key| !known.contains(key)) {
-        let mut m = SyncMapping::new(kind, id.clone(), cfg.default_project.clone());
-        if let Native::Todo(todo) = index[&(kind, id)] {
+    for key in new_keys {
+        let native = index[&key];
+        let (kind, id) = key;
+        let mut m = SyncMapping::new(kind, id, cfg.default_project.clone());
+        if let Native::Todo(todo) = native {
             if todo.done_for(&snapshot.today) { m.pending_done_on.clone_from(&todo.done_on); }
         }
         state.mappings.push(m);
@@ -1107,7 +1151,7 @@ impl Pass<'_> {
                 !self.claimed.contains(&t.id) && !receipt.previous_ids.contains(&t.id)
                     && Shared::remote(t, self.tz) == receipt.sent
             });
-            let error = || ApiError::Other(crate::tr!("滴答清单已接收任务，等待确认任务编号", "Dida365 accepted the task. Waiting for its ID.").into());
+            let error = || ApiError::Other(crate::tr!("已发送到滴答清单，等待确认", "Sent to Dida365, waiting for confirmation").into());
             let task = candidates.next().ok_or_else(error)?;
             if candidates.next().is_some() { return Err(error()); }
             task
@@ -1294,7 +1338,7 @@ impl Service {
         let errors = tx.clone();
         if std::thread::Builder::new().name("daozai-dida".into()).spawn(move || run(rx, tx)).is_err() {
             let _ = errors.send(Event::Failed {
-                message: crate::tr!("无法启动滴答清单同步线程", "Could not start the Dida365 sync worker.").into(),
+                message: crate::tr!("无法启动滴答清单同步", "Could not start syncing with Dida365").into(),
                 auth_failed: false,
             });
         }
@@ -1329,7 +1373,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>) {
             };
             if secrets::has_token() || !removed {
                 let _ = tx.send(Event::Failed {
-                    message: crate::tr!("未能清除滴答清单连接信息", "Could not clear the Dida365 connection data.").into(),
+                    message: crate::tr!("无法清除滴答清单的连接信息", "Could not clear the Dida365 connection details").into(),
                     auth_failed: false,
                 });
             } else {
@@ -1363,7 +1407,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>) {
                     .and_then(|projects| secrets::save(token).map(|()| projects).map_err(ApiError::Other));
                 match result {
                     Ok(projects) => {
-                        let message = crate::tr!("已连接滴答清单", "Connected to Dida365.").into();
+                        let message = crate::tr!("已连接滴答清单", "Connected to Dida365").into();
                         let _ = tx.send(Event::TokenTested { ok: true, message, projects });
                         (api, cfg, snapshot)
                     }
@@ -1381,7 +1425,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>) {
         let event = match reconcile_with_api(&mut api, &cfg, &snapshot) {
             Ok(report) => Event::Synced {
                 base_rev: snapshot.rev, delta: report.delta, projects: report.projects,
-                status: crate::tr!("已同步 {} 条待办、{} 个日程", "Synced {} tasks and {} events."; report.synced_todos, report.synced_events),
+                status: crate::tr!("已同步 {} 条待办、{} 个日程", "Synced {} tasks and {} events"; report.synced_todos, report.synced_events),
                 at: Local::now().format("%m-%d %H:%M").to_string(),
             },
             Err(e) => {
@@ -1400,6 +1444,9 @@ mod tests {
     use super::*;
 
     const TODAY: &str = "2026-12-30";
+    const DAY: &str = "2026-12-30T00:00:00+0800";
+    const NEXT_DAY: &str = "2026-12-31T00:00:00+0800";
+    const NEW_YEAR: &str = "2027-01-01T00:00:00+0800";
     const DATE: &str = "2026-12-30T09:00:00+0800";
     const NEXT: &str = "2026-12-31T09:00:00+0800";
     const WEEK: &str = "2027-01-06T09:00:00+0800";
@@ -1545,6 +1592,55 @@ mod tests {
         local.todos = delta.todo_upserts;
         local.events = delta.event_upserts;
         local
+    }
+
+    #[test]
+    fn completed_one_offs_stay_local_until_reopened() {
+        let store = Store::new();
+        let mut api = MockDidaApi::default();
+        let mut local = snapshot();
+        local.todos.push(TodoItem {
+            sync_id: Some(generate_local_todo_id()), done_on: Some("2026-12-29".into()),
+            ..TodoItem::new("yesterday")
+        });
+        local.todos.push(TodoItem { done_on: Some(TODAY.into()), ..TodoItem::new("today") });
+        let report = store.sync(&mut api, &local).unwrap();
+        assert!(report.delta.is_empty());
+        assert_eq!(report.synced_todos, 0);
+        assert!(store.state().mappings.is_empty());
+        assert_eq!((api.creates, api.completes.len()), (0, 0));
+
+        local.todos[0].done_on = None;
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert_eq!(api.creates, 1);
+        assert_eq!(store.state().mappings.len(), 1);
+        local.todos[0].done_on = Some(TODAY.into());
+        let (queued, _) = queue_local(&config(), &local, &store.0).unwrap();
+        assert_eq!(queued.mappings[0].pending_op, Some(PendingOp::Complete));
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert_eq!(api.completes, ["new1"]);
+        assert_eq!(api.creates, 1);
+        assert_eq!(api.tasks["new1"].status, 2);
+    }
+
+    #[test]
+    fn completed_recurring_todo_still_syncs_on_first_connect() {
+        let store = Store::new();
+        let mut api = MockDidaApi { next_due: Some(NEXT.into()), ..MockDidaApi::default() };
+        let mut local = snapshot();
+        local.todos.push(TodoItem {
+            sync_id: Some(generate_local_todo_id()), done_on: Some(TODAY.into()),
+            repeat: REPEAT_ALL, due: Some("2026-12-30 09:00".into()), ..TodoItem::new("daily")
+        });
+        let report = store.sync(&mut api, &local).unwrap();
+        assert_eq!((report.synced_todos, api.creates), (1, 1));
+        assert_eq!(api.completes, ["new1"]);
+        assert_eq!(report.delta.todo_upserts.len(), 1);
+        let next = &report.delta.todo_upserts[0];
+        assert_eq!(next.sync_id, local.todos[0].sync_id);
+        assert_eq!(next.done_on.as_deref(), Some(TODAY));
+        assert_eq!(next.due.as_deref(), Some("2026-12-31 09:00"));
     }
 
     #[test]
@@ -1757,12 +1853,104 @@ mod tests {
     }
 
     #[test]
-    fn time_blocks_and_all_day_todos_round_trip() {
+    fn single_day_task_round_trips_with_equal_inclusive_dates() {
         let store = Store::new();
-        let day = "2026-12-30T00:00:00+0800";
-        let next_day = "2026-12-31T00:00:00+0800";
         let single = DidaTask {
-            start_date: Some(day.into()), due_date: Some(day.into()), is_all_day: Some(true),
+            start_date: Some(DAY.into()), due_date: Some(DAY.into()), is_all_day: Some(true),
+            reminders: Some(vec![trigger(0)]), ..task("single")
+        };
+        assert!(is_time_block(&single));
+        let mut api = MockDidaApi::with(vec![single]);
+        let mut local = import(&store, &mut api);
+        assert!(local.todos.is_empty());
+        assert_eq!(local.events, vec![LocalEvent {
+            uid: "dida-single".into(), title: "Task single".into(),
+            start: timestamp(Some(DAY)).unwrap(), end: timestamp(Some(NEXT_DAY)).unwrap(),
+            all_day: true, reminder: Some(0), join: None,
+        }]);
+
+        // Force a real update so the wire assertions cannot pass on the original response.
+        local.events[0].title = "renamed".into();
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert_eq!(api.updates.len(), 1);
+        let sent = &api.updates[0];
+        assert_eq!(sent.start_date.as_deref(), Some(DAY));
+        assert_eq!(sent.due_date.as_deref(), Some(DAY));
+        assert_eq!(sent.is_all_day, Some(true));
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert_eq!((api.creates, api.updates.len()), (0, 1));
+    }
+
+    #[test]
+    fn two_day_local_event_round_trips_across_new_year() {
+        let store = Store::new();
+        let mut api = MockDidaApi::default();
+        let mut local = snapshot();
+        let event = LocalEvent {
+            uid: "local".into(), title: "holiday".into(),
+            start: timestamp(Some(DAY)).unwrap(), end: timestamp(Some(NEW_YEAR)).unwrap(),
+            all_day: true, reminder: Some(15), join: None,
+        };
+        local.events.push(event.clone());
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert_eq!(api.creates, 1);
+        let sent = &api.tasks["new1"];
+        assert_eq!(sent.start_date.as_deref(), Some(DAY));
+        assert_eq!(sent.due_date.as_deref(), Some(NEXT_DAY));
+        assert_eq!(sent.is_all_day, Some(true));
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert!(api.updates.is_empty());
+
+        // A fresh import has its own UID and cannot reuse the local mapping's dates.
+        let imported = import(&Store::new(), &mut api);
+        assert!(imported.todos.is_empty());
+        assert_eq!(imported.events, vec![LocalEvent { uid: "dida-new1".into(), ..event }]);
+    }
+
+    #[test]
+    fn all_day_dates_use_the_sync_zone_and_fall_back_to_either_endpoint() {
+        let tz = chrono_tz::Asia::Shanghai;
+        let utc = "2026-12-29T16:00:00Z";
+        for (start, due) in [
+            (Some(utc), None), (None, Some(utc)), (Some("bad"), Some(utc)),
+            (Some(utc), Some("bad")), (Some(DATE), Some("2026-12-29T00:00:00+0800")),
+        ] {
+            let task = DidaTask {
+                start_date: start.map(str::to_owned), due_date: due.map(str::to_owned),
+                is_all_day: Some(true), ..task("fallback")
+            };
+            assert!(is_time_block(&task));
+            assert_eq!(Shared::remote(&task, tz).schedule, Schedule::Event {
+                start: timestamp(Some(DAY)).unwrap(), end: timestamp(Some(NEXT_DAY)).unwrap(),
+                all_day: true, reminder: None,
+            });
+        }
+        let undated = DidaTask { is_all_day: Some(true), repeat_flag: repeat_flag(4), ..task("undated") };
+        assert!(!is_time_block(&undated));
+        assert_eq!(Shared::remote(&undated, tz).schedule, Schedule::Todo { due: None, repeat: 4 });
+    }
+
+    #[test]
+    fn all_day_midnights_follow_daylight_saving_time() {
+        let tz = chrono_tz::America::New_York;
+        let day = "2026-03-08T00:00:00-0500";
+        let task = DidaTask { due_date: Some(day.into()), is_all_day: Some(true), ..task("dst") };
+        let shared = Shared::remote(&task, tz);
+        assert_eq!(shared.schedule, Schedule::Event {
+            start: timestamp(Some(day)).unwrap(),
+            end: timestamp(Some("2026-03-09T00:00:00-0400")).unwrap(),
+            all_day: true, reminder: None,
+        });
+        let sent = payload(task, &shared, tz).unwrap();
+        assert_eq!(sent.start_date.as_deref(), Some(day));
+        assert_eq!(sent.due_date.as_deref(), Some(day));
+    }
+
+    #[test]
+    fn timed_blocks_all_day_events_and_point_todos_round_trip() {
+        let store = Store::new();
+        let single = DidaTask {
+            start_date: Some(DATE.into()), due_date: Some(DATE.into()), is_all_day: Some(false),
             ..task("single")
         };
         let block = DidaTask {
@@ -1770,7 +1958,7 @@ mod tests {
             is_all_day: Some(false), reminders: Some(vec![trigger(15)]), ..task("block")
         };
         let all_day = DidaTask {
-            start_date: Some(day.into()), due_date: Some(next_day.into()), is_all_day: Some(true),
+            start_date: Some(DAY.into()), due_date: Some(NEXT_DAY.into()), is_all_day: Some(true),
             reminders: Some(vec![trigger(0)]), ..task("day")
         };
         let point = DidaTask { due_date: Some(DATE.into()), ..task("point") };
@@ -1779,25 +1967,29 @@ mod tests {
         let mut api = MockDidaApi::with(vec![single, block, all_day, point, task("none")]);
         let mut local = import(&store, &mut api);
         assert_eq!((local.todos.len(), local.events.len()), (3, 2));
-        assert!(local.todos[0].due.is_none() && local.todos[2].due.is_none());
+        assert!(local.todos[0].due.is_none());
         assert_eq!(local.todos[1].due.as_deref(), Some("2026-12-30 09:00"));
+        assert_eq!(local.todos[2].due.as_deref(), Some("2026-12-30 09:00"));
         assert_eq!(local.events[0].uid, "dida-block");
         assert_eq!(local.events[0].reminder, Some(15));
         assert_eq!(local.events[1].reminder, Some(0));
-        assert_eq!(local.events[1].end - local.events[1].start, 86400);
+        assert_eq!(local.events[1].end, timestamp(Some(NEW_YEAR)).unwrap());
         local.events[0].join = Some("https://example.org/meeting".into());
         for event in &local.events {
             assert_eq!(LocalEvent::from_entry(&event.to_entry()), *event);
         }
-        local.todos[2].text = "still all-day".into();
+        local.todos[2].text = "still a todo".into();
         local.events[0].reminder = Some(0);
         local.events[1].title = "exclusive end".into();
         assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
-        assert_eq!(api.tasks["single"].start_date.as_deref(), Some(day));
-        assert_eq!(api.tasks["single"].due_date.as_deref(), Some(day));
-        assert_eq!(api.tasks["single"].is_all_day, Some(true));
+        assert_eq!(api.tasks["single"].start_date.as_deref(), Some(DATE));
+        assert_eq!(api.tasks["single"].due_date.as_deref(), Some(DATE));
+        assert_eq!(api.tasks["single"].is_all_day, Some(false));
+        assert_eq!(api.tasks["block"].start_date.as_deref(), Some(DATE));
+        assert_eq!(api.tasks["block"].due_date.as_deref(), Some("2026-12-30T10:00:00+0800"));
+        assert_eq!(api.tasks["block"].is_all_day, Some(false));
         assert_eq!(api.tasks["block"].reminders.as_ref().unwrap()[0], "TRIGGER:PT0S");
-        assert_eq!(api.tasks["day"].due_date.as_deref(), Some(next_day));
+        assert_eq!(api.tasks["day"].due_date.as_deref(), Some(NEXT_DAY));
         assert_eq!(api.tasks["day"].is_all_day, Some(true));
         api.tasks.get_mut("block").unwrap().title = "moved title".into();
         let delta = store.sync(&mut api, &local).unwrap().delta;

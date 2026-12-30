@@ -168,7 +168,7 @@ impl Shell {
         }
     }
 
-    // 验证令牌也会触发首次同步，三种入口共用快照、指纹和轮询时钟。
+    // 验证密钥也会触发首次同步，三种入口共用快照、指纹和轮询时钟。
     fn send_dida_snapshot(&mut self, token: Option<String>) {
         let Some(service) = &self.dida else {
             if token.is_some() {
@@ -1652,7 +1652,7 @@ impl eframe::App for Shell {
                 Cmd::DidaTestToken(token) => {
                     if cal_demo {
                         self.app.dida_event(daozai::dida_sync::Event::Failed {
-                            message: daozai::tr!("演示模式下无法验证滴答清单令牌。", "Cannot verify a Dida365 token in demo mode.").into(),
+                            message: daozai::tr!("演示模式下无法验证滴答清单密钥", "Cannot verify a Dida365 token in demo mode").into(),
                             auth_failed: false,
                         });
                     } else {

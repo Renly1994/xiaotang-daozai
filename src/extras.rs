@@ -3095,23 +3095,23 @@ impl App {
     }
 
     fn dida_sync_settings(&mut self, ui: &mut egui::Ui) {
-        settings_label(ui, crate::tr!("滴答清单双向同步", "Dida365 Two-Way Sync"));
+        settings_label(ui, crate::tr!("滴答清单", "Dida365"));
         settings_card(ui, |ui| {
-            setting_row(ui, crate::tr!("启用滴答清单同步", "Enable Dida365 Sync"),
-                crate::tr!("双向同步本机待办和日历时间块", "Sync local tasks and calendar time blocks both ways"),
+            setting_row(ui, crate::tr!("同步滴答清单", "Sync Dida365"),
+                crate::tr!("与岛仔待办和本机日程双向同步", "Two-way sync with Daozai tasks and local calendar"),
                 &mut self.settings.dida_enabled);
             ui.separator();
             if !self.dida.connected || self.dida.editing_token {
                 settings_hint(ui, crate::tr!(
-                    "API 令牌通过 keyring 安全保存在 Windows 凭据管理器中，不会写入明文文件或日志。验证成功后会立即同步一次。",
-                    "The API token is stored securely in Windows Credential Manager via keyring, never in plain-text files or logs. The first sync starts after verification."
+                    "密钥只保存在 Windows 凭据管理器中，不会写入本地文件或日志",
+                    "Your token is saved only in Windows Credential Manager, never in local files or logs"
                 ));
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - ui.spacing().item_spacing.x - 54.0).max(80.0);
                     ui.add_sized([width, 30.0], egui::TextEdit::singleline(&mut self.dida.token_input)
                         .vertical_align(egui::Align::Center)
                         .password(!self.dida.show_token)
-                        .hint_text(crate::tr!("粘贴滴答清单 API 令牌", "Paste Dida365 API token")));
+                        .hint_text(crate::tr!("粘贴滴答清单 API 密钥", "Paste Dida365 API token")));
                     let label = if self.dida.show_token { crate::tr!("隐藏", "Hide") } else { crate::tr!("显示", "Show") };
                     if ui.add_sized([54.0, 30.0], egui::Button::new(label)).clicked() {
                         self.dida.show_token = !self.dida.show_token;
@@ -3134,7 +3134,7 @@ impl App {
                     }
                 });
             } else {
-                settings_hint(ui, crate::tr!("已连接滴答清单", "Connected to Dida365."));
+                settings_hint(ui, crate::tr!("已连接滴答清单", "Connected to Dida365"));
                 let busy = self.dida_is_busy();
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(self.settings.dida_enabled && !busy,
@@ -3142,7 +3142,7 @@ impl App {
                     {
                         self.pending.push(Cmd::DidaSyncNow);
                     }
-                    if ui.add_enabled(!busy, egui::Button::new(crate::tr!("更换令牌", "Change Token"))).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(crate::tr!("更换密钥", "Change Token"))).clicked() {
                         self.dida.editing_token = true;
                         self.dida.show_token = false;
                         self.dida.token_input.clear();
@@ -3156,7 +3156,7 @@ impl App {
                 ui.separator();
                 ui.add_enabled_ui(self.settings.dida_enabled, |ui| {
                     setting_row(ui, crate::tr!("自动同步", "Auto Sync"),
-                        crate::tr!("定时同步，本机有改动时提前同步", "Sync periodically and shortly after local changes"),
+                        crate::tr!("定时刷新，自动同步本地改动", "Refresh on schedule and push local changes automatically"),
                         &mut self.settings.dida_auto_sync);
                     ui.add_enabled_ui(self.settings.dida_auto_sync, |ui| {
                         settings_control_row_right(ui, crate::tr!("同步间隔", "Sync Interval"), |ui| {
@@ -3167,7 +3167,7 @@ impl App {
                             ], 62.0);
                         });
                     });
-                    settings_control_row_right(ui, crate::tr!("默认清单", "Default Project"), |ui| {
+                    settings_control_row_right(ui, crate::tr!("默认清单", "Default List"), |ui| {
                         let inbox = crate::tr!("收集箱", "Inbox");
                         let projects = self.dida.projects.iter().filter(|p| !p.closed && p.kind != "NOTE");
                         let selected = projects.clone().find(|p| p.id == self.settings.dida_default_project)
@@ -3188,9 +3188,9 @@ impl App {
                 let color = settings_color(ui.ctx(), Color32::from_rgb(255,125,125), Color32::from_rgb(184,34,34));
                 ui.add(egui::Label::new(egui::RichText::new(&self.dida.error).color(color)).wrap());
             } else if self.dida.testing {
-                settings_hint(ui, crate::tr!("正在验证滴答清单令牌…", "Verifying Dida365 token…"));
+                settings_hint(ui, crate::tr!("正在测试连接…", "Testing connection…"));
             } else if self.dida.syncing {
-                settings_hint(ui, crate::tr!("正在同步滴答清单…", "Syncing with Dida365…"));
+                settings_hint(ui, crate::tr!("正在同步…", "Syncing…"));
             } else {
                 match (self.dida.last_sync.as_str(), self.dida.status.as_str()) {
                     ("", "") => {}
