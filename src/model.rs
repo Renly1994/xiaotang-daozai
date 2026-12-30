@@ -571,6 +571,10 @@ pub struct Settings {
     pub calendar_read_tasks: bool,
     pub todo_sort_by_due: bool,
     pub calendar_tasks_auto_sync: bool,
+    pub dida_enabled: bool,
+    pub dida_auto_sync: bool,
+    pub dida_interval_secs: u32,
+    pub dida_default_project: String,
     /// 记录最近复制的文字（最近记录与固定条目均在本机保存）。
     pub clipboard_history: bool,
     pub clipboard_copy_tip: bool,
@@ -588,7 +592,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, taskbar_spot: TaskbarSpot::default(), taskbar: false, taskbar_pill: false, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_enabled: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey_minimal: false, expand_on_click: false, hover_switch_pages: false, wide_minimal_hover: false, bright_strip: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), music_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true,false], resident_only: [false; 2], hidden_settings_pages: [false; 13], page_order: [12,0,1,2,3,4,5,6,7,8,11,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, time_island_shortcut: Some(crate::app::FOCUS_PAGE), hide_page_arrows: false, hide_page_dots: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_rings: 0, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, clock_timezone: String::new(), resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_resident_low_only:false, bluetooth_resident_limit:20, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notification_duration_ds:45, message_light:true, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, browser_audio:false, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyrics_translation:false, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_strip: false, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, office_merged: [false; 3], office_size: Default::default(), office_auto_protect: true, office_event_progress: false, office_wrap: true, office_off_work: 1080, office_wrap_day: String::new(), office_hotkey: crate::office::DEFAULT_HOTKEY.into(), avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, water_banner_seconds: 8, serving_ml: 250, water_badge_records: false, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, todo_sort_by_due: false, calendar_tasks_auto_sync: true, clipboard_history: true, clipboard_copy_tip: false, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, taskbar_spot: TaskbarSpot::default(), taskbar: false, taskbar_pill: false, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_enabled: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey_minimal: false, expand_on_click: false, hover_switch_pages: false, wide_minimal_hover: false, bright_strip: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), music_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true,false], resident_only: [false; 2], hidden_settings_pages: [false; 13], page_order: [12,0,1,2,3,4,5,6,7,8,11,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, time_island_shortcut: Some(crate::app::FOCUS_PAGE), hide_page_arrows: false, hide_page_dots: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_rings: 0, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, clock_timezone: String::new(), resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_resident_low_only:false, bluetooth_resident_limit:20, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notification_duration_ds:45, message_light:true, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, browser_audio:false, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyrics_translation:false, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_strip: false, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, office_merged: [false; 3], office_size: Default::default(), office_auto_protect: true, office_event_progress: false, office_wrap: true, office_off_work: 1080, office_wrap_day: String::new(), office_hotkey: crate::office::DEFAULT_HOTKEY.into(), avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, water_banner_seconds: 8, serving_ml: 250, water_badge_records: false, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, todo_sort_by_due: false, calendar_tasks_auto_sync: true, dida_enabled: false, dida_auto_sync: true, dida_interval_secs: 60, dida_default_project: String::new(), clipboard_history: true, clipboard_copy_tip: false, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
     }
 }
 
@@ -858,6 +862,10 @@ impl Settings {
                 "calendar_read_tasks" => s.calendar_read_tasks = v == "1",
                 "todo_sort_by_due" => s.todo_sort_by_due = v == "1",
                 "calendar_tasks_auto_sync" => tasks_auto_sync = Some(v != "0"),
+                "dida_enabled" => s.dida_enabled = v == "1",
+                "dida_auto_sync" => s.dida_auto_sync = v != "0",
+                "dida_interval_secs" => s.dida_interval_secs = v.parse::<u32>().unwrap_or(60).clamp(20, 3600),
+                "dida_default_project" => s.dida_default_project = v,
                 "clipboard_history" => s.clipboard_history = v != "0",
                 "clipboard_copy_tip" => s.clipboard_copy_tip = v == "1",
                 "weather_city" => s.weather_city = v.trim().to_string(),
@@ -1042,6 +1050,10 @@ impl Settings {
                 ("calendar_read_tasks".into(), (self.calendar_read_tasks as u8).to_string()),
                 ("todo_sort_by_due".into(), (self.todo_sort_by_due as u8).to_string()),
                 ("calendar_tasks_auto_sync".into(), (self.calendar_tasks_auto_sync as u8).to_string()),
+                ("dida_enabled".into(), (self.dida_enabled as u8).to_string()),
+                ("dida_auto_sync".into(), (self.dida_auto_sync as u8).to_string()),
+                ("dida_interval_secs".into(), self.dida_interval_secs.to_string()),
+                ("dida_default_project".into(), self.dida_default_project.clone()),
                 ("clipboard_history".into(), (self.clipboard_history as u8).to_string()),
                 ("clipboard_copy_tip".into(), (self.clipboard_copy_tip as u8).to_string()),
                 ("weather_city".into(), self.weather_city.clone()),
@@ -1115,6 +1127,8 @@ pub struct TodoItem {
     pub message_id: Option<u128>,
     /// 从截图确认的待办保留原图位置，不复制图像。
     pub source_image: Option<PathBuf>,
+    /// 启用滴答清单（Dida365）等外部双向同步时使用的稳定本地 ID，默认为 None。
+    pub sync_id: Option<String>,
 }
 
 pub const WEEKDAY_NAMES: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
@@ -1237,6 +1251,8 @@ impl TodoList {
                             .and_then(|b| String::from_utf8(b).ok()).map(PathBuf::from);
                         (path, flag)
                     });
+                let (sync_id, flag) = flag.strip_prefix("@sync:").and_then(|rest| rest.split_once(':'))
+                    .map_or((None, flag), |(id, flag)| ((!id.is_empty()).then(|| id.to_owned()), flag));
                 let (request_id, flag) = flag.strip_prefix("@mcp:").and_then(|rest| rest.split_once(':'))
                     .map_or((None, flag), |(id, flag)| (Some(id.to_owned()), flag));
                 let (message_id, flag) = flag.strip_prefix("@msg:").and_then(|rest| rest.split_once(':'))
@@ -1268,6 +1284,7 @@ impl TodoList {
                     request_id,
                     message_id,
                     source_image,
+                    sync_id,
                 });
             }
         }
@@ -1308,6 +1325,10 @@ impl TodoList {
                 let line = match &i.request_id {
                     Some(id) => format!("@mcp:{id}:{line}"),
                     None => line,
+                };
+                let line = match i.sync_id.as_ref().map(|id| id.replace([':', '|', '\r', '\n'], "")) {
+                    Some(id) if !id.is_empty() => format!("@sync:{id}:{line}"),
+                    _ => line,
                 };
                 match &i.source_image {
                     Some(path) => {
@@ -1529,6 +1550,69 @@ mod tests {
         assert_eq!(recovered.items[0].text, "@due: 复查合同");
         assert_eq!(recovered.items[1].due.as_deref(), Some("2026-12-05 09:00"));
         assert!(recovered.items[1].reminded && recovered.items[1].done_on.is_some());
+    }
+
+    #[test]
+    fn todo_sync_id_preserves_legacy_format_and_round_trips_with_metadata() {
+        let mut list = TodoList { items: vec![TodoItem {
+            due: Some("2026-11-02 09:30".into()),
+            request_id: Some("req-1".into()),
+            message_id: Some(0x0123456789abcdef0123456789abcdef),
+            source_image: Some("a.png".into()),
+            ..TodoItem::new("开会")
+        }] };
+        let legacy = "@image:YS5wbmc=:@mcp:req-1:@msg:0123456789abcdef0123456789abcdef:o|-|@due:2026-11-02 09:30|0|开会\n";
+        assert!(list.items[0].sync_id.is_none());
+        assert_eq!(list.serialize(), legacy);
+        assert!(TodoList::parse(legacy).items[0].sync_id.is_none());
+
+        list.items[0].sync_id = Some("td-123".into());
+        let encoded = list.serialize();
+        assert_eq!(encoded, legacy.replace("@mcp:", "@sync:td-123:@mcp:"));
+        let restored = TodoList::parse(&encoded);
+        assert_eq!(restored.items[0].sync_id.as_deref(), Some("td-123"));
+        assert_eq!(restored.items[0].due, list.items[0].due);
+        assert_eq!(restored.serialize(), encoded);
+
+        list.items[0].sync_id = Some("td:|-\r\n123".into());
+        assert_eq!(list.serialize(), encoded);
+        list.items[0].sync_id = Some(":|\r\n".into());
+        assert_eq!(list.serialize(), legacy);
+    }
+
+    #[test]
+    fn dida_settings_default_and_clamp_sync_interval() {
+        let mut settings = Settings::default();
+        assert!(!settings.dida_enabled && settings.dida_auto_sync);
+        assert_eq!(settings.dida_interval_secs, 60);
+        assert!(settings.dida_default_project.is_empty());
+
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = std::env::temp_dir().join(format!("daozai-dida-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.txt");
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+        settings.dida_enabled = true;
+        settings.dida_auto_sync = false;
+        settings.dida_interval_secs = 90;
+        settings.dida_default_project = "project-1".into();
+        settings.save();
+        let saved = Settings::load();
+        let intervals = ["1", "7200", "invalid"].map(|value| {
+            fs::write(&path, format!("dida_interval_secs={value}\n")).unwrap();
+            Settings::load().dida_interval_secs
+        });
+        match previous {
+            Some(path) => std::env::set_var("DAOZAI_DATA_DIR", path),
+            None => std::env::remove_var("DAOZAI_DATA_DIR"),
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(saved.dida_enabled && !saved.dida_auto_sync);
+        assert_eq!(saved.dida_interval_secs, 90);
+        assert_eq!(saved.dida_default_project, "project-1");
+        assert_eq!(intervals, [20, 3600, 60]);
     }
 
     #[test]
