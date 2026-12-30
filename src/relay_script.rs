@@ -70,9 +70,9 @@ pub(super) fn loopback_ips(url:&url::Url)->&'static [std::net::IpAddr] {
     }
 }
 
-pub fn request(agent:&ureq::Agent,base:&str,credential:&Credential,cancelled:impl Fn()->bool)->Result<Snapshot,(String,u64)>{
+pub fn request(agent:&ureq::Agent,base:&str,credential:&Credential,cancelled:impl Fn()->bool,allow_http:bool)->Result<Snapshot,(String,u64)>{
     if cancelled(){return Err(("已取消连接".into(),0));}
-    let base=super::site_url(base,true).map_err(|e|(e,0))?;
+    let base=super::site_url(base,true,allow_http).map_err(|e|(e,0))?;
     if credential.script.trim().is_empty()||credential.script.len()>65536{return Err(("请输入 64 KB 以内的查询脚本".into(),0));}
     let mut code=credential.script.clone();
     for (key,value) in [("baseUrl",base.as_str()),("apiKey",credential.api_key.as_str()),("accessToken",credential.access_token.as_str()),("userId",credential.user_id.as_str())]{code=code.replace(&format!("{{{{{key}}}}}"),value);}
@@ -119,7 +119,7 @@ mod tests{
         let agent=ureq::AgentBuilder::new().middleware(|r:ureq::Request,_:ureq::MiddlewareNext|{
             assert_eq!(r.url(),"https://relay.example/tenant/user/balance");assert_eq!(r.header("Authorization"),Some("Bearer synthetic-key"));ureq::Response::new(200,"OK",r#"{"balance":1.1}"#)
         }).build();
-        let snapshot=request(&agent,"https://relay.example/tenant",&credential,||false).unwrap();let q=snapshot.relay.unwrap();
+        let snapshot=request(&agent,"https://relay.example/tenant",&credential,||false,false).unwrap();let q=snapshot.relay.unwrap();
         assert_eq!(q.compact(),"1.1 USD");assert_eq!(q.amounts.len(),2);assert_eq!(q.amounts[1].remaining,Some(8.0));assert!(q.full().contains("套餐二"));
     }
     #[test]
@@ -148,15 +148,15 @@ mod tests{
                     stream.write_all(reply.as_bytes()).unwrap();
                 }
             });
-            let quota=request(&agent,&base,&c,||false).unwrap().relay.unwrap();
+            let quota=request(&agent,&base,&c,||false,false).unwrap().relay.unwrap();
             assert_eq!(quota.amounts.len(),2);
             assert_eq!(quota.amounts[1].remaining,Some(2.0));
-            assert!(request(&agent,&base,&c,||false).is_err());
+            assert!(request(&agent,&base,&c,||false,false).is_err());
             worker.join().unwrap();
             for target in [other.clone(),format!("https://{host}:{port}"),format!("http://other.invalid:{port}")] {
                 let mut changed=c.clone();
                 changed.script=changed.script.replace("{{baseUrl}}",&target);
-                let error=request(&agent,&base,&changed,||false).unwrap_err();
+                let error=request(&agent,&base,&changed,||false,false).unwrap_err();
                 assert!(error.0.contains("所填站点"));
             }
         }
@@ -173,18 +173,18 @@ mod tests{
         let c=Credential{script:r#"({request:{url:"{{baseUrl}}/api/user/self",method:"GET",headers:{Authorization:"Bearer {{accessToken}}","New-Api-User":"{{userId}}"}},extractor:function(response){return {remaining:response.data.quota/500000,used:response.data.used_quota/500000,unit:"USD"};}})"#.into(),api_key:String::new(),access_token:"synthetic-access-token".into(),user_id:"42".into()};
         let agent=ureq::AgentBuilder::new().middleware(|r:ureq::Request,_:ureq::MiddlewareNext|{
             assert_eq!(r.header("Authorization"),Some("Bearer synthetic-access-token"));assert_eq!(r.header("New-Api-User"),Some("42"));ureq::Response::new(200,"OK",r#"{"data":{"quota":550000,"used_quota":1000000}}"#)
-        }).build();assert_eq!(request(&agent,"https://relay.example",&c,||false).unwrap().relay.unwrap().compact(),"1.1 USD");
+        }).build();assert_eq!(request(&agent,"https://relay.example",&c,||false,false).unwrap().relay.unwrap().compact(),"1.1 USD");
     }
     #[test]fn custom_post_queries_and_cancellation_are_supported(){
         let c=Credential{script:DEFAULT_SCRIPT.replace("method: \"GET\"","method: \"POST\", body: JSON.stringify({account:42})"),api_key:"synthetic-key".into(),access_token:String::new(),user_id:String::new()};
         let agent=ureq::AgentBuilder::new().middleware(|r:ureq::Request,_:ureq::MiddlewareNext|{assert_eq!(r.method(),"POST");ureq::Response::new(200,"OK",r#"{"balance":0}"#)}).build();
-        assert_eq!(request(&agent,"https://relay.example",&c,||false).unwrap().relay.unwrap().compact(),"0 USD");
-        assert_eq!(request(&agent,"https://relay.example",&c,||true).unwrap_err().0,"已取消连接");
+        assert_eq!(request(&agent,"https://relay.example",&c,||false,false).unwrap().relay.unwrap().compact(),"0 USD");
+        assert_eq!(request(&agent,"https://relay.example",&c,||true,false).unwrap_err().0,"已取消连接");
     }
     #[test]fn custom_scripts_cannot_send_credentials_to_another_origin(){
         let agent=ureq::AgentBuilder::new().middleware(|_:ureq::Request,_:ureq::MiddlewareNext|panic!("不应发送请求")).build();
         for url in ["https://other.example/user/balance","http://relay.example/user/balance","https://user:pass@relay.example/user/balance"]{
-            let c=Credential{script:DEFAULT_SCRIPT.replace("{{baseUrl}}/user/balance",url),api_key:"synthetic".into(),access_token:String::new(),user_id:String::new()};assert!(request(&agent,"https://relay.example",&c,||false).is_err());
+            let c=Credential{script:DEFAULT_SCRIPT.replace("{{baseUrl}}/user/balance",url),api_key:"synthetic".into(),access_token:String::new(),user_id:String::new()};assert!(request(&agent,"https://relay.example",&c,||false,false).is_err());
         }
     }
 }
