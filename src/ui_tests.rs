@@ -5411,7 +5411,7 @@ fn trae_client_logout_replaces_the_reading_instead_of_keeping_it(){
     let mut h=H::new();
     let id="trae-logout".to_owned();
     h.app.quota.config.accounts.push(Account{id:id.clone(),provider:Provider::TraeCn,alias:"Trae CN".into(),source:"storage.json".into(),slot:Some("a".repeat(64)),enabled:true,pinned:true});
-    let reading=Snapshot{windows:vec![Window{label:"本周".into(),seconds:Some(604800),remaining:100.0,reset:None,amount:Some(113.0)}],at:chrono::Utc::now().timestamp(),..Default::default()};
+    let reading=Snapshot{windows:vec![Window{label:"本周".into(),seconds:Some(604800),remaining:100.0,reset:None,amount:None}],at:chrono::Utc::now().timestamp(),..Default::default()};
     h.app.quota_event(Event{id:id.clone(),result:Ok(reading.clone())});
     h.app.quota_event(Event{id:id.clone(),result:Err(crate::quota::trae::LOGIN_ERROR.into())});
     assert_eq!(h.app.quota.rows.get(&id).and_then(|row|row.as_ref().err()).map(String::as_str),Some(crate::quota::trae::LOGIN_ERROR),"客户端里退出登录后卡片必须显示已退出");

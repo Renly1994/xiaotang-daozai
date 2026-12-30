@@ -256,7 +256,7 @@ pub fn fetch(agent: &ureq::Agent, account: &Account) -> Result<Snapshot, (String
         let (_, login) = local().map_err(|error| (error, 0))?;
         let user = login.user.ok_or((FORMAT_ERROR.to_owned(), 0))?;
         if slot(&user) != expected {
-            return Err((crate::tr!(SWITCHED_ERROR, "Trae CN is signed in with another account. Reconnect this one.").to_owned(), 0));
+            return Err((SWITCHED_ERROR.to_owned(), 0));
         }
         (login.token, false)
     };
