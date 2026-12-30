@@ -3167,9 +3167,9 @@ impl App {
                             ], 62.0);
                         });
                     });
+                    let inbox = crate::tr!("收集箱", "Inbox");
+                    let projects = self.dida.projects.iter().filter(|p| !p.closed && p.kind != "NOTE" && p.id != "inbox");
                     settings_control_row_right(ui, crate::tr!("默认清单", "Default List"), |ui| {
-                        let inbox = crate::tr!("收集箱", "Inbox");
-                        let projects = self.dida.projects.iter().filter(|p| !p.closed && p.kind != "NOTE");
                         let selected = projects.clone().find(|p| p.id == self.settings.dida_default_project)
                             .map_or(inbox, |p| p.name.as_str());
                         egui::ComboBox::from_id_salt("dida_default_project")
@@ -3177,11 +3177,42 @@ impl App {
                             .show_ui(ui, |ui| {
                                 let value = &mut self.settings.dida_default_project;
                                 ui.selectable_value(value, String::new(), inbox);
-                                for project in projects {
+                                for project in projects.clone() {
                                     ui.selectable_value(value, project.id.clone(), &project.name);
                                 }
                             });
                     });
+                    settings_control_row_right(ui, crate::tr!("待办范围", "Task Scope"), |ui| {
+                        if settings_segmented(ui, &mut self.settings.dida_todo_scope, &[
+                            (crate::dida_sync::TodoScope::Today, crate::tr!("仅今天", "Today")),
+                            (crate::dida_sync::TodoScope::All, crate::tr!("全部", "All")),
+                        ], 68.0) {
+                            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    });
+                    ui.label(crate::tr!("同步清单", "Synced Lists"));
+                    ui.horizontal_wrapped(|ui| {
+                        let excluded = &mut self.settings.dida_excluded_projects;
+                        let lists = std::iter::once(("inbox", inbox))
+                            .chain(projects.map(|p| (p.id.as_str(), p.name.as_str())));
+                        for (id, name) in lists {
+                            let mut checked = !excluded.iter().any(|item| item == id);
+                            if ui.checkbox(&mut checked, name).changed() {
+                                if checked {
+                                    excluded.retain(|item| item != id);
+                                } else {
+                                    excluded.push(id.to_owned());
+                                }
+                                excluded.sort_unstable();
+                                excluded.dedup();
+                                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                        }
+                    });
+                    settings_hint(ui, crate::tr!(
+                        "取消勾选清单或选择「仅今天」时，任务只在岛仔里隐藏，不会从滴答清单删除",
+                        "Unchecking a list or using Today only hides items in Daozai and never deletes them in Dida365"
+                    ));
                 });
             }
             if !self.dida.error.is_empty() {

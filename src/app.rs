@@ -1991,6 +1991,8 @@ impl App {
         crate::dida_sync::SyncConfig {
             default_project: self.settings.dida_default_project.clone(),
             timezone: crate::dida_sync::default_timezone(),
+            todo_scope: self.settings.dida_todo_scope,
+            excluded_projects: self.settings.dida_excluded_projects.clone(),
         }
     }
 

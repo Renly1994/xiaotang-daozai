@@ -161,10 +161,36 @@ impl PartialEq for LocalDelta {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TodoScope {
+    #[default]
+    Today,
+    All,
+}
+
+impl TodoScope {
+    pub fn key(self) -> &'static str {
+        match self { Self::Today => "today", Self::All => "all" }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() { "all" => Self::All, _ => Self::Today }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncConfig {
     pub default_project: String,
     pub timezone: String,
+    pub todo_scope: TodoScope,
+    pub excluded_projects: Vec<String>,
+}
+
+impl SyncConfig {
+    pub fn is_project_excluded(&self, project_id: &str, inbox_id: Option<&str>) -> bool {
+        self.excluded_projects.iter().any(|ex| ex == project_id
+            || (ex == "inbox" && (project_id == "inbox" || inbox_id.is_some_and(|id| id == project_id))))
+    }
 }
 
 pub fn default_timezone() -> String {
@@ -533,36 +559,56 @@ fn trigger(minutes: u32) -> String {
     if minutes == 0 { "TRIGGER:PT0S".into() } else { format!("TRIGGER:-PT{minutes}M") }
 }
 
-// Dida's all-day due date includes the last day. Either date can stand alone.
-fn block_bounds(task: &DidaTask) -> Option<(i64, i64)> {
-    let start = timestamp(task.start_date.as_deref());
-    let due = timestamp(task.due_date.as_deref());
-    if task.is_all_day == Some(true) {
-        let start = start.or(due)?;
-        return Some((start, due.unwrap_or(start)));
-    }
-    let (start, end) = (start?, due?);
+fn todo_date(task: &DidaTask) -> Option<DateTime<chrono::FixedOffset>> {
+    task.due_date.as_deref().and_then(parse_date)
+        .or_else(|| task.start_date.as_deref().and_then(parse_date))
+}
+
+fn todo_in_today_scope(task: &DidaTask, today: &str, tz: Tz) -> bool {
+    let Ok(today_date) = NaiveDate::parse_from_str(today, "%Y-%m-%d") else { return false };
+    todo_date(task).is_some_and(|dt| dt.with_timezone(&tz).date_naive() <= today_date)
+}
+
+fn timed_block(task: &DidaTask) -> Option<(i64, i64)> {
+    let start = timestamp(task.start_date.as_deref())?;
+    let end = timestamp(task.due_date.as_deref())?;
     (start < end).then_some((start, end))
 }
 
-pub fn is_time_block(task: &DidaTask) -> bool {
-    block_bounds(task).is_some()
+// Dida's all-day due date includes the last day. Either date can stand alone.
+fn all_day_span(task: &DidaTask, tz: Option<Tz>) -> Option<(NaiveDate, NaiveDate)> {
+    let day = |raw: &str| {
+        let dt = parse_date(raw)?;
+        Some(match tz {
+            Some(zone) => dt.with_timezone(&zone).date_naive(),
+            None => dt.date_naive(),
+        })
+    };
+    let start = task.start_date.as_deref().and_then(day);
+    let due = task.due_date.as_deref().and_then(day);
+    let first = start.or(due)?;
+    Some((first, due.unwrap_or(first).max(first)))
 }
 
-fn all_day_dates(start: i64, last: i64, tz: Tz) -> Option<(NaiveDate, NaiveDate)> {
-    let first = DateTime::from_timestamp(start, 0)?.with_timezone(&tz).date_naive();
-    let last = DateTime::from_timestamp(last, 0)?.with_timezone(&tz).date_naive();
-    Some((first, last.max(first)))
+pub fn is_time_block(task: &DidaTask) -> bool {
+    if task.is_all_day != Some(true) { return timed_block(task).is_some(); }
+    // The public classifier has no sync config. Fall back to the wire offsets.
+    let tz = task.time_zone.as_deref().and_then(|zone| zone.parse::<Tz>().ok());
+    all_day_span(task, tz).is_some_and(|(first, last)| first < last)
 }
 
 fn midnight(day: NaiveDate, tz: Tz) -> Option<DateTime<Tz>> {
     day.and_hms_opt(0, 0, 0)?.and_local_timezone(tz).earliest()
 }
 
-fn block_times(task: &DidaTask, tz: Tz) -> Option<(i64, i64)> {
-    let (start, due) = block_bounds(task)?;
-    if task.is_all_day != Some(true) { return Some((start, due)); }
-    let (first, last) = all_day_dates(start, due, tz)?;
+fn wire_midnight(day: NaiveDate, tz: Tz) -> Result<String, ApiError> {
+    Ok(midnight(day, tz).ok_or_else(invalid_date)?.format(WIRE_DATE).to_string())
+}
+
+fn block_times(task: &DidaTask, tz: Tz, prefer_event_for_single_all_day: bool) -> Option<(i64, i64)> {
+    if task.is_all_day != Some(true) { return timed_block(task); }
+    let (first, last) = all_day_span(task, Some(tz))?;
+    if first == last && !prefer_event_for_single_all_day { return None; }
     // Advance the calendar date, since a local day need not last 24 hours.
     let start = midnight(first, tz)?.timestamp();
     let end = midnight(last.succ_opt()?, tz)?.timestamp();
@@ -598,18 +644,16 @@ impl Shared {
         }
     }
 
-    fn remote(task: &DidaTask, tz: Tz) -> Self {
+    fn remote_for(task: &DidaTask, tz: Tz, prefer_event_for_single_all_day: bool) -> Self {
         let all_day = task.is_all_day.unwrap_or(false);
-        let schedule = if let Some((start, end)) = block_times(task, tz) {
+        let schedule = if let Some((start, end)) = block_times(task, tz, prefer_event_for_single_all_day) {
             Schedule::Event {
                 start, end, all_day,
                 reminder: task.reminders.iter().flatten().find_map(|r| reminder_minutes(r)),
             }
         } else {
             let due = if all_day { None } else {
-                task.due_date.as_deref().and_then(parse_date)
-                    .or_else(|| task.start_date.as_deref().and_then(parse_date))
-                    .map(|dt| dt.with_timezone(&tz).format(LOCAL_DATE).to_string())
+                todo_date(task).map(|dt| dt.with_timezone(&tz).format(LOCAL_DATE).to_string())
             };
             Schedule::Todo { due, repeat: repeat_mask(task.repeat_flag.as_deref()) }
         };
@@ -697,6 +741,10 @@ pub struct SyncMapping {
 }
 
 impl SyncMapping {
+    fn has_remote_copy(&self) -> bool {
+        self.dida_task_id.is_some() || self.create_receipt.is_some()
+    }
+
     fn new(kind: LocalKind, id: String, project: String) -> Self {
         Self {
             local_kind: kind, local_id: id, project_id: project, dida_task_id: None,
@@ -833,14 +881,25 @@ impl SyncStateFile {
     }
 }
 
-fn payload(mut task: DidaTask, desired: &Shared, tz: Tz) -> Result<DidaTask, ApiError> {
-    let previous = Shared::remote(&task, tz);
+fn payload(mut task: DidaTask, desired: &Shared, tz: Tz, create_today: Option<&str>)
+    -> Result<DidaTask, ApiError>
+{
     task.title.clone_from(&desired.title);
     // Completion is a separate operation. A deliberate reopen uses status 0.
     if !desired.done { task.status = 0; }
     match &desired.schedule {
         Schedule::Todo { due, repeat } => {
-            if !matches!(&previous.schedule, Schedule::Todo { due: old, .. } if old == due) {
+            let previous = Shared::remote_for(&task, tz, false);
+            if let Some(today) = create_today.filter(|_| due.is_none()) {
+                let day = NaiveDate::parse_from_str(today, "%Y-%m-%d").map_err(|_| invalid_date())?;
+                let raw = wire_midnight(day, tz)?;
+                task.start_date = Some(raw.clone());
+                task.due_date = Some(raw);
+                task.is_all_day = Some(true);
+                task.time_zone = Some(tz.to_string());
+            } else if !matches!(&previous.schedule, Schedule::Todo { due: old, .. } if old == due) {
+                // An unchanged None may represent a dated, all-day Dida chore.
+                // Only a change to the local alarm should replace its raw dates.
                 task.start_date = None;
                 task.due_date = due.as_deref().map(|d| wire_due(d, tz)).transpose()?;
                 task.is_all_day = Some(false);
@@ -855,11 +914,10 @@ fn payload(mut task: DidaTask, desired: &Shared, tz: Tz) -> Result<DidaTask, Api
             if start >= end { return Err(invalid_date()); }
             if *all_day {
                 // The last second before the exclusive end belongs to the final included day.
-                let (first, last) = all_day_dates(*start, *end - 1, tz).ok_or_else(invalid_date)?;
-                let wire_day = |day| midnight(day, tz).ok_or_else(invalid_date)
-                    .map(|dt| dt.format(WIRE_DATE).to_string());
-                task.start_date = Some(wire_day(first)?);
-                task.due_date = Some(wire_day(last)?);
+                let day = |seconds| DateTime::from_timestamp(seconds, 0)
+                    .map(|dt| dt.with_timezone(&tz).date_naive()).ok_or_else(invalid_date);
+                task.start_date = Some(wire_midnight(day(*start)?, tz)?);
+                task.due_date = Some(wire_midnight(day(*end - 1)?, tz)?);
             } else {
                 task.start_date = Some(wire_time(*start, tz)?);
                 task.due_date = Some(wire_time(*end, tz)?);
@@ -940,8 +998,18 @@ fn scan<'a>(state: &mut SyncStateFile, cfg: &SyncConfig, snapshot: &'a LocalSnap
     for event in &snapshot.events {
         insert(LocalKind::Event, &event.uid, Native::Event(event))?;
     }
+    let inbox_id = state.inbox_project_id.as_deref();
     state.mappings.retain_mut(|m| {
         if m.tombstone { return true; }
+        if m.project_id.is_empty() || m.project_id == "inbox" {
+            m.project_id = inbox_id.unwrap_or("inbox").to_owned();
+        }
+        if cfg.is_project_excluded(&m.project_id, inbox_id) {
+            // Cancel even a previously queued delete. Keep the identity until
+            // the removal delta can be delivered, or a retry could re-upload it.
+            m.pending_op = None;
+            return m.has_remote_copy();
+        }
         let Some(&native) = index.get(&(m.local_kind, m.local_id.clone())) else {
             if m.dida_task_id.is_none() { return false; }
             m.pending_op = Some(PendingOp::Delete);
@@ -964,10 +1032,17 @@ fn scan<'a>(state: &mut SyncStateFile, cfg: &SyncConfig, snapshot: &'a LocalSnap
         };
         true
     });
+    let default_project = match cfg.default_project.as_str() {
+        "" | "inbox" => inbox_id.unwrap_or("inbox"),
+        id => id,
+    };
+    // Unsent local rows have no remote copy. Leave them local while their
+    // destination is disabled, including the UI's empty default for Inbox.
+    if cfg.is_project_excluded(default_project, inbox_id) { return Ok(index); }
     for key in new_keys {
         let native = index[&key];
         let (kind, id) = key;
-        let mut m = SyncMapping::new(kind, id, cfg.default_project.clone());
+        let mut m = SyncMapping::new(kind, id, default_project.to_owned());
         if let Native::Todo(todo) = native {
             if todo.done_for(&snapshot.today) { m.pending_done_on.clone_from(&todo.done_on); }
         }
@@ -1046,14 +1121,10 @@ fn new_id(kind: LocalKind, task_id: &str) -> String {
     }
 }
 
-fn fetch_remote(api: &mut dyn DidaApi, state: &mut SyncStateFile) -> Result<HashMap<String, DidaTask>, ApiError> {
+fn fetch_remote(api: &mut dyn DidaApi, state: &mut SyncStateFile, cfg: &SyncConfig)
+    -> Result<HashMap<String, DidaTask>, ApiError>
+{
     state.projects = api.list_projects()?;
-    let inbox = api.get_project_data("inbox")?;
-    if let Some(id) = inbox.project.as_ref().map(|p| &p.id).filter(|id| !id.is_empty() && *id != "inbox")
-        .or_else(|| inbox.tasks.iter().map(|t| &t.project_id).find(|id| !id.is_empty() && *id != "inbox"))
-    {
-        state.inbox_project_id = Some(id.clone());
-    }
     let mut remote = HashMap::new();
     let mut collect = |data: DidaProjectData, fallback: &str| -> Result<(), ApiError> {
         for mut task in data.tasks {
@@ -1064,16 +1135,39 @@ fn fetch_remote(api: &mut dyn DidaApi, state: &mut SyncStateFile) -> Result<Hash
         }
         Ok(())
     };
-    collect(inbox, state.inbox_project_id.as_deref().unwrap_or("inbox"))?;
+    let inbox_id = state.inbox_project_id.as_deref();
+    let skip_inbox = cfg.is_project_excluded(inbox_id.unwrap_or("inbox"), inbox_id);
+    // An older state can contain a concrete Inbox ID without the alias cache.
+    // Resolve it once before treating an unlisted project's rows as deletions.
+    let need_inbox_id = skip_inbox && inbox_id.is_none() && state.mappings.iter().any(|m| {
+        !m.tombstone && !cfg.is_project_excluded(&m.project_id, None)
+            && !state.projects.iter().any(|p| p.id == m.project_id)
+    });
+    if !skip_inbox || need_inbox_id {
+        let inbox = api.get_project_data("inbox")?;
+        if let Some(id) = inbox.project.as_ref().map(|p| &p.id).filter(|id| !id.is_empty() && *id != "inbox")
+            .or_else(|| inbox.tasks.iter().map(|t| &t.project_id).find(|id| !id.is_empty() && *id != "inbox"))
+        {
+            state.inbox_project_id = Some(id.clone());
+        }
+        let inbox_id = state.inbox_project_id.as_deref();
+        let project = inbox_id.unwrap_or("inbox");
+        if !cfg.is_project_excluded(project, inbox_id) { collect(inbox, project)?; }
+    }
+    let inbox_id = state.inbox_project_id.as_deref();
     for project in state.projects.iter().filter(|p| !p.closed && p.kind != "NOTE"
-        && p.id != "inbox" && Some(&p.id) != state.inbox_project_id.as_ref()).take(20)
+        && p.id != "inbox" && Some(p.id.as_str()) != inbox_id
+        && !cfg.is_project_excluded(&p.id, inbox_id)).take(20)
     {
         collect(api.get_project_data(&project.id)?, &project.id)?;
     }
     // Absence from /data alone is never proof of deletion. Completed tasks
     // disappear from it, and tasks may have moved to a different list.
     for m in &state.mappings {
-        if m.tombstone || m.pending_op == Some(PendingOp::Delete) { continue; }
+        if m.tombstone || cfg.is_project_excluded(&m.project_id, inbox_id) { continue; }
+        // With exclusions, a missing row could have moved into a disabled
+        // project just before a local delete. Check its destination first.
+        if m.pending_op == Some(PendingOp::Delete) && cfg.excluded_projects.is_empty() { continue; }
         let Some(id) = &m.dida_task_id else { continue };
         if remote.contains_key(id) { continue; }
         if let Some(mut task) = api.get_task(&m.project_id, id)? {
@@ -1106,6 +1200,7 @@ pub fn reconcile_with_api(api: &mut dyn DidaApi, cfg: &SyncConfig, snapshot: &Lo
 struct Pass<'a> {
     api: &'a mut dyn DidaApi,
     durable: &'a mut SyncStateFile,
+    cfg: &'a SyncConfig,
     path: &'a Path,
     today: &'a str,
     tz: Tz,
@@ -1114,24 +1209,35 @@ struct Pass<'a> {
     delta: LocalDelta,
 }
 
+enum MappingAction { Keep, Untrack }
+
 impl Pass<'_> {
+    fn outside_today(&self, task: &DidaTask, kind: LocalKind) -> bool {
+        self.cfg.todo_scope == TodoScope::Today && kind == LocalKind::Todo && task.status == 0
+            && !todo_in_today_scope(task, self.today, self.tz)
+    }
+
     fn create(&mut self, i: usize, m: &mut SyncMapping, local: &Shared) -> Result<DidaTask, ApiError> {
         let inbox = m.project_id.is_empty() || m.project_id == "inbox"
             || Some(&m.project_id) == self.durable.inbox_project_id.as_ref();
         if inbox {
             m.project_id = self.durable.inbox_project_id.clone().unwrap_or_else(|| "inbox".into());
         }
+        let prefer_event = m.local_kind == LocalKind::Event;
         let mut created = None;
         if m.create_receipt.is_none() {
             let mut sent = local.clone();
             sent.done = false;
-            let mut task = payload(m.preserved_task(), &sent, self.tz)?;
+            let create_today = (m.dida_task_id.is_none() && self.cfg.todo_scope == TodoScope::Today)
+                .then_some(self.today);
+            let mut task = payload(m.preserved_task(), &sent, self.tz, create_today)?;
             if task.project_id == "inbox" { task.project_id.clear(); }
             created = self.api.create_task(&task)?;
             if created.is_none() {
                 // A 201 with no Location is a successful write. Exclude all
                 // pre-existing lookalikes and never blindly POST it again.
-                let previous_ids = self.remote.values().filter(|t| Shared::remote(t, self.tz) == sent)
+                let previous_ids = self.remote.values()
+                    .filter(|t| Shared::remote_for(t, self.tz, prefer_event) == sent)
                     .map(|t| t.id.clone()).collect();
                 m.create_receipt = Some(CreateReceipt { sent, previous_ids });
                 self.durable.mappings[i] = m.clone();
@@ -1149,7 +1255,7 @@ impl Pass<'_> {
             let data = self.api.get_project_data(project)?;
             let mut candidates = data.tasks.into_iter().filter(|t| {
                 !self.claimed.contains(&t.id) && !receipt.previous_ids.contains(&t.id)
-                    && Shared::remote(t, self.tz) == receipt.sent
+                    && Shared::remote_for(t, self.tz, prefer_event) == receipt.sent
             });
             let error = || ApiError::Other(crate::tr!("已发送到滴答清单，等待确认", "Sent to Dida365, waiting for confirmation").into());
             let task = candidates.next().ok_or_else(error)?;
@@ -1169,21 +1275,30 @@ impl Pass<'_> {
     }
 
     fn reconcile_mapping(&mut self, i: usize, m: &mut SyncMapping, native: Option<Native<'_>>)
-        -> Result<(), ApiError>
+        -> Result<MappingAction, ApiError>
     {
         if m.tombstone {
             if native.is_some() { self.delta.remove(m); }
-            return Ok(());
+            return Ok(MappingAction::Keep);
         }
         let mut remote = m.dida_task_id.as_ref().and_then(|id| self.remote.get(id)).cloned();
+        let inbox_id = self.durable.inbox_project_id.as_deref();
+        let project = if m.project_id == "inbox" { inbox_id.unwrap_or("inbox") } else { m.project_id.as_str() };
+        if self.cfg.is_project_excluded(project, inbox_id)
+            || remote.as_ref().is_some_and(|t| self.cfg.is_project_excluded(&t.project_id, inbox_id))
+        {
+            return Ok(MappingAction::Untrack);
+        }
+        let prefer_event = m.local_kind == LocalKind::Event;
         if let Some(task) = &mut remote { m.fill_metadata(task); }
         if m.pending_op == Some(PendingOp::Delete) {
             if let Some(task) = &remote {
-                let shared = Shared::remote(task, self.tz);
+                let shared = Shared::remote_for(task, self.tz, prefer_event);
                 if m.remote_changed(task, &shared) {
+                    if self.outside_today(task, shared.kind()) { return Ok(MappingAction::Untrack); }
                     self.delta.materialize(m, None, &shared, self.today, &task.id);
                     m.remember(task, shared);
-                    return Ok(());
+                    return Ok(MappingAction::Keep);
                 }
             }
             if let Some(id) = &m.dida_task_id {
@@ -1191,7 +1306,7 @@ impl Pass<'_> {
                 self.api.delete_task(pid, id)?;
             }
             m.retire();
-            return Ok(());
+            return Ok(MappingAction::Keep);
         }
 
         let native = native.ok_or_else(ApiError::invalid_response)?;
@@ -1200,7 +1315,7 @@ impl Pass<'_> {
             Some(t) if t.status == -1 => {
                 self.delta.remove(m);
                 m.retire();
-                return Ok(());
+                return Ok(MappingAction::Keep);
             }
             Some(t) => t,
             // A verified 404 wins over an unchanged item or a completion alone.
@@ -1211,10 +1326,10 @@ impl Pass<'_> {
             None => {
                 self.delta.remove(m);
                 m.retire();
-                return Ok(());
+                return Ok(MappingAction::Keep);
             }
         };
-        let current = Shared::remote(&task, self.tz);
+        let current = Shared::remote_for(&task, self.tz, prefer_event);
         let base = m.base.as_ref().ok_or_else(ApiError::invalid_response)?;
         let mut merged = Shared::merge(base, &local, &current);
         let mut completed_on = m.completion_pending_read.take();
@@ -1225,7 +1340,7 @@ impl Pass<'_> {
         {
             // Overlay edits onto the latest full remote object. Preserve even
             // unsupported recurrence rules, unrecognized reminders and subtasks.
-            task = payload(task, &merged, self.tz)?;
+            task = payload(task, &merged, self.tz, None)?;
             self.api.update_task(&task.id, &task)?;
         }
 
@@ -1251,17 +1366,25 @@ impl Pass<'_> {
                         let project = task.project_id;
                         task = next;
                         if task.project_id.is_empty() { task.project_id = project; }
-                        merged = Shared::remote(&task, self.tz);
+                        merged = Shared::remote_for(&task, self.tz, prefer_event);
                     }
                     _ => {
                         self.delta.remove(m);
                         m.retire();
-                        return Ok(());
+                        return Ok(MappingAction::Keep);
                     }
                 }
             } else {
                 task.status = 2;
             }
+        }
+        // An unchanged local projection merges to the remote without a write.
+        // Check the resulting kind and dates here so a pending edit, completion
+        // or recurrence advance takes effect before we drop an open todo.
+        if self.cfg.is_project_excluded(&task.project_id, self.durable.inbox_project_id.as_deref())
+            || self.outside_today(&task, merged.kind())
+        {
+            return Ok(MappingAction::Untrack);
         }
         if merged.done {
             m.advanced_on = None;
@@ -1276,7 +1399,7 @@ impl Pass<'_> {
         }
         self.delta.materialize(m, Some(native), &merged, self.today, &task.id);
         m.remember(&task, merged);
-        Ok(())
+        Ok(MappingAction::Keep)
     }
 }
 
@@ -1285,24 +1408,35 @@ fn reconcile_at(api: &mut dyn DidaApi, cfg: &SyncConfig, snapshot: &LocalSnapsho
 {
     let (mut state, index) = queue_local(cfg, snapshot, path)?;
     let tz = cfg.timezone.parse::<Tz>().map_err(|_| invalid_date())?;
-    let remote = fetch_remote(api, &mut state)?;
+    let remote = fetch_remote(api, &mut state, cfg)?;
     let claimed = state.mappings.iter().filter_map(|m| m.dida_task_id.clone()).collect();
-    let mut mappings = state.mappings.clone();
+    let mut mappings = Vec::with_capacity(state.mappings.len());
     let mut pass = Pass {
-        api, durable: &mut state, path, today: &snapshot.today, tz, remote, claimed,
+        api, durable: &mut state, cfg, path, today: &snapshot.today, tz, remote, claimed,
         delta: LocalDelta::default(),
     };
-    for (i, m) in mappings.iter_mut().enumerate() {
+    // Build the next state separately. Checkpoint indices must remain stable
+    // even when an earlier mapping is untracked during this pass.
+    for i in 0..pass.durable.mappings.len() {
+        let mut m = pass.durable.mappings[i].clone();
         let native = index.get(&(m.local_kind, m.local_id.clone())).copied();
-        pass.reconcile_mapping(i, m, native)?;
+        match pass.reconcile_mapping(i, &mut m, native)? {
+            MappingAction::Keep => mappings.push(m),
+            MappingAction::Untrack => {
+                // Resolving the Inbox alias can disable a queued, unsent create.
+                if m.has_remote_copy() { pass.delta.remove(&m); }
+            }
+        }
     }
     // Stable import order, independent of HashMap iteration and project order.
     let mut incoming: Vec<_> = pass.remote.values()
         .filter(|task| task.status == 0 && !pass.claimed.contains(&task.id)).collect();
     incoming.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     for task in incoming {
-        let shared = Shared::remote(task, tz);
+        if cfg.is_project_excluded(&task.project_id, pass.durable.inbox_project_id.as_deref()) { continue; }
+        let shared = Shared::remote_for(task, tz, false);
         let kind = shared.kind();
+        if pass.outside_today(task, kind) { continue; }
         let mut m = SyncMapping::new(kind, new_id(kind, &task.id), task.project_id.clone());
         pass.delta.materialize(&mut m, None, &shared, &snapshot.today, &task.id);
         m.remember(task, shared);
@@ -1451,6 +1585,7 @@ mod tests {
     const NEXT: &str = "2026-12-31T09:00:00+0800";
     const WEEK: &str = "2027-01-06T09:00:00+0800";
     const INBOX: &str = "inbox12345";
+    const WORK: &str = "work";
 
     fn task(id: &str) -> DidaTask {
         DidaTask {
@@ -1464,7 +1599,15 @@ mod tests {
     }
 
     fn config() -> SyncConfig {
-        SyncConfig { default_project: "inbox".into(), timezone: "Asia/Shanghai".into() }
+        // The conflict tests exercise the whole account, including the backlog.
+        SyncConfig {
+            default_project: "inbox".into(), timezone: "Asia/Shanghai".into(),
+            todo_scope: TodoScope::All, excluded_projects: Vec::new(),
+        }
+    }
+
+    fn today_config() -> SyncConfig {
+        SyncConfig { todo_scope: TodoScope::Today, ..config() }
     }
 
     // No global DAOZAI_DATA_DIR mutation, real credentials or shared test files.
@@ -1476,7 +1619,13 @@ mod tests {
         }
 
         fn sync(&self, api: &mut MockDidaApi, local: &LocalSnapshot) -> Result<ReconcileReport, ApiError> {
-            reconcile_at(api, &config(), local, &self.0)
+            self.sync_with(api, &config(), local)
+        }
+
+        fn sync_with(&self, api: &mut MockDidaApi, cfg: &SyncConfig, local: &LocalSnapshot)
+            -> Result<ReconcileReport, ApiError>
+        {
+            reconcile_at(api, cfg, local, &self.0)
         }
 
         fn state(&self) -> SyncStateFile {
@@ -1503,6 +1652,7 @@ mod tests {
         completes: Vec<String>,
         deletes: Vec<String>,
         reads: Vec<String>,
+        project_reads: Vec<String>,
     }
 
     impl MockDidaApi {
@@ -1519,6 +1669,7 @@ mod tests {
         fn list_projects(&mut self) -> Result<Vec<DidaProject>, ApiError> {
             self.online()?;
             Ok(vec![
+                DidaProject { id: WORK.into(), name: "Work".into(), closed: false, kind: "TASK".into() },
                 DidaProject { id: "notes".into(), name: "Notes".into(), closed: false, kind: "NOTE".into() },
                 DidaProject { id: "closed".into(), name: "Old".into(), closed: true, kind: "TASK".into() },
             ])
@@ -1526,12 +1677,17 @@ mod tests {
 
         fn get_project_data(&mut self, id: &str) -> Result<DidaProjectData, ApiError> {
             self.online()?;
-            assert_eq!(id, "inbox");
+            self.project_reads.push(id.into());
+            let (project_id, name) = match id {
+                "inbox" => (INBOX, "Inbox"),
+                WORK => (WORK, "Work"),
+                _ => panic!("unexpected project read: {id}"),
+            };
             Ok(DidaProjectData {
                 project: Some(DidaProject {
-                    id: INBOX.into(), name: "Inbox".into(), closed: false, kind: "TASK".into(),
+                    id: project_id.into(), name: name.into(), closed: false, kind: "TASK".into(),
                 }),
-                tasks: self.tasks.values().filter(|t| t.status == 0 && t.project_id == INBOX).cloned().collect(),
+                tasks: self.tasks.values().filter(|t| t.status == 0 && t.project_id == project_id).cloned().collect(),
             })
         }
 
@@ -1568,7 +1724,7 @@ mod tests {
             self.completes.push(id.into());
             let task = self.tasks.get_mut(id).unwrap();
             assert_eq!(project, task.project_id);
-            if let Some(next) = self.next_due.take() {
+            if let Some(next) = self.next_due.take_if(|_| task.repeat_flag.is_some()) {
                 task.due_date = Some(next);
                 task.status = 0;
             } else {
@@ -1613,6 +1769,7 @@ mod tests {
         local.todos[0].done_on = None;
         assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
         assert_eq!(api.creates, 1);
+        assert!(api.tasks["new1"].start_date.is_none() && api.tasks["new1"].due_date.is_none());
         assert_eq!(store.state().mappings.len(), 1);
         local.todos[0].done_on = Some(TODAY.into());
         let (queued, _) = queue_local(&config(), &local, &store.0).unwrap();
@@ -1712,7 +1869,7 @@ mod tests {
         assert_eq!(json["sortOrder"].as_i64(), Some(-9_223_372_036_854_000_000));
         local.todos = delta.todo_upserts;
         let saved = store.state();
-        let hash = Shared::remote(&api.tasks["merge"], chrono_tz::Asia::Shanghai).hash();
+        let hash = Shared::remote_for(&api.tasks["merge"], chrono_tz::Asia::Shanghai, false).hash();
         assert_eq!(saved.mappings[0].base_hash, hash);
         assert_eq!(hash.len(), 64);
         assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
@@ -1853,32 +2010,351 @@ mod tests {
     }
 
     #[test]
-    fn single_day_task_round_trips_with_equal_inclusive_dates() {
+    fn single_day_all_day_dida_task_maps_to_todo_and_preserves_date() {
         let store = Store::new();
+        let cfg = today_config();
         let single = DidaTask {
             start_date: Some(DAY.into()), due_date: Some(DAY.into()), is_all_day: Some(true),
             reminders: Some(vec![trigger(0)]), ..task("single")
         };
-        assert!(is_time_block(&single));
+        assert!(!is_time_block(&single));
         let mut api = MockDidaApi::with(vec![single]);
-        let mut local = import(&store, &mut api);
-        assert!(local.todos.is_empty());
-        assert_eq!(local.events, vec![LocalEvent {
-            uid: "dida-single".into(), title: "Task single".into(),
-            start: timestamp(Some(DAY)).unwrap(), end: timestamp(Some(NEXT_DAY)).unwrap(),
-            all_day: true, reminder: Some(0), join: None,
-        }]);
+        let mut local = snapshot();
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!((report.synced_todos, report.synced_events), (1, 0));
+        assert!(report.delta.event_upserts.is_empty());
+        local.todos = report.delta.todo_upserts;
+        assert_eq!(local.todos.len(), 1);
+        assert_eq!(local.todos[0].text, "Task single");
+        assert!(local.todos[0].due.is_none());
+        let state = store.state();
+        let mapping = &state.mappings[0];
+        assert_eq!(mapping.local_kind, LocalKind::Todo);
+        assert_eq!(mapping.remote_start_raw.as_deref(), Some(DAY));
+        assert_eq!(mapping.remote_due_raw.as_deref(), Some(DAY));
+        assert_eq!(mapping.remote_is_all_day, Some(true));
 
         // Force a real update so the wire assertions cannot pass on the original response.
-        local.events[0].title = "renamed".into();
-        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        local.todos[0].text = "renamed".into();
+        assert!(store.sync_with(&mut api, &cfg, &local).unwrap().delta.is_empty());
         assert_eq!(api.updates.len(), 1);
         let sent = &api.updates[0];
+        assert_eq!(sent.title, "renamed");
         assert_eq!(sent.start_date.as_deref(), Some(DAY));
         assert_eq!(sent.due_date.as_deref(), Some(DAY));
         assert_eq!(sent.is_all_day, Some(true));
-        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert_eq!(sent.reminders, Some(vec![trigger(0)]));
+        assert!(store.sync_with(&mut api, &cfg, &local).unwrap().delta.is_empty());
         assert_eq!((api.creates, api.updates.len()), (0, 1));
+    }
+
+    #[test]
+    fn daozai_created_single_day_all_day_event_stays_event_and_round_trips() {
+        for empty_create in [false, true] {
+            let store = Store::new();
+            let cfg = today_config();
+            let mut api = MockDidaApi { empty_create, ..MockDidaApi::default() };
+            let mut local = snapshot();
+            let event = LocalEvent {
+                uid: "calendar-1".into(), title: "holiday".into(),
+                start: timestamp(Some(DAY)).unwrap(), end: timestamp(Some(NEXT_DAY)).unwrap(),
+                all_day: true, reminder: Some(0), join: None,
+            };
+            local.events.push(event.clone());
+            let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+            assert!(report.delta.is_empty());
+            assert_eq!((report.synced_todos, report.synced_events), (0, 1));
+            let sent = &api.tasks["new1"];
+            assert_eq!(sent.start_date.as_deref(), Some(DAY));
+            assert_eq!(sent.due_date.as_deref(), Some(DAY));
+            assert_eq!(sent.is_all_day, Some(true));
+            assert!(store.sync_with(&mut api, &cfg, &local).unwrap().delta.is_empty());
+
+            api.tasks.get_mut("new1").unwrap().title = "renamed".into();
+            let delta = store.sync_with(&mut api, &cfg, &local).unwrap().delta;
+            assert_eq!(delta, LocalDelta {
+                event_upserts: vec![LocalEvent { title: "renamed".into(), ..event }],
+                ..LocalDelta::default()
+            });
+            local.events = delta.event_upserts;
+            local.events[0].title = "edited locally".into();
+            assert!(store.sync_with(&mut api, &cfg, &local).unwrap().delta.is_empty());
+            assert_eq!((api.creates, api.updates.len()), (1, 1));
+            assert_eq!(api.updates[0].start_date.as_deref(), Some(DAY));
+            assert_eq!(api.updates[0].due_date.as_deref(), Some(DAY));
+            assert_eq!(api.updates[0].is_all_day, Some(true));
+            assert_eq!(store.state().mappings[0].local_kind, LocalKind::Event);
+        }
+    }
+
+    #[test]
+    fn today_scope_filters_undated_and_future_todos_but_keeps_today_and_overdue_and_events() {
+        let store = Store::new();
+        let cfg = today_config();
+        let mut api = MockDidaApi::with(vec![
+            task("backlog"),
+            DidaTask { due_date: Some(NEXT.into()), ..task("future") },
+            DidaTask { start_date: Some("2026-12-29T12:00:00+0800".into()), ..task("overdue") },
+            DidaTask { due_date: Some(DATE.into()), ..task("today") },
+            DidaTask {
+                start_date: Some(NEXT.into()), due_date: Some("2026-12-31T10:00:00+0800".into()),
+                is_all_day: Some(false), ..task("block")
+            },
+            DidaTask {
+                start_date: Some(NEXT_DAY.into()), due_date: Some(NEW_YEAR.into()),
+                is_all_day: Some(true), ..task("trip")
+            },
+        ]);
+        let mut local = snapshot();
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!((report.synced_todos, report.synced_events), (2, 2));
+        local.todos = report.delta.todo_upserts;
+        local.events = report.delta.event_upserts;
+        assert_eq!(local.todos.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            ["Task overdue", "Task today"]);
+        assert_eq!(local.events.iter().map(|e| e.uid.as_str()).collect::<Vec<_>>(),
+            ["dida-block", "dida-trip"]);
+        assert!(!local.events[0].all_day && local.events[1].all_day);
+
+        local.todos.push(TodoItem { sync_id: Some(generate_local_todo_id()), ..TodoItem::new("quick") });
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert!(report.delta.is_empty());
+        assert_eq!(report.synced_todos, 3);
+        let quick = &api.tasks["new1"];
+        assert_eq!(quick.start_date.as_deref(), Some(DAY));
+        assert_eq!(quick.due_date.as_deref(), Some(DAY));
+        assert_eq!(quick.is_all_day, Some(true));
+        assert_eq!(quick.time_zone.as_deref(), Some("Asia/Shanghai"));
+        assert!(store.sync_with(&mut api, &cfg, &local).unwrap().delta.is_empty());
+        assert_eq!(store.state().mappings.len(), 5);
+        assert_eq!(api.creates, 1);
+        assert!(api.updates.is_empty() && api.deletes.is_empty());
+    }
+
+    #[test]
+    fn excluding_project_untracks_locally_without_remote_delete() {
+        let store = Store::new();
+        let mut api = MockDidaApi::with(vec![
+            DidaTask { project_id: WORK.into(), ..task("a") },
+            DidaTask { project_id: WORK.into(), ..task("b") },
+            DidaTask {
+                project_id: WORK.into(), start_date: Some(DATE.into()), due_date: Some(NEXT.into()),
+                ..task("event")
+            },
+        ]);
+        let mut local = import(&store, &mut api);
+        let ids: Vec<_> = local.todos.iter().map(|t| t.sync_id.clone().unwrap()).collect();
+        assert_eq!(ids.len(), 2);
+        // A delete queued offline must also be cancelled when Work is unchecked.
+        local.todos.remove(0);
+        let (queued, _) = queue_local(&config(), &local, &store.0).unwrap();
+        assert_eq!(queued.mappings[0].pending_op, Some(PendingOp::Delete));
+        let cfg = SyncConfig { excluded_projects: vec![WORK.into()], ..config() };
+        api.project_reads.clear();
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert!(report.projects.iter().any(|p| p.id == WORK));
+        assert_eq!(api.project_reads, ["inbox"]);
+        assert!(api.reads.is_empty());
+        assert_eq!(report.delta, LocalDelta {
+            todo_deletes: ids, event_deletes: vec!["dida-event".into()], ..LocalDelta::default()
+        });
+        assert!(store.state().mappings.is_empty());
+        assert_eq!(api.tasks.len(), 3);
+        assert!(api.deletes.is_empty());
+        assert!(store.sync_with(&mut api, &cfg, &snapshot()).unwrap().delta.is_empty());
+
+        let restored = import(&store, &mut api);
+        assert_eq!((restored.todos.len(), restored.events.len()), (2, 1));
+        assert_eq!(store.state().mappings.len(), 3);
+        assert!(store.sync(&mut api, &restored).unwrap().delta.is_empty());
+        assert!(api.deletes.is_empty() && api.updates.is_empty() && api.creates == 0);
+    }
+
+    #[test]
+    fn inbox_exclusion_skips_reads_and_keeps_unsent_local_rows_through_retry() {
+        let store = Store::new();
+        let mut api = MockDidaApi::with(vec![task("a")]);
+        let mut local = import(&store, &mut api);
+        let id = local.todos[0].sync_id.clone().unwrap();
+        let cfg = SyncConfig {
+            default_project: String::new(), excluded_projects: vec!["inbox".into()], ..config()
+        };
+        assert!(cfg.is_project_excluded("inbox", None));
+        assert!(cfg.is_project_excluded(INBOX, Some(INBOX)));
+        assert!(!cfg.is_project_excluded(WORK, Some(INBOX)));
+        local.todos.push(TodoItem { sync_id: Some(generate_local_todo_id()), ..TodoItem::new("unsent") });
+        api.project_reads.clear();
+        api.offline = true;
+        assert!(matches!(store.sync_with(&mut api, &cfg, &local), Err(ApiError::Offline(_))));
+        let queued = store.state();
+        assert_eq!(queued.mappings.len(), 1);
+        assert!(queued.mappings[0].pending_op.is_none());
+        api.offline = false;
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!(report.delta, LocalDelta { todo_deletes: vec![id], ..LocalDelta::default() });
+        assert_eq!(api.project_reads, [WORK]);
+        assert!(api.reads.is_empty() && api.deletes.is_empty() && api.creates == 0);
+        assert!(store.state().mappings.is_empty());
+        local.todos.remove(0);
+        assert!(store.sync_with(&mut api, &cfg, &local).unwrap().delta.is_empty());
+        assert_eq!(api.creates, 0);
+    }
+
+    #[test]
+    fn excluded_inbox_resolves_a_missing_alias_before_deleting() {
+        let store = Store::new();
+        let mut api = MockDidaApi::with(vec![task("inbox-item")]);
+        let mut local = import(&store, &mut api);
+        let mut state = store.state();
+        state.inbox_project_id = None;
+        state.save(&store.0).unwrap();
+        local.todos.clear();
+        let cfg = SyncConfig { excluded_projects: vec!["inbox".into()], ..config() };
+        api.project_reads.clear();
+        store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!(api.project_reads, ["inbox", WORK]);
+        assert_eq!(store.state().inbox_project_id.as_deref(), Some(INBOX));
+        assert!(store.state().mappings.is_empty());
+        api.project_reads.clear();
+        assert!(store.sync_with(&mut api, &cfg, &local).unwrap().delta.is_empty());
+        assert_eq!(api.project_reads, [WORK]);
+        assert!(api.reads.is_empty() && api.deletes.is_empty());
+    }
+
+    #[test]
+    fn switching_to_today_scope_and_rescheduling_untracks_without_remote_delete() {
+        let store = Store::new();
+        let cfg = today_config();
+        let mut api = MockDidaApi::with(vec![
+            task("backlog"),
+            DidaTask { due_date: Some(NEXT.into()), ..task("future") },
+            DidaTask { due_date: Some(DATE.into()), ..task("today") },
+        ]);
+        let mut local = import(&store, &mut api);
+        assert_eq!(local.todos.len(), 3);
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!(report.delta, LocalDelta {
+            todo_deletes: vec![local.todos[0].sync_id.clone().unwrap(), local.todos[1].sync_id.clone().unwrap()],
+            ..LocalDelta::default()
+        });
+        local.todos.drain(..2);
+        assert_eq!(store.state().mappings.len(), 1);
+        api.tasks.get_mut("today").unwrap().due_date = Some(WEEK.into());
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!(report.delta, LocalDelta {
+            todo_deletes: vec![local.todos[0].sync_id.clone().unwrap()], ..LocalDelta::default()
+        });
+        local.todos.clear();
+        assert!(store.state().mappings.is_empty());
+        assert!(store.sync_with(&mut api, &cfg, &local).unwrap().delta.is_empty());
+
+        api.tasks.get_mut("today").unwrap().due_date = Some(DATE.into());
+        local.todos = store.sync_with(&mut api, &cfg, &local).unwrap().delta.todo_upserts;
+        assert_eq!(local.todos.len(), 1);
+        assert_eq!(local.todos[0].text, "Task today");
+        let restored = store.sync(&mut api, &local).unwrap();
+        assert_eq!(restored.delta.todo_upserts.len(), 2);
+        local.todos.extend(restored.delta.todo_upserts);
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
+        assert_eq!(store.state().mappings.len(), 3);
+        assert_eq!(api.tasks.len(), 3);
+        assert!(api.deletes.is_empty() && api.updates.is_empty() && api.creates == 0);
+    }
+
+    #[test]
+    fn today_scope_follows_the_new_kind_when_a_todo_becomes_a_future_event() {
+        let store = Store::new();
+        let cfg = today_config();
+        let mut api = MockDidaApi::with(vec![DidaTask { due_date: Some(DATE.into()), ..task("move") }]);
+        let mut local = import(&store, &mut api);
+        let task = api.tasks.get_mut("move").unwrap();
+        task.start_date = Some(NEXT.into());
+        task.due_date = Some(WEEK.into());
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!(report.delta.todo_deletes, [local.todos[0].sync_id.clone().unwrap()]);
+        assert_eq!(report.delta.event_upserts.len(), 1);
+        local.todos.clear();
+        local.events = report.delta.event_upserts;
+        assert_eq!(local.events[0].uid, "dida-move");
+        api.tasks.get_mut("move").unwrap().start_date = None;
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!(report.delta, LocalDelta {
+            event_deletes: vec!["dida-move".into()], ..LocalDelta::default()
+        });
+        assert!(store.state().mappings.is_empty());
+        assert!(api.deletes.is_empty() && api.updates.is_empty());
+    }
+
+    #[test]
+    fn scope_keys_and_dates_use_the_configured_day() {
+        assert_eq!(TodoScope::default(), TodoScope::Today);
+        assert_eq!(TodoScope::parse(" all "), TodoScope::All);
+        assert_eq!(TodoScope::parse("ALL"), TodoScope::Today);
+        assert_eq!(TodoScope::Today.key(), "today");
+        assert_eq!(TodoScope::All.key(), "all");
+        let tz = chrono_tz::Asia::Shanghai;
+        let mut item = DidaTask {
+            start_date: Some(DAY.into()), due_date: Some("2026-12-30T15:59:59Z".into()),
+            is_all_day: Some(true), time_zone: Some(tz.to_string()), ..task("edge")
+        };
+        assert!(todo_in_today_scope(&item, TODAY, tz));
+        assert!(!is_time_block(&item));
+        assert!(!todo_in_today_scope(&item, "invalid", tz));
+        item.due_date = Some("2026-12-30T16:00:00Z".into());
+        assert!(!todo_in_today_scope(&item, TODAY, tz));
+        assert!(is_time_block(&item));
+        item.due_date = Some("invalid".into());
+        assert!(todo_in_today_scope(&item, TODAY, tz));
+        item.start_date = None;
+        assert!(!todo_in_today_scope(&item, TODAY, tz));
+    }
+
+    #[test]
+    fn pending_edits_and_completions_sync_before_today_untracking() {
+        let store = Store::new();
+        let cfg = today_config();
+        let mut api = MockDidaApi::with(vec![
+            DidaTask { due_date: Some(DATE.into()), ..task("edit") },
+            DidaTask { due_date: Some(DATE.into()), ..task("finish") },
+            recurring(),
+        ]);
+        let mut local = import(&store, &mut api);
+        local.todos[0].text = "edited before rescheduling".into();
+        local.todos[1].done_on = Some(TODAY.into());
+        local.todos[2].done_on = Some(TODAY.into());
+        api.tasks.get_mut("edit").unwrap().due_date = Some(WEEK.into());
+        api.tasks.get_mut("finish").unwrap().due_date = Some(WEEK.into());
+        api.next_due = Some(NEXT.into());
+        let report = store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!(api.updates.len(), 1);
+        assert_eq!(api.tasks["edit"].title, local.todos[0].text);
+        assert_eq!(api.tasks["edit"].due_date.as_deref(), Some(WEEK));
+        assert_eq!(api.completes, ["finish", "repeat"]);
+        assert_eq!(api.tasks["finish"].status, 2);
+        assert_eq!(api.tasks["repeat"].due_date.as_deref(), Some(NEXT));
+        assert_eq!(report.delta.todo_deletes, [
+            local.todos[0].sync_id.clone().unwrap(), local.todos[2].sync_id.clone().unwrap(),
+        ]);
+        assert_eq!(report.synced_todos, 1);
+        let saved = store.state();
+        assert_eq!(saved.mappings.len(), 1);
+        assert_eq!(saved.mappings[0].dida_task_id.as_deref(), Some("finish"));
+        assert!(saved.mappings[0].last_known_done);
+        assert!(api.deletes.is_empty());
+    }
+
+    #[test]
+    fn moved_task_in_an_excluded_project_is_safe_even_after_local_delete() {
+        let store = Store::new();
+        let mut api = MockDidaApi::with(vec![task("move")]);
+        let mut local = import(&store, &mut api);
+        local.todos.clear();
+        api.tasks.get_mut("move").unwrap().project_id = WORK.into();
+        let cfg = SyncConfig { excluded_projects: vec![WORK.into()], ..config() };
+        store.sync_with(&mut api, &cfg, &local).unwrap();
+        assert_eq!(api.reads, ["move"]);
+        assert!(api.deletes.is_empty() && api.tasks.contains_key("move"));
+        assert!(store.state().mappings.is_empty());
     }
 
     #[test]
@@ -1919,15 +2395,16 @@ mod tests {
                 start_date: start.map(str::to_owned), due_date: due.map(str::to_owned),
                 is_all_day: Some(true), ..task("fallback")
             };
-            assert!(is_time_block(&task));
-            assert_eq!(Shared::remote(&task, tz).schedule, Schedule::Event {
+            assert!(!is_time_block(&task));
+            assert_eq!(Shared::remote_for(&task, tz, false).schedule, Schedule::Todo { due: None, repeat: 0 });
+            assert_eq!(Shared::remote_for(&task, tz, true).schedule, Schedule::Event {
                 start: timestamp(Some(DAY)).unwrap(), end: timestamp(Some(NEXT_DAY)).unwrap(),
                 all_day: true, reminder: None,
             });
         }
         let undated = DidaTask { is_all_day: Some(true), repeat_flag: repeat_flag(4), ..task("undated") };
         assert!(!is_time_block(&undated));
-        assert_eq!(Shared::remote(&undated, tz).schedule, Schedule::Todo { due: None, repeat: 4 });
+        assert_eq!(Shared::remote_for(&undated, tz, true).schedule, Schedule::Todo { due: None, repeat: 4 });
     }
 
     #[test]
@@ -1935,13 +2412,13 @@ mod tests {
         let tz = chrono_tz::America::New_York;
         let day = "2026-03-08T00:00:00-0500";
         let task = DidaTask { due_date: Some(day.into()), is_all_day: Some(true), ..task("dst") };
-        let shared = Shared::remote(&task, tz);
+        let shared = Shared::remote_for(&task, tz, true);
         assert_eq!(shared.schedule, Schedule::Event {
             start: timestamp(Some(day)).unwrap(),
             end: timestamp(Some("2026-03-09T00:00:00-0400")).unwrap(),
             all_day: true, reminder: None,
         });
-        let sent = payload(task, &shared, tz).unwrap();
+        let sent = payload(task, &shared, tz, None).unwrap();
         assert_eq!(sent.start_date.as_deref(), Some(day));
         assert_eq!(sent.due_date.as_deref(), Some(day));
     }

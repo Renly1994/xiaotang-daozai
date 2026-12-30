@@ -130,6 +130,7 @@ struct Shell {
     task_cal: Option<daozai::calendar::Service>,
     task_cal_sig: Option<(Vec<daozai::calendar::Config>, bool, bool)>,
     dida: Option<daozai::dida_sync::Service>,
+    dida_cfg_sig: Option<daozai::dida_sync::SyncConfig>,
     dida_at: PollClock,
     dida_dirty_at: Option<Instant>,
     dida_last_fp: u64,
@@ -158,6 +159,7 @@ impl Shell {
         let dida_on = self.app.dida_service_needed();
         if dida_on != self.dida.is_some() {
             self.dida = dida_on.then(daozai::dida_sync::Service::start);
+            self.dida_cfg_sig = None;
             self.dida_initial_synced = false;
             self.dida_dirty_at = None;
             self.dida_last_fp = self.app.dida_local_fingerprint();
@@ -180,6 +182,7 @@ impl Shell {
             return;
         };
         let cfg = self.app.dida_sync_config();
+        self.dida_cfg_sig = Some(cfg.clone());
         let snap = self.app.prepare_dida_snapshot();
         self.dida_last_fp = self.app.dida_local_fingerprint();
         if let Some(token) = token {
@@ -557,6 +560,7 @@ impl Shell {
             task_cal: None,
             task_cal_sig: None,
             dida: None,
+            dida_cfg_sig: None,
             dida_at: PollClock::default(),
             dida_dirty_at: None,
             dida_last_fp: 0,
@@ -1186,11 +1190,12 @@ impl eframe::App for Shell {
                     self.dida_last_fp = fp;
                     self.dida_dirty_at = Some(Instant::now());
                 }
-                if !self.app.dida_is_busy() && self.app.settings.dida_auto_sync {
+                if !self.app.dida_is_busy() {
+                    let cfg_changed = self.dida_cfg_sig.as_ref() != Some(&self.app.dida_sync_config());
                     let interval = Duration::from_secs(u64::from(self.app.settings.dida_interval_secs.clamp(20, 3600)));
                     let dirty_ready = self.dida_dirty_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2));
                     let periodic_ready = !self.dida_initial_synced || self.dida_at.ready(interval);
-                    if periodic_ready || dirty_ready {
+                    if cfg_changed || (self.app.settings.dida_auto_sync && (periodic_ready || dirty_ready)) {
                         self.send_dida_snapshot(None);
                     }
                 }
@@ -1664,6 +1669,7 @@ impl eframe::App for Shell {
                         // 断开结果返回前，阻止自动同步再次入队。
                         self.app.dida_begin_sync();
                         service.disconnect();
+                        self.dida_cfg_sig = None;
                         self.dida_dirty_at = None;
                         self.dida_initial_synced = false;
                     }
