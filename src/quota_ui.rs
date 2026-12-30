@@ -30,7 +30,7 @@ pub(crate) struct State {
     pub stale:HashMap<String,String>,
     pub gemini_connecting:Option<quota::gemini::Connect>,pub gemini_email:String,pub gemini_cookie:String,
     pub doubao_connecting:Option<quota::doubao::Connect>,pub doubao_cookie:String,
-    pub trae_connecting:Option<quota::trae::Connect>,pub trae_token:String,pub trae_waiting:bool,
+    pub trae_connecting:Option<quota::trae::Connect>,pub trae_token:String,
 }
 impl State {
     fn balance_text(&self,id:&str)->Option<String>{
@@ -460,7 +460,7 @@ impl App {
         self.quota.gemini_connecting=None;
         self.quota.deepseek_key.clear();self.quota.gemini_cookie.clear();
         self.quota.doubao_connecting=None;self.quota.doubao_cookie.clear();
-        self.quota.trae_connecting=None;self.quota.trae_token.clear();self.quota.trae_waiting=false;
+        self.quota.trae_connecting=None;self.quota.trae_token.clear();
     }
     pub(crate) fn quota_tick(&mut self){
         if (!self.settings_open||!self.quota.connect_open)&&self.quota.gemini_connecting.is_some(){self.quota.gemini_connecting=None;self.quota.gemini_cookie.clear();}
@@ -534,13 +534,12 @@ impl App {
         }
         if let Some(result)=self.quota.trae_connecting.as_ref().and_then(|connect|connect.poll()){
             self.quota.trae_connecting=None;
-            self.quota.trae_waiting=false;
             if self.settings_open&&self.quota.connect_open{
                 let target=self.quota.connect_target.clone();
                 match result.and_then(|validated|validated.finish(&mut self.quota.config,target.as_deref())){
                     Ok(connected)=>{
                         self.quota.stale.remove(&connected.id);self.quota.busy.remove(&connected.id);self.quota.rows.insert(connected.id,Ok(connected.snapshot));
-                        self.quota.save_snapshots();self.quota.connect_target=None;self.quota.trae_token.clear();self.quota.trae_waiting=false;
+                        self.quota.save_snapshots();self.quota.connect_target=None;self.quota.trae_token.clear();
                         self.quota.note=crate::tr!("Trae CN 已连接", "Trae CN connected").into();self.pending.push(Cmd::QuotaConnected);
                     },Err(error)=>self.quota.note=error
                 }
@@ -1096,7 +1095,6 @@ impl App {
                 self.quota.relay_script=if self.quota.provider==Provider::RelayCustom{quota::relay::script::DEFAULT_SCRIPT.into()}else{String::new()};self.quota.relay_access_token.clear();
                 self.quota.doubao_cookie.clear();
                 self.quota.trae_token.clear();
-                self.quota.trae_waiting=false;
                 self.quota.api_key.clear();self.quota.deepseek_key.clear();self.quota.note.clear();
                 if !(previous_provider.relay()&&self.quota.provider.relay()){self.quota.source.clear();}
             }
@@ -1202,16 +1200,12 @@ impl App {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
             }else if self.quota.provider==Provider::TraeCn{
-                ui.add(egui::Label::new(crate::tr!("读取 Trae CN 桌面客户端的积分额度，登录只在本机解密使用。", "Read Trae CN credits. The sign-in is decrypted on this device only.")).wrap());
+                ui.add(egui::Label::new(crate::tr!("读取 Trae CN 桌面客户端的积分额度，登录只在本机解密使用。本机已登录时直接读取，没有登录才打开客户端。", "Read Trae CN credits. The sign-in is decrypted on this device only. A signed-in client is read directly; otherwise Trae CN opens for signing in.")).wrap());
                 let expected=self.quota.connect_target.as_ref().and_then(|id|self.quota.config.accounts.iter().find(|account|&account.id==id)).and_then(|account|account.slot.clone());
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(self.quota.trae_connecting.is_none(),egui::Button::new(crate::tr!("登录并连接", "Sign in and connect"))).clicked(){
-                        self.quota.note.clear();self.quota.trae_waiting=true;
-                        self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Wait(self.quota.config.trae_client.clone()),expected.clone()));
-                    }
-                    if ui.add_enabled(self.quota.trae_connecting.is_none(),egui::Button::new(crate::tr!("连接本机 Trae CN", "Connect local Trae CN"))).clicked(){
-                        self.quota.note.clear();self.quota.trae_waiting=false;
-                        self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Local,expected.clone()));
+                    if ui.add_enabled(self.quota.trae_connecting.is_none(),egui::Button::new(crate::tr!("连接 Trae CN", "Connect Trae CN"))).clicked(){
+                        self.quota.note.clear();
+                        self.quota.trae_connecting=Some(quota::trae::Connect::start(self.quota.alias.clone(),quota::trae::LoginSource::Client(self.quota.config.trae_client.clone()),expected.clone()));
                     }
                 });
                 // 自动查找看过运行中的进程和安装程序留下的注册表记录，都找不到时由用户指定程序。
@@ -1231,9 +1225,8 @@ impl App {
                     }
                 });
                 if self.quota.trae_connecting.is_some(){
-                    let waiting=crate::tr!("已打开 Trae CN，请在客户端完成登录，登录后会自动连接…", "Trae CN is open. Finish signing in there and this will connect automatically…");
-                    let verifying=crate::tr!("正在验证 Trae CN 额度…", "Verifying Trae CN credits…");
-                    ui.horizontal(|ui|{ui.spinner();ui.label(if self.quota.trae_waiting{waiting}else{verifying});if ui.button(crate::tr!("取消", "Cancel")).clicked(){self.quota.trae_connecting=None;self.quota.trae_token.clear();self.quota.trae_waiting=false;self.quota.note=crate::tr!("已取消，未保存 Trae CN 登录", "Canceled. The Trae CN sign-in was discarded.").into();}});
+                    let connecting=crate::tr!("正在读取本机 Trae CN 登录，没有登录时会打开客户端…", "Reading the local Trae CN sign-in. Trae CN opens if a sign-in is needed…");
+                    ui.horizontal(|ui|{ui.spinner();ui.label(connecting);if ui.button(crate::tr!("取消", "Cancel")).clicked(){self.quota.trae_connecting=None;self.quota.trae_token.clear();self.quota.note=crate::tr!("已取消，未保存 Trae CN 登录", "Canceled. The Trae CN sign-in was discarded.").into();}});
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
             }else if self.quota.provider==Provider::GrokBot{

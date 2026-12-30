@@ -285,12 +285,11 @@ pub(crate) fn import_local(config: &mut Config, alias: &str) -> Result<bool, Str
 }
 
 pub enum LoginSource {
-    /// 读取本机 Trae CN 客户端的当前登录。
-    Local,
+    /// 本机已登录就直接用现成的登录态，不拉起客户端；没登录才打开客户端等用户在里面登录。
+    /// 带上用户指定的客户端路径。
+    Client(Option<String>),
     /// 粘贴 storage.json 的加密登录值、登录信息 JSON 或登录令牌。
     Pasted(String),
-    /// 打开 Trae CN 客户端，等待用户在里面完成登录后自动连接；带上用户指定的客户端路径。
-    Wait(Option<String>),
 }
 
 /// 验证结果不立即落盘；只有仍打开的连接窗口才提交保存。
@@ -535,7 +534,32 @@ fn open_client(_configured: Option<&str>) -> Result<(), String> {
     Err("Trae CN 登录暂仅支持 Windows".into())
 }
 
-/// 打开客户端后每秒读取一次本机登录，登录完成即验证并返回；取消或超时会结束等待。
+/// 单一入口：本机 Trae CN 已登录就直接用现成的登录态，不拉起客户端；没登录才打开客户端等登录。
+fn connect_client(alias: &str, expected: Option<&str>, cancel: &AtomicBool, client: Option<&str>) -> Result<Validated, String> {
+    match local() {
+        Ok((source, login)) => match login.user {
+            Some(user) => {
+                let reference = slot(&user);
+                if expected.is_some_and(|slot| slot != reference) {
+                    return Err("本机 Trae CN 已登录另一个账号，请切回原账号后重试".into());
+                }
+                // 登录态已经在手，验证不过就把原因报出来，不再去打开客户端。
+                let value = request(&super::http_agent(), &login.token).map_err(|error| error.0)?;
+                let snapshot = parse(&value)?;
+                Ok(Validated {
+                    alias: alias.to_owned(), token: login.token, slot: reference, source, snapshot,
+                    expected: expected.map(str::to_owned),
+                })
+            }
+            // 登录数据还没写全，按没登录处理，打开客户端让用户补上。
+            None => wait_for_login(alias, expected, cancel, client),
+        },
+        // 没装或没登录：打开客户端，等里面登录完成。
+        Err(_) => wait_for_login(alias, expected, cancel, client),
+    }
+}
+
+/// 没登录时才走到这里：打开客户端后每秒读取一次本机登录，登录完成即验证并返回；取消或超时会结束等待。
 fn wait_for_login(alias: &str, expected: Option<&str>, cancel: &AtomicBool, client: Option<&str>) -> Result<Validated, String> {
     // 还没登录过的客户端不会写 storage.json，先打开客户端；打不开就当场说明原因，不要空等。
     open_client(client)?;
@@ -595,17 +619,7 @@ impl Connect {
         let worker = cancel.clone();
         std::thread::spawn(move || {
             let result = (|| match source {
-                LoginSource::Local => {
-                    let (path, login) = local()?;
-                    let user = login.user.ok_or(FORMAT_ERROR)?;
-                    let reference = slot(&user);
-                    if expected.as_deref().is_some_and(|slot| slot != reference) {
-                        return Err("本机 Trae CN 已切换到另一个账号，请切回原账号后重试".into());
-                    }
-                    let value = request(&super::http_agent(), &login.token).map_err(|error| error.0)?;
-                    let snapshot = parse(&value)?;
-                    Ok(Validated { alias, token: login.token, slot: reference, source: path, snapshot, expected })
-                }
+                LoginSource::Client(client) => connect_client(&alias, expected.as_deref(), &worker, client.as_deref()),
                 LoginSource::Pasted(raw) => {
                     let login = pasted(&raw)?;
                     let value = request(&super::http_agent(), &login.token).map_err(|error| error.0)?;
@@ -617,7 +631,6 @@ impl Connect {
                     }
                     Ok(Validated { alias, token: login.token, slot: reference, source: PathBuf::new(), snapshot, expected })
                 }
-                LoginSource::Wait(client) => wait_for_login(&alias, expected.as_deref(), &worker, client.as_deref()),
             })();
             let _ = tx.send(result);
         });
@@ -761,13 +774,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore="只读验证“登录并连接”的等待逻辑：本机已登录时应自动接上"]
-    fn trae_wait_for_login_connects_existing_local_login() {
+    #[ignore="只读验证单一入口：本机已登录时应直接用现成登录态，不打开客户端"]
+    fn trae_connect_client_reuses_the_local_login() {
         let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let cancel = AtomicBool::new(false);
         let started = Instant::now();
-        let validated = wait_for_login("Trae CN", None, &cancel, None).expect("本机已登录时应自动连接");
-        println!("等待 {} 毫秒后自动连接", started.elapsed().as_millis());
+        let validated = connect_client("Trae CN", None, &cancel, None).expect("本机已登录时应直接连接");
+        println!("{} 毫秒后接上本机登录", started.elapsed().as_millis());
+        assert!(started.elapsed() < Duration::from_secs(5), "已登录时不应进入打开客户端的等待分支");
         assert!(validated.snapshot.windows[0].amount.is_some());
         assert_eq!(validated.slot.len(), 64);
         assert!(validated.source.is_file());
