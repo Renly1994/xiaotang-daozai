@@ -9,8 +9,13 @@ use std::{fs, io::Read, path::{Path, PathBuf}, sync::{mpsc, atomic::{AtomicBool,
 const ENDPOINT: &str = "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage";
 /// 客户端登录信息保存在 globalStorage 的这个键下，值是下面信封的 base64。
 const STORAGE_KEY: &str = "iCubeAuthInfo://icube.cloudide";
-const LOGIN_ERROR: &str = "Trae CN 登录已失效，请重新登录 Trae CN 客户端";
+pub(crate) const LOGIN_ERROR: &str = "Trae CN 登录已失效，请重新登录 Trae CN 客户端";
 const EXPIRED_ERROR: &str = "本机 Trae CN 登录已过期，请重新登录客户端后再试";
+const SWITCHED_ERROR: &str = "Trae CN 客户端已切换到其他账号，请重新连接";
+const NO_ROOT_ERROR: &str = "未找到本机 Trae CN 数据目录";
+const NO_LOGIN_ERROR: &str = "未找到本机 Trae CN 登录，请先登录客户端";
+const UNREADABLE_ERROR: &str = "无法读取本机 Trae CN 登录";
+const SIGNED_OUT_ERROR: &str = "本机 Trae CN 客户端尚未登录";
 const FORMAT_ERROR: &str = "Trae CN 登录格式已变化，暂不支持读取";
 const PARSE_ERROR: &str = "Trae CN 额度接口已变化，暂时无法读取";
 const DOLLAR_ERROR: &str = "此 Trae CN 账号按金额计费，暂不支持读取额度";
@@ -138,10 +143,10 @@ pub(crate) fn storage_path() -> Option<PathBuf> {
 
 /// 只读本机客户端登录，不改写客户端文件。
 fn local() -> Result<(PathBuf, Login), String> {
-    let path = storage_path().ok_or("未找到本机 Trae CN 数据目录")?;
-    let raw = fs::read(&path).map_err(|_| "未找到本机 Trae CN 登录，请先登录客户端")?;
-    let root: Value = serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).map_err(|_| "无法读取本机 Trae CN 登录")?;
-    let sealed = root.get(STORAGE_KEY).and_then(Value::as_str).ok_or("本机 Trae CN 客户端尚未登录")?;
+    let path = storage_path().ok_or(NO_ROOT_ERROR)?;
+    let raw = fs::read(&path).map_err(|_| NO_LOGIN_ERROR)?;
+    let root: Value = serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).map_err(|_| UNREADABLE_ERROR)?;
+    let sealed = root.get(STORAGE_KEY).and_then(Value::as_str).ok_or(SIGNED_OUT_ERROR)?;
     let value: Value = serde_json::from_slice(&envelope(sealed)?).map_err(|_| FORMAT_ERROR)?;
     Ok((path, login(&value)?))
 }
@@ -237,6 +242,12 @@ pub fn parse(value: &Value) -> Result<Snapshot, String> {
     })
 }
 
+/// 本机登录已经不可用：客户端里退出登录、换了账号、登录过期，或者登录文件读不出来。
+/// 这几种情况下卡片上的旧读数不再属于当前登录，必须换成提示，不能继续当本次读数展示。
+pub(crate) fn logged_out(error: &str) -> bool {
+    [LOGIN_ERROR, EXPIRED_ERROR, SWITCHED_ERROR, NO_ROOT_ERROR, NO_LOGIN_ERROR, UNREADABLE_ERROR, SIGNED_OUT_ERROR].contains(&error)
+}
+
 pub fn fetch(agent: &ureq::Agent, account: &Account) -> Result<Snapshot, (String, u64)> {
     let expected = account.slot.as_deref().ok_or((LOGIN_ERROR.to_owned(), 0))?;
     let (token, manual) = if account.source.as_os_str().is_empty() {
@@ -245,7 +256,7 @@ pub fn fetch(agent: &ureq::Agent, account: &Account) -> Result<Snapshot, (String
         let (_, login) = local().map_err(|error| (error, 0))?;
         let user = login.user.ok_or((FORMAT_ERROR.to_owned(), 0))?;
         if slot(&user) != expected {
-            return Err((crate::tr!("Trae CN 客户端已切换到其他账号，请重新连接", "Trae CN is signed in with another account. Reconnect this one.").to_owned(), 0));
+            return Err((crate::tr!(SWITCHED_ERROR, "Trae CN is signed in with another account. Reconnect this one.").to_owned(), 0));
         }
         (login.token, false)
     };
@@ -736,6 +747,15 @@ mod tests {
         assert_eq!(window.remaining, 100.0);
         assert_eq!(window.amount.as_ref().unwrap().remaining, 1200.0);
         assert_eq!(window.amount.as_ref().unwrap().limit, 1200.0);
+    }
+
+    #[test]
+    fn trae_logged_out_covers_logout_and_switch_but_not_transient_failures() {
+        for error in [LOGIN_ERROR, EXPIRED_ERROR, SWITCHED_ERROR, NO_ROOT_ERROR, NO_LOGIN_ERROR, UNREADABLE_ERROR, SIGNED_OUT_ERROR] {
+            assert!(logged_out(error), "{error} 属于本机登录不可用");
+        }
+        assert!(!logged_out("网络不可用"));
+        assert!(!logged_out(PARSE_ERROR));
     }
 
     #[test]

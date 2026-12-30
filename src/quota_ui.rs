@@ -106,6 +106,17 @@ impl State {
             }
         }
         if let Err(error)=&event.result{
+            if self.config.accounts.iter().any(|a|a.id==event.id&&a.provider==Provider::TraeCn)&&quota::trae::logged_out(error){
+                // 客户端里退出登录、换了账号或登录过期：旧读数不再属于当前登录，换成提示并清掉缓存，
+                // 否则重启后会从 ai-quota-cache.json 把退出前的数字当成"上次记录"继续显示。
+                let error=error.clone();
+                self.stale.remove(&event.id);
+                self.rows.insert(event.id,Err(error));
+                self.save_snapshots();
+                return;
+            }
+        }
+        if let Err(error)=&event.result{
             let is_antigravity=self.config.accounts.iter().any(|a|a.id==event.id&&a.provider==Provider::Antigravity);
             if !is_antigravity&&matches!(self.rows.get(&event.id),Some(Ok(_))){
                 self.stale.insert(event.id,error.clone());return;
