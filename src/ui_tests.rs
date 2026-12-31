@@ -4147,6 +4147,38 @@ fn music_lyrics_respect_the_switch_and_do_not_show_stale_or_unsynced_lines() {
 }
 
 #[test]
+fn fullscreen_strip_is_optional_and_yields_to_game_protection() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.frame(vec![]);
+    let path=crate::model::config_dir().join("settings.txt");
+    std::fs::write(&path,"hide_fullscreen=0\nfullscreen_strip=1\n").unwrap();
+    crate::model::Settings::load().save();
+    h.app.settings=crate::model::Settings::load();
+    h.fullscreen=true;
+    for _ in 0..70 {h.frame(vec![]);}
+    assert!(h.app.effective_minimal() && !h.app.fullscreen_hidden);
+    h.hover(Pos2::new(WIN_W/2.0,2.0),0.7);
+    assert!(h.app.open);
+    h.fullscreen_game=true;
+    h.frame(vec![]);
+    assert!(h.app.fullscreen_hidden && !h.app.open);
+    h.fullscreen_game=false;
+    h.fullscreen=false;
+    h.cursor=None;
+    h.frame(vec![]);
+    assert!(!h.app.effective_minimal());
+    h.app.settings.browser_minimal=true;
+    h.browser_at_top=Some(true);
+    h.frame(vec![]);
+    assert!(h.app.effective_minimal());
+    h.fullscreen=true;
+    h.app.settings.hide_fullscreen=true;
+    h.frame(vec![]);
+    assert!(h.app.fullscreen_hidden);
+}
+
+#[test]
 fn fullscreen_preferences_round_trip_independently() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _h = H::new();

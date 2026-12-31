@@ -1126,6 +1126,7 @@ pub struct App {
     pub(crate) last_reminder: f64,
     pub(crate) health_pending: [bool;2],
     pub(crate) fullscreen_hidden: bool,
+    fullscreen_strip_active: bool,
     /// 久坐计时起点，确认提醒或点「起身了」后重置。
     pub(crate) sit_start: f64,
     pub(crate) sit_t: Spring,
@@ -1450,6 +1451,7 @@ impl App {
             health_pending: model::load_health_pending(),
             office: Default::default(),
             fullscreen_hidden: false,
+            fullscreen_strip_active: false,
             sit_start: 0.0,
             sit_t: Spring::new(1.0, 400.0, 0.8),
             pomo: Pomo {
@@ -2298,6 +2300,8 @@ impl App {
     /// 返回是否全屏隐藏、是否由同屏游戏防误触接管。切入游戏时结束已有唤醒，丢弃排队中的手势。
     pub fn update_fullscreen(&mut self, activity: Option<crate::display_layout::Fullscreen>, island: Option<crate::display_layout::Bounds>) -> (bool, bool) {
         let hidden = activity.filter(|active| active.hides_island(&self.settings, island, self.dragging_position()));
+        self.fullscreen_strip_active = self.settings.fullscreen_strip && hidden.is_none() && !self.dragging_position()
+            && activity.is_some_and(|active| Some(active.monitor) == island);
         let game_guard = self.settings.fullscreen_game_guard && hidden.is_some_and(|active| active.game);
         if game_guard {
             self.touch_reveal_until = 0.0;
@@ -3445,7 +3449,7 @@ impl App {
             let target=if self.effective_skin()==model::Skin::GlassLight {glass::light_tint(env.backdrop,env.glass_blur)}else{glass::glass_tint(env.backdrop,env.glass_blur)};
             self.glass_tint=if self.glass_tint<=0.0 {target}else{anim::approach(self.glass_tint,target,3.0,dt)};
         }
-        let browser_minimal=self.settings.browser_minimal && self.browser_at_top && self.taskbar_lane.is_none();
+        let browser_minimal=(self.fullscreen_strip_active || self.settings.browser_minimal && self.browser_at_top) && self.taskbar_lane.is_none();
         let toggle_strip = self.settings.island_hotkey_enabled && self.settings.island_hotkey_minimal && self.taskbar_lane.is_none();
         if !toggle_strip { self.hotkey_minimal=false; }
         if browser_minimal && !self.browser_minimal_active && !self.hold_open {

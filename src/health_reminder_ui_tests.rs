@@ -24,6 +24,24 @@ fn click_badge(h:&mut H,kind:&str) {
 }
 
 #[test]
+fn water_banner_follows_saved_duration_without_changing_stand_up_alerts() {
+    use crate::extras::HealthReminder;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.frame(vec![]);
+    let path=crate::model::config_dir().join("settings.txt");
+    for (value,seconds) in [("0",8.),("999",8.),("invalid",8.),("12",12.),("20",20.)] {
+        std::fs::write(&path, format!("water_banner_seconds={value}\n")).unwrap();
+        crate::model::Settings::load().save();
+        h.app.settings=crate::model::Settings::load();
+        h.app.alert(HealthReminder::Water.title(),"喝水",2,false);
+        assert_eq!(h.app.history.front().unwrap().duration,seconds);
+        h.app.confirm_health_reminder(HealthReminder::Water);
+    }
+    h.app.alert(HealthReminder::Sit.title(),"起身",2,false);
+    assert_eq!(h.app.history.front().unwrap().duration,8.);
+}
+
+#[test]
 fn health_reminders_wait_without_repeating_or_advancing_timers(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=due();
     let (water_start,sit_due)=(h.app.last_reminder,h.app.sit_due());

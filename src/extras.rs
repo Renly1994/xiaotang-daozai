@@ -550,13 +550,16 @@ impl App {
             title.as_str(),
             "系统音量" | "大写锁定" | "键盘输入语言" | "网络连接" | "电源已连接" | "已切换电池供电" | "蓝牙设备"
         );
+        let duration = if title == HealthReminder::Water.title() {
+            f64::from(self.settings.water_banner_seconds)
+        } else if transient { 2.5 } else { 8.0 };
         let a = Alert {
             source: AlertSource::Internal,
             title,
             body: body.into(),
             page,
             at: self.t,
-            duration: if transient { 2.5 } else { 8.0 },
+            duration,
             bluetooth: None,
             meeting: None,
             unread: None,
@@ -2299,6 +2302,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::ResidentDate, ("日期常驻", "Show Date"), ("农历", "Lunar calendar")),
             (Target::Autostart, ("开机启动", "Start with Windows"), ("开机自启|自启动|自启", "Auto start|Startup")),
             (Target::Fullscreen, ("全屏时隐藏", "Hide in Full Screen"), ("全屏隐藏", "Fullscreen|Hide in fullscreen")),
+            (Target::FullscreenStrip, ("全屏时收成细线", "Full-Screen Strip"), ("全屏避让|全屏细条|全屏细线", "Minimal in fullscreen")),
             (Target::FullscreenGame, ("游戏全屏防误触", "Full-Screen Game Protection"), NO_SEARCH_ALIAS),
             (Target::CaptureExclusion, ("在截图和录屏中隐藏岛仔", "Hide Daozai from Screen Capture"),
                 ("截图隐藏|录屏隐藏|隐藏截图|隐藏录屏", "Hide from screenshots|Hide from screen recording")),
@@ -2319,6 +2323,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
         3 => &[
             (Target::Hydration, ("喝水提醒", "Hydration Alerts"), ("饮水", "Drink Water")),
             (Target::WaterInterval, ("提醒间隔", "Interval"), ("喝水间隔|饮水间隔", "Hydration interval")),
+            (Target::WaterBanner, ("喝水提醒时长", "Hydration banner duration"), ("喝水弹窗|饮水提醒时长", "Water alert duration")),
             (Target::ServingSize, ("每次记录", "Serving Size"), ("每次饮水量", "")),
             (Target::WaterGoal, ("每日目标", "Daily Goal"), ("饮水目标|喝水目标", "Hydration goal")),
             (Target::StandUp, ("久坐提醒", "Stand-up Alerts"), NO_SEARCH_ALIAS),
@@ -2385,7 +2390,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
         ],
         SETTINGS_TAB_POSITION => &[
             (Target::Display, ("显示屏", "Display"), ("显示器|屏幕|跟随主屏|跟随鼠标", "Monitor|Primary display|Follow mouse")),
-            (Target::Dock, ("停靠", "Dock"), ("停靠边缘|任务栏|任务栏位置|任务栏停靠", "Dock edge|Taskbar|Taskbar Spot|Taskbar Dock")),
+            (Target::Dock, ("停靠", "Dock"), ("停靠边缘|任务栏|任务栏位置|任务栏停靠|任务栏背景|透明任务栏|任务栏胶囊|任务栏对比度", "Dock edge|Taskbar|Taskbar Spot|Taskbar Dock|Taskbar background|Taskbar pill|TranslucentTB")),
             (Target::VerticalPosition, VERTICAL_POSITION_LABEL, ("位置偏移", "Position offset")),
             (Target::HorizontalPosition, HORIZONTAL_POSITION_LABEL, ("位置偏移", "Position offset")),
             (Target::TopBar, ("顶栏适配", "Top Bar"), NO_SEARCH_ALIAS),
@@ -3940,6 +3945,14 @@ impl App {
                             ui.separator();
                             settings_search_focus::row(ui, Target::Fullscreen, |ui| setting_row(ui,crate::tr!("全屏时隐藏", "Hide in Full Screen"),crate::tr!("全屏隐藏岛仔，健康提醒静默保留", "Hide Daozai during full-screen activity. Health alerts stay quiet."),&mut self.settings.hide_fullscreen));
                             ui.separator();
+                            settings_search_focus::row(ui, Target::FullscreenStrip, |ui| {
+                                ui.add_enabled_ui(!self.settings.hide_fullscreen,|ui|{
+                                    setting_row(ui,crate::tr!("全屏时收成细线", "Full-Screen Strip"),
+                                        crate::tr!("关闭「全屏时隐藏」后可用，悬停细线可展开。游戏防误触优先。", "Turn off Hide in Full Screen to use this. Hover to open. Game protection takes priority."),
+                                        &mut self.settings.fullscreen_strip);
+                                });
+                            });
+                            ui.separator();
                             settings_search_focus::row(ui, Target::FullscreenGame, |ui| setting_row(ui,crate::tr!("游戏全屏防误触", "Full-Screen Game Protection"),crate::tr!("识别到同屏全屏游戏时收起岛仔，鼠标经过也不会展开", "Keep Daozai closed while a full-screen game is active on this display."),&mut self.settings.fullscreen_game_guard));
                             ui.separator();
                             #[cfg(windows)]
@@ -4225,7 +4238,7 @@ impl App {
                                     settings_segmented(ui,&mut self.settings.taskbar_pill,&[(false,crate::tr!("嵌入", "Embedded")),(true,crate::tr!("胶囊", "Pill"))],64.0);
                                 });
                                 settings_hint(ui,if self.settings.taskbar_pill {crate::tr!("保留岛体的胶囊外形和皮肤底色。", "Keeps the pill outline and skin background.")}
-                                    else {crate::tr!("收起时不画岛体，内容直接显示在任务栏上，文字随任务栏深浅变化。展开后使用所选皮肤。", "Shows content directly on the taskbar with no island background. Text follows the taskbar's light or dark color. The expanded panel uses your skin.")});
+                                    else {crate::tr!("文字随任务栏深浅变化。透明任务栏上看不清时，选「胶囊」保留底色。", "Text follows the taskbar theme. Choose Pill for a solid background on transparent taskbars.")});
                             }
                             let side=self.settings.dock.is_side();
                             settings_search_focus::row(ui, if side { Target::VerticalPosition } else { Target::HorizontalPosition }, |ui| settings_control_row(ui,settings_text(if side { VERTICAL_POSITION_LABEL } else { HORIZONTAL_POSITION_LABEL }),56.0,|ui|{
@@ -4328,6 +4341,13 @@ impl App {
                                 if self.water.remind!=old_remind{self.water.save();self.confirm_health_reminder(HealthReminder::Water);}
                                 ui.add_enabled_ui(self.water.remind,|ui|{
                                     settings_search_focus::row(ui, Target::WaterInterval, |ui| setting_number(ui,crate::tr!("提醒间隔", "Interval"),&mut self.settings.water_minutes,5,180,crate::tr!(" 分钟", " min"),1.0));
+                                    settings_search_focus::row(ui, Target::WaterBanner, |ui| {
+                                        settings_control_row_right(ui,crate::tr!("喝水提醒时长", "Hydration banner duration"),|ui|{
+                                            settings_segmented(ui,&mut self.settings.water_banner_seconds,&[
+                                                (8,crate::tr!("8 秒","8 s")),(12,crate::tr!("12 秒","12 s")),(20,crate::tr!("20 秒","20 s"))
+                                            ],55.0);
+                                        });
+                                    });
                                     settings_search_focus::row(ui, Target::ServingSize, |ui| setting_number(ui,crate::tr!("每次记录", "Serving Size"),&mut self.settings.serving_ml,50,1000," ml",25.0));
                                     if settings_search_focus::row(ui, Target::WaterGoal, |ui| setting_number(ui,crate::tr!("每日目标", "Daily Goal"),&mut self.water.goal_ml,500,6000," ml",50.0)){self.water.save();}
                                 });
