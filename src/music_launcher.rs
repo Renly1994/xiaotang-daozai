@@ -34,7 +34,7 @@ fn player_index(id: &str) -> Option<usize> {
         "kwmusic.exe" => 4,
         "bodian_pc.exe" => 5,
         "appleinc.applemusicwin_nzyj5cx40ttqa!app" | "applemusic.exe" => 6,
-        "spotify" | "spotifymusic" | "spotify.exe" | "spotifyab.spotifymusic_zpdnekdrzrea0!spotify" => 7,
+        _ if crate::smtc::is_spotify(&name) => 7,
         _ => return None,
     })
 }
