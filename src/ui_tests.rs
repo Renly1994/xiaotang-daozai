@@ -16827,3 +16827,49 @@ function refresh({pinnedEntry}) {
         assert!(!h.app.open);
     }
 }
+
+#[test]
+fn fullscreen_fallback_keeps_one_app_and_its_saved_display_preference() {
+    use crate::display_layout::{Bounds,Display,Fullscreen,selected,PRIMARY_FULLSCREEN_FALLBACK};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|err|err.into_inner());
+    let mut h=H::new();
+    let primary=Bounds{left:0,top:0,right:3840,bottom:2160};
+    let secondary=Bounds{left:3840,top:0,right:6400,bottom:1440};
+    let display=|id:&str,bounds,primary|Display{id:id.into(),label:id.into(),bounds,work:bounds,auto_bottom:0,primary,dpi:96,refresh_millihertz:60000};
+    h.app.displays=vec![display("lg",primary,true),display("acer",secondary,false)];
+    let game=Fullscreen{monitor:primary,game:true};
+    let other=Fullscreen{monitor:secondary,game:false};
+    assert_eq!(h.app.fullscreen_home_bounds(),None);
+    h.app.update_fullscreen_fallback(Some(game),Some(game));
+    assert_eq!(h.app.island_display_id(),"");
+    h.app.settings.display_id=PRIMARY_FULLSCREEN_FALLBACK.into();
+    h.app.settings.save();
+    assert_eq!(crate::model::Settings::load().display_id,PRIMARY_FULLSCREEN_FALLBACK);
+    assert_eq!(h.app.fullscreen_home_bounds(),Some(primary));
+    h.app.update_fullscreen_fallback(Some(game),Some(game));
+    assert_eq!(h.app.island_display_id(),"acer");
+    assert_eq!(h.app.settings.display_id,PRIMARY_FULLSCREEN_FALLBACK);
+    let bounds=selected(&h.app.displays,h.app.island_display_id()).map(|d|d.bounds);
+    assert_eq!(h.app.update_fullscreen(Some(game),bounds),(false,false));
+    // Clicking another monitor without closing the home fullscreen must not send it back.
+    h.app.update_fullscreen_fallback(Some(game),None);
+    assert_eq!(h.app.island_display_id(),"acer");
+    // Both displays occupied: return to the preferred one, which remains hidden.
+    h.app.update_fullscreen_fallback(Some(game),Some(other));
+    assert_eq!(h.app.island_display_id(),PRIMARY_FULLSCREEN_FALLBACK);
+    assert_eq!(h.app.update_fullscreen(Some(game),Some(primary)),(true,true));
+    h.app.update_fullscreen_fallback(Some(game),Some(game));
+    assert_eq!(h.app.island_display_id(),"acer");
+    h.app.displays.pop();
+    h.app.update_fullscreen_fallback(Some(game),Some(game));
+    assert_eq!(h.app.island_display_id(),PRIMARY_FULLSCREEN_FALLBACK);
+    h.app.displays.push(display("acer",secondary,false));
+    h.app.update_fullscreen_fallback(Some(game),Some(game));
+    assert_eq!(h.app.island_display_id(),"acer");
+    h.app.update_fullscreen_fallback(None,None);
+    assert_eq!(h.app.island_display_id(),PRIMARY_FULLSCREEN_FALLBACK);
+    assert_eq!(crate::model::Settings::load().display_id,PRIMARY_FULLSCREEN_FALLBACK);
+    h.app.settings.display_id=crate::follow_display::FOLLOW_CURSOR.into();
+    h.app.update_fullscreen_fallback(Some(game),Some(game));
+    assert!(h.app.fullscreen_home_bounds().is_none());
+}

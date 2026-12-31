@@ -21,6 +21,9 @@ pub fn placement_bounds(display:&Display, avoid_top_bar:bool)->Bounds {
     b
 }
 
+/// Primary display with temporary relocation when full-screen protection applies.
+pub const PRIMARY_FULLSCREEN_FALLBACK: &str = ":primary-fullscreen-fallback:";
+
 pub fn selected<'a>(displays:&'a [Display],id:&str)->Option<&'a Display>{
     displays.iter().find(|d|!id.is_empty()&&d.id==id)
         .or_else(||displays.iter().find(|d|d.primary)).or_else(||displays.first())
