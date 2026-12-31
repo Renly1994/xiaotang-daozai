@@ -30,6 +30,8 @@ pub(super) enum BatteryProtocol {
     MchoseA5ProMax,
     Haute4ds,
     AlienwareAw610m,
+    RazerMouse,
+    RazerKeyboard,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +147,8 @@ impl ReceiverTable {
                 Some("mchose-m7-ultra") => Some(BatteryProtocol::MchoseM7Ultra),
                 Some("mchose-a5-pro-max") => Some(BatteryProtocol::MchoseA5ProMax),
                 Some("alienware-aw610m") => Some(BatteryProtocol::AlienwareAw610m),
+                Some("razer-hyperspeed-mouse") if (vid, pid) == (0x1532, 0x00b7) => Some(BatteryProtocol::RazerMouse),
+                Some("razer-hyperspeed-keyboard") if (vid, pid) == (0x1532, 0x02c2) => Some(BatteryProtocol::RazerKeyboard),
                 Some(id)
                     if id.is_empty()
                         || id.len() > 32
