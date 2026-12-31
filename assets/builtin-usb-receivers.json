@@ -46,6 +46,7 @@
   { "vid": "320F", "pid": "7063", "name": "漫步者 HECATE G4M PRO 2.4G 接收器" },
   { "vid": "35BB", "pid": "A009", "name": "漫步者 HECATE G2 Wireless 7.1 2.4G 接收器" },
   { "vid": "0B05", "pid": "1979", "name": "ROG 斯巴达 X 2.4G 接收器" },
+  { "vid": "0B05", "pid": "1ACE", "name": "ROG Omni 接收器" },
   { "vid": "0B05", "pid": "1DBF", "name": "ROG Gladius IV Ace 鼠标接收器" },
   { "vid": "36B0", "pid": "3002", "name": "36B0:3002 2.4G 键盘接收器" },
   { "vid": "1532", "pid": "00B3", "name": "雷蛇 HyperPolling 鼠标接收器" },

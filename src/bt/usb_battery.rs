@@ -22,6 +22,7 @@ type Read = fn(&str, BatteryProtocol, bool) -> usb_battery_protocols::NativeRead
 #[derive(Default)]
 struct TargetUpdate {
     reading: Option<BatteryReading>,
+    paired_keyboard: Option<BatteryReading>,
     device_name: Option<&'static str>,
     ambiguous: bool,
 }
@@ -77,7 +78,7 @@ fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
             "VID_373B&PID_11D9" | "VID_373B&PID_1278" | "VID_373B&PID_1067" => Some(DeviceKind::Mouse),
             _ => None,
         },
-        LogitechHidpp20 => None,
+        LogitechHidpp20 | RogOmni => None,
     }
 }
 
@@ -97,6 +98,7 @@ struct Target {
     match_started: Option<Instant>,
     task: Option<Receiver<TargetUpdate>>,
     reading: Option<BatteryReading>,
+    paired_keyboard: Option<BatteryReading>,
     device_name: Option<&'static str>,
     receiver_label: Option<(String, Option<DeviceKind>)>,
 }
@@ -109,6 +111,7 @@ impl Target {
             match_started: None,
             task: None,
             reading: None,
+            paired_keyboard: None,
             device_name: None,
             receiver_label: None,
         }
@@ -138,9 +141,12 @@ impl Target {
             Err(TryRecvError::Disconnected) => TargetUpdate::default(),
         };
         self.task = None;
-        let fresh = result.reading.as_ref().is_some_and(|r| {
+        let fresh = result.reading.iter().chain(&result.paired_keyboard).any(|r| {
             self.match_started.is_none_or(|start| r.observed >= start)
         });
+        if result.paired_keyboard.is_some() {
+            self.paired_keyboard = result.paired_keyboard;
+        }
         if fresh {
             self.match_started = None;
             self.next_read = now + if matches!(self.protocol, BatteryProtocol::CompXKeyboard | BatteryProtocol::MchoseK87V3) {
@@ -191,7 +197,10 @@ impl Poller {
             else {
                 continue;
             };
-            let protocol = if hardware == "VID_054C&PID_0CE6" {
+            let protocol = if hardware == "VID_0B05&PID_1ACE" {
+                // 已启用的增强组件能识别配对型号，保留既有设备标识和常驻选择。
+                (!enhancement_available).then_some(BatteryProtocol::RogOmni)
+            } else if hardware == "VID_054C&PID_0CE6" {
                 // 枚举已校验过该物理实例是 Haute 4DS，原装有线手柄不会进入此处。
                 Some(BatteryProtocol::Haute4ds)
             } else if hardware == "VID_20BC&PID_5195" {
@@ -257,6 +266,42 @@ impl Poller {
         }
     }
 
+    // 查询、重插检测和增强组件仍按物理设备协调，最后才拆成两个独立的显示身份。
+    pub(super) fn expand_pairs(&self, devices: &[Device], now: Instant) -> Option<Vec<Device>> {
+        if !self.targets.values().any(|t| t.protocol == BatteryProtocol::RogOmni) {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(devices.len() + 1);
+        for device in devices {
+            let Some(target) = self.targets.get(&device.id).filter(|t| t.protocol == BatteryProtocol::RogOmni) else {
+                rows.push(device.clone());
+                continue;
+            };
+            let keyboard = target.paired_keyboard.as_ref()
+                .filter(|r| now.saturating_duration_since(r.observed) <= FRESH_FOR);
+            if device.reading.is_some() {
+                rows.push(Device {
+                    name: crate::tr!("ROG Omni 鼠标", "ROG Omni mouse").into(),
+                    receiver_icon_kind: Some(DeviceKind::Mouse),
+                    ..device.clone()
+                });
+            } else if keyboard.is_none() {
+                rows.push(device.clone());
+            }
+            if let Some(reading) = keyboard {
+                rows.push(Device {
+                    id: format!("{}#keyboard", device.id),
+                    name: crate::tr!("ROG Omni 键盘", "ROG Omni keyboard").into(),
+                    receiver_icon_kind: Some(DeviceKind::Keyboard),
+                    battery: Some(reading.percent),
+                    reading: Some(reading.clone()),
+                    ..device.clone()
+                });
+            }
+        }
+        Some(rows)
+    }
+
     pub(super) fn poll(
         &mut self,
         devices: &mut [Device],
@@ -300,21 +345,15 @@ impl Poller {
                         .name("daozai-usb-battery".into())
                         .spawn(move || {
                             let result = read(&slot.0, protocol, identify);
-                            let reading = result
-                                .battery
-                                .filter(|(percent, _)| *percent <= 100)
-                                .map(|(percent, charging)| {
-                                    let mut sample = BatteryReading::new(
-                                        percent,
-                                        BatterySource::UsbReceiver,
-                                        Instant::now(),
-                                        charging,
-                                    );
-                                    sample.approximate = result.approximate;
-                                    sample
-                                });
+                            let observed = Instant::now();
+                            let reading = |(percent, charging)| (percent <= 100).then(|| {
+                                let mut sample = BatteryReading::new(percent, BatterySource::UsbReceiver, observed, charging);
+                                sample.approximate = result.approximate;
+                                sample
+                            });
                             let _ = tx.send(TargetUpdate {
-                                reading,
+                                reading: result.battery.and_then(reading),
+                                paired_keyboard: result.paired_keyboard.and_then(reading),
                                 device_name: result.device_name,
                                 ambiguous: result.ambiguous,
                             });
@@ -361,6 +400,38 @@ pub(crate) fn native_receiver_fixture(hardware: &str, level: u8) -> Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rog_omni_pair_expires_independently_and_is_cleared_on_replug() {
+        let id = r"usb:USB\VID_0B05&PID_1ACE\TEST";
+        let mut devices = vec![Device { id: id.into(), kind: DeviceKind::Receiver24G, ..Default::default() }];
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut poller = Poller::new();
+        poller.sync(&devices, None, now, true);
+        assert_eq!(poller.protocol(id), None);
+        poller.sync(&devices, None, now, false);
+        assert_eq!(poller.protocol(id), Some(BatteryProtocol::RogOmni));
+        let (tx, rx) = mpsc::channel();
+        poller.targets.get_mut(id).unwrap().task = Some(rx);
+        tx.send(TargetUpdate {
+            reading: Some(BatteryReading::new(77, BatterySource::UsbReceiver, now, Some(false))),
+            paired_keyboard: Some(BatteryReading::new(78, BatterySource::UsbReceiver, later, Some(true))),
+            ..Default::default()
+        }).unwrap();
+        poller.poll(&mut devices, later, |_| true);
+        let pair = poller.expand_pairs(&devices, later).unwrap();
+        assert_eq!(pair.len(), 2);
+        assert_eq!((pair[0].icon_kind(), pair[0].battery), (DeviceKind::Mouse, Some(77)));
+        assert_eq!((pair[1].icon_kind(), pair[1].battery), (DeviceKind::Keyboard, Some(78)));
+        assert_ne!(pair[0].id, pair[1].id);
+        poller.poll(&mut devices, later + FRESH_FOR, |_| true);
+        assert_eq!(poller.expand_pairs(&devices, later + FRESH_FOR).unwrap(), pair[1..]);
+        poller.invalidate(id);
+        poller.poll(&mut devices, later, |_| true);
+        assert_eq!(poller.expand_pairs(&devices, later).unwrap(), devices);
+        assert_eq!(devices[0].battery, None);
+    }
 
     #[test]
     fn lightspeed_only_queries_listed_receivers_with_unambiguous_ids() {
@@ -511,7 +582,7 @@ mod tests {
             LogitechHidpp20, EndgameXm2we, HyperXCloudIiCore, HyperXCloudIiiS,
             HyperXCloudAlpha2, SteelSeriesNova7, SteelSeriesNovaElite, MouseFeature83,
             Vaxee4k, MchoseM7Ultra, MchoseA5ProMax, Haute4ds, BeitongKp40e, AlienwareAw610m,
-            RapooVt9MaxV2, AulaSc580, AulaL9, MachenikeM721, IkfV11, ZhuAudioZg4, MchoseK87V3] {
+            RapooVt9MaxV2, AulaSc580, AulaL9, MachenikeM721, IkfV11, ZhuAudioZg4, MchoseK87V3, RogOmni] {
             poller.targets.insert(format!("{protocol:?}"), Target::new(protocol, start));
         }
         let complete = |target: &mut Target, now, reading| {
