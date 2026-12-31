@@ -1340,7 +1340,7 @@ impl App {
         self.hero(c, "gpu", r.gpu, &percent(r.gpu), crate::tr!("占用", "Usage"), color);
         let temperature_row = self.settings.performance_temperature
             .then(|| (crate::tr!("温度", "Temperature"), temperature(r.gpu_temp), temperature_color(r.gpu_temp)));
-        let power_row = r.gpu_watts.map(|w| {
+        let power_row = {
             use crate::performance::GpuPowerKind::*;
             let label = match r.gpu_power_kind {
                 Some(Board) => crate::tr!("整卡功耗", "Board power"),
@@ -1348,9 +1348,9 @@ impl App {
                 Some(Core) => crate::tr!("图形核心功耗", "Graphics core power"),
                 None => crate::tr!("显卡功耗", "GPU power"),
             };
-            (label, format!("{w:.1} W"), INK)
-        });
-        self.hero_rows(c, temperature_row.into_iter().chain(power_row).chain([
+            (label, resident_value(Metric::GpuPower, r), INK)
+        };
+        self.hero_rows(c, temperature_row.into_iter().chain(std::iter::once(power_row)).chain([
             (crate::tr!("专用显存", "Dedicated GPU memory"), r.video_memory.map_or_else(|| "—".into(), |(used, _)| bytes(used)), INK),
             (crate::tr!("共享显存", "Shared GPU memory"), r.shared_memory.map_or_else(|| "—".into(), |(used, _)| bytes(used)), INK),
             (crate::tr!("一分钟峰值", "Peak (1 min)"), percent(self.peak(|s| s.gpu, 60.)), INK),
