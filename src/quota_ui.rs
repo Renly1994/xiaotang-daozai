@@ -285,7 +285,8 @@ fn quota_ring_number(c:&Card,x:f32,y:f32,value:&str){
     c.centered_text(left+number_width+2.0,y+3.0,"%",11.0,W::Semibold,theme::GRAY,H::Left);
 }
 fn ring(c:&Card,a:&Account,snapshot:Option<&Snapshot>,x:f32,y:f32,size:f32,config:&Config){
-    let windows=snapshot.map(Snapshot::rings).unwrap_or_default();let dual=windows.len()>1;
+    let windows=snapshot.map(|s|if size<35.0 {config.pinned_rings(a.provider,s)} else {s.rings()}).unwrap_or_default();
+    let dual=windows.len()>1;
     quota_rings(c,x,y,size,accent_colors(config,a),windows.iter().map(|w|w.remaining));
     if a.provider==Provider::Kiro{logo(c,a.provider,x,y,if size<35.0{if dual{10.0}else{12.0}}else if dual{24.0}else{34.0});}
     else if matches!(a.provider,Provider::ZCode|Provider::Antigravity)&&windows.is_empty(){logo(c,a.provider,x,y,if size<35.0{size-3.0}else{size*0.72});}
@@ -552,7 +553,7 @@ impl App {
     fn quota_ring_summary(&self,a:&Account,snapshot:Option<&Snapshot>)->String{
         if let Some(s)=snapshot{
             if a.provider==Provider::Antigravity{return snapshot_details(s);}
-            return s.rings().iter().map(|w|w.summary()).collect::<Vec<_>>().join(" · ");
+            return self.quota.config.pinned_rings(a.provider,s).iter().map(|w|w.summary()).collect::<Vec<_>>().join(" · ");
         }
         if self.quota.busy.contains(&a.id){return crate::tr!("正在更新", "Updating").into();}
         if a.provider==Provider::Antigravity{
@@ -939,6 +940,12 @@ impl App {
                 self.pending.push(Cmd::QuotaRefresh);
             }
         });ui.add_space(8.0);
+        if self.quota.config.accounts.iter().any(|a|a.provider==Provider::OpenCodeGo) {
+            crate::extras::setting_row(ui,crate::tr!("OpenCode Go 月额度优先","OpenCode Go monthly limit first"),
+                crate::tr!("常驻外环显示本月剩余，内环显示本周剩余","Show monthly usage remaining on the outer ring and weekly on the inner ring"),
+                &mut self.quota.config.opencode_month_first);
+            ui.add_space(8.0);
+        }
         if self.quota.config.accounts.iter().any(|a|a.provider.balance()){
             ui.horizontal_wrapped(|ui|{
                 ui.label(crate::tr!("常驻余额小数位", "Balance decimals"));
@@ -966,17 +973,40 @@ impl App {
                         else if a.provider==Provider::DeepSeek{deepseek_badge(&c,if ui.visuals().dark_mode{crate::model::Skin::Classic}else{crate::model::Skin::GlassLight},13.0,14.0,26.0);}
                         else if matches!(a.provider,Provider::ZCode|Provider::Kiro){logo(&c,a.provider,13.0,14.0,26.0);}
                         else{c.circle(13.0,14.0,13.0,crate::paint::mix(accent_colors(&self.quota.config,&a)[0],Color32::BLACK,0.75));logo(&c,a.provider,13.0,14.0,20.0);}
-                        ui.label(egui::RichText::new(if a.provider.relay(){crate::tr!("中转站", "API relay")}else{a.provider.display_name()}).strong());
-                        if !a.alias.is_empty(){ui.label(egui::RichText::new(format!("· {}",a.alias)).color(ui.visuals().weak_text_color()));}
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                             if ui.button(if open{crate::tr!("收起", "Collapse")}else{crate::tr!("详情", "Details")}).clicked(){open=!open;}
-                            if a.pinned{ui.label(egui::RichText::new(crate::tr!("常驻", "Pinned")).size(11.0).color(ui.visuals().weak_text_color()));}
+                            let weak=ui.visuals().weak_text_color();
+                            if a.pinned{ui.label(egui::RichText::new(crate::tr!("常驻", "Pinned")).size(11.0).color(weak));}
                             let warn=crate::settings_theme::color(ui.ctx(),Color32::from_rgb(231,175,108),Color32::from_rgb(151,94,28));
-                            if a.provider==Provider::ZCode{ui.label(egui::RichText::new(crate::tr!("需要重新连接", "Reconnect required")).size(11.5).color(warn));}
-                            else if !a.enabled{ui.label(egui::RichText::new(crate::tr!("已暂停", "Paused")).size(11.5).color(ui.visuals().weak_text_color()));}
-                            else if error.is_some(){ui.label(egui::RichText::new(crate::tr!("需要处理", "Needs attention")).size(11.5).color(warn));}
-                            else if let Some(s)=snapshot{ui.label(egui::RichText::new(quota_summary(s)).size(11.5));}
-                            else{ui.label(egui::RichText::new(if self.quota.busy.contains(&a.id){crate::tr!("正在查询…", "Checking…")}else{crate::tr!("等待更新", "Waiting to update")}).size(11.5).color(ui.visuals().weak_text_color()));}
+                            let status=if a.provider==Provider::ZCode{egui::RichText::new(crate::tr!("需要重新连接", "Reconnect required")).color(warn)}
+                                else if !a.enabled{egui::RichText::new(crate::tr!("已暂停", "Paused")).color(weak)}
+                                else if error.is_some(){egui::RichText::new(crate::tr!("需要处理", "Needs attention")).color(warn)}
+                                else if let Some(s)=snapshot{egui::RichText::new(quota_summary(s))}
+                                else{egui::RichText::new(if self.quota.busy.contains(&a.id){crate::tr!("正在查询…", "Checking…")}else{crate::tr!("等待更新", "Waiting to update")}).color(weak)};
+                            // 先留出详情按钮与常驻标记的位置，名称和状态放不下时分两行。
+                            let title=egui::RichText::new(if a.provider.relay(){crate::tr!("中转站", "API relay")}else{a.provider.display_name()}).strong();
+                            let alias=egui::RichText::new(format!("· {}",a.alias)).color(weak);
+                            let status=status.size(11.5);
+                            let width=ui.available_width();
+                            let required=|text:&egui::RichText|egui::WidgetText::from(text.clone())
+                                .into_galley(ui,Some(egui::TextWrapMode::Extend),width,egui::TextStyle::Body).size().x;
+                            let gap=ui.spacing().item_spacing.x;
+                            let total=required(&title)+gap+required(&status)+if a.alias.is_empty(){0.0}else{gap+required(&alias)};
+                            let name=|ui:&mut egui::Ui|{
+                                ui.add(egui::Label::new(title).truncate());
+                                if !a.alias.is_empty(){ui.add(egui::Label::new(alias).truncate()).on_hover_text(&a.alias);}
+                            };
+                            if total<=width {
+                                ui.label(status);
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center),name);
+                            }else{
+                                ui.allocate_ui_with_layout(egui::vec2(width,28.0),egui::Layout::top_down(egui::Align::Min),|ui|{
+                                    ui.spacing_mut().item_spacing.y=2.0;
+                                    ui.spacing_mut().interact_size.y=15.0;
+                                    ui.horizontal(name);
+                                    ui.add(egui::Label::new(status).truncate());
+                                });
+                            }
                         });
                     });
                     ui.ctx().data_mut(|d|d.insert_temp(open_id,open));

@@ -701,6 +701,24 @@ fn settings_feedback_links_and_optional_alerts_fit_in_both_languages() {
         for _ in 0..4 { ui.frame(vec![]); }
         ui.capture(&format!("feedback-{code}-copy.png"));
         assert!(ui.text(copy, false).is_some());
+        ui.h.app.quota.config.accounts.push(crate::quota::Account {
+            id:"test-go".into(), provider:crate::quota::Provider::OpenCodeGo, alias:"Go".into(),
+            slot:None, source:Default::default(), enabled:true, pinned:true,
+        });
+        let quota = crate::tr!("AI 额度", "AI Usage");
+        ui.type_query(quota);
+        ui.click_result(quota);
+        for _ in 0..4 { ui.frame(vec![]); }
+        ui.capture(&format!("feedback-{code}-go.png"));
+        assert!(ui.text(crate::tr!("OpenCode Go 月额度优先","OpenCode Go monthly limit first"), false).is_some());
+        let bounds = |label: &str| ui.h.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == label && t.pos.x > 180.0 => Some(t.visual_bounding_rect()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("找不到账号信息 {label}"));
+        let status = bounds(crate::tr!("等待更新", "Waiting to update"));
+        for label in ["OpenCode Go", "· Go", crate::tr!("常驻", "Pinned"), crate::tr!("详情", "Details")] {
+            assert!(!status.intersects(bounds(label)), "账号信息重叠 {code} {label}");
+        }
         let only = crate::tr!("仅常驻", "Bar only");
         ui.type_query(only);
         ui.click_result(only);
