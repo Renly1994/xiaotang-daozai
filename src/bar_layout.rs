@@ -140,20 +140,28 @@ impl Layout {
         self.width+=extra;self.widths[slot]=width;self.x[slot]=Some(self.width/2.0-16.0-width/2.0);
     }
     #[cfg(feature = "sdk-js")]
-    pub(crate) fn append_pinned(&mut self, widths: &[f32], limit: f32) {
-        let minimum: f32 = widths.iter().map(|width| width.min(58.0)).sum();
-        let extra = widths.iter().sum::<f32>() - minimum;
-        let budget = (limit - self.width - widths.len() as f32 * 12.0).max(0.0);
+    pub(crate) fn append_pinned(&mut self, widths: impl ExactSizeIterator<Item = f32> + Clone, limit: f32) {
+        let count = widths.len();
+        if count == 0 { return; }
+        let (minimum, total) = widths.clone().fold((0.0, 0.0), |(base, total), w| (base + w.min(58.0), total + w));
+        let extra = total - minimum;
+        let budget = (limit - self.width - count as f32 * 12.0).max(0.0);
         let base_fraction = if minimum > 0.0 { (budget / minimum).min(1.0) } else { 1.0 };
-        let room = budget - minimum;
-        let fraction = if extra > 0.0 { (room / extra).clamp(0.0, 1.0) } else { 1.0 };
-        for &width in widths {
+        let fraction = if extra > 0.0 { ((budget - minimum) / extra).clamp(0.0, 1.0) } else { 1.0 };
+
+        // Append in the old coordinate system, then recenter the whole row once.
+        self.x.reserve(count);
+        self.widths.reserve(count);
+        let old_width = self.width;
+        for width in widths {
             let base = width.min(58.0);
-            let slot = self.x.len();
-            self.x.push(None);
-            self.widths.push(0.0);
-            self.append_slot(slot, base * base_fraction + (width - base) * fraction);
+            let actual = base * base_fraction + (width - base) * fraction;
+            self.width += actual + 12.0;
+            self.x.push(Some(self.width - old_width / 2.0 - 16.0 - actual / 2.0));
+            self.widths.push(actual);
         }
+        let shift = (self.width - old_width) / 2.0;
+        for x in self.x.iter_mut().flatten() { *x -= shift; }
     }
     pub(crate) fn pinned_slots(&self) -> std::ops::Range<usize> {
         (WIDTHS.len() + self.quotas.saturating_sub(3))..self.x.len()
@@ -270,10 +278,34 @@ impl Motion {
 mod tests {
     #[cfg(feature = "sdk-js")]
     #[test]
+    fn batched_pins_preserve_padding_and_positions_at_each_compression_level() {
+        for count in [0usize, 1, 6, 48] {
+            for space in [0.0, 100.0, 420.0, f32::INFINITY] {
+                let mut layout = Layout::new(true, 4, true, false, false, false, true);
+                let original = layout.clone();
+                let limit = layout.width + space;
+                layout.append_pinned((0..count).map(|i| if i % 2 == 0 { 24.0 } else { 132.0 }), limit);
+                let mut expected = original;
+                for slot in layout.pinned_slots() {
+                    expected.x.push(None);
+                    expected.widths.push(0.0);
+                    expected.append_slot(slot, layout.widths[slot]);
+                }
+                assert_eq!(layout.width, expected.width);
+                for (a, b) in layout.x.iter().zip(expected.x) {
+                    assert_eq!(a.is_some(), b.is_some());
+                    assert!((a.unwrap_or_default() - b.unwrap_or_default()).abs() < 0.01);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "sdk-js")]
+    #[test]
     fn pinned_slots_share_available_width_without_covering_other_items() {
         let mut layout = Layout::new(true, 4, false, false, false, false, false);
         let available = layout.width + 420.0;
-        layout.append_pinned(&[38.0, 132.0, 88.0, 80.0, 150.0], available);
+        layout.append_pinned([38.0, 132.0, 88.0, 80.0, 150.0].into_iter(), available);
         let slots: Vec<_> = layout.pinned_slots().collect();
         assert_eq!(slots.len(), 5);
         assert_eq!(layout.widths[slots[0]], 38.0);
