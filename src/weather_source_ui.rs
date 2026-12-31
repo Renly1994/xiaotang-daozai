@@ -78,6 +78,7 @@ pub(crate) struct State {
     results:Vec<Location>,
     city_choice:Option<Location>,
     search_input:(String,String),
+    search_english:bool,
     search_changed_at:f64,
     search_sent:bool,
     search_error:Option<Error>,
@@ -127,6 +128,7 @@ impl State {
             self.testing=None;
             match result {Ok(client)=>{self.tested=Some(client);self.focus_city=true;self.message=None;},Err(e)=>{self.test_error=Some(e);self.message=Some((e.text(),true));}}
         }
+        if self.search_english!=crate::locale::is_english(){self.search=None;}
         if let Some(result)=self.search.as_ref().and_then(|rx|rx.try_recv().ok()){
             self.search=None;
             match result {Ok(list)=>{self.results=list.locations;self.geo_credits=list.credits;self.highlighted=0;},Err(e)=>self.search_error=Some(e)}
@@ -136,7 +138,10 @@ impl State {
     fn reset_search(&mut self){self.search=None;self.results.clear();self.geo_credits.clear();self.city_choice=None;self.search_error=None;self.search_sent=false;self.highlighted=0;}
     fn search_due(&mut self,now:f64)->bool {
         let input=(self.query.trim().to_string(),self.province.trim().to_string());
-        if input!=self.search_input {self.reset_search();self.search_input=input;self.search_changed_at=now;}
+        let english=crate::locale::is_english();
+        if input!=self.search_input || self.search_english!=english {
+            self.reset_search();self.search_english=english;self.search_input=input;self.search_changed_at=now;
+        }
         let query=&self.search_input.0;
         let enough=if query.is_ascii(){query.chars().count()>=2}else{!query.is_empty()};
         self.configured()&&enough&&!self.search_sent&&self.search.is_none()&&now-self.search_changed_at>=0.45
@@ -510,6 +515,18 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qweather_ignores_city_results_from_the_previous_language(){
+        let mut state=State::default();state.mock_verified();state.query="Hangzhou".into();
+        let selected=state.picked.clone();
+        state.mock_search_results(vec![selected.clone().unwrap()]);
+        assert_eq!(state.results.len(),1);
+        crate::locale::set(crate::locale::Language::English);
+        assert!(!state.search_due(1.0));
+        assert!(state.results.is_empty());
+        assert!(state.search_due(1.5));
+        assert!(state.picked==selected);
+    }
     #[test]
     fn qweather_city_autocomplete_debounces_deduplicates_and_discards_old_results(){
         let mut state=State::default();state.mock_verified();state.query="杭".into();

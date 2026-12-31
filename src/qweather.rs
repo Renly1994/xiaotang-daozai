@@ -104,7 +104,7 @@ impl Client {
         }
     }
     pub fn search(&self,query:&str,adm:&str)->Result<Search,Error> {
-        let v=self.request("/geo/v2/city/lookup",&[("location",query),("adm",adm),("number","20"),("lang","zh"),("range","cn")])?;
+        let v=self.request("/geo/v2/city/lookup",&[("location",query),("adm",adm),("number","20"),("lang",crate::tr!("zh","en")),("range","cn")])?;
         let locations=v["location"].as_array().into_iter().flatten().filter_map(|v|{
             let location=Location{position:Position{label:v["name"].as_str()?.into(),lat:v["lat"].as_str()?.parse().ok()?,lon:v["lon"].as_str()?.parse().ok()?,region:["adm1","adm2"].iter().filter_map(|k|v[*k].as_str()).collect::<Vec<_>>().join(" · ")},timezone:v["tz"].as_str()?.into()};
             location.valid().then_some(location)
@@ -260,6 +260,25 @@ mod tests {
         assert_eq!(reserve(&p,"2026-11"),Err(Error::Limit));assert!(reserve(&p,"2026-12").is_ok());
         let u:Usage=serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();assert_eq!(u.attempts,1);
         std::fs::write(&p,"broken").unwrap();assert_eq!(reserve(&p,"2026-12"),Err(Error::Storage));std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn qweather_location_search_and_tomorrow_follow_english_ui(){
+        crate::locale::set(crate::locale::Language::English);
+        let dir=directory();
+        let mut c=Client::new("example.re.qweatherapi.com","fake-test-key",Arc::new(AtomicBool::new(true))).unwrap();
+        c.budget=Some(dir.join("usage.json"));
+        c.mock=Some(Arc::new(|url,_|{
+            assert!(url.query_pairs().any(|(k,v)|k=="lang" && v=="en"));
+            Ok(json!({"location":[]}))
+        }));
+        c.search("Hangzhou","").unwrap();
+        let mut forecast=daily();
+        let next=chrono::Utc::now().with_timezone(&chrono_tz::Asia::Shanghai).date_naive().succ_opt().unwrap();
+        forecast["days"][0]["forecastStartTime"]=json!(format!("{next}T00:00:00+08:00"));
+        forecast["days"][0]["astro"]=Value::Null;
+        let (days,_,_)=parse_daily(&forecast,&location()).unwrap();
+        assert_eq!(days[0].display_label(),"Tomorrow");
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn all_endpoints_share_budget_disabled_calls_never_send_and_key_is_not_in_url(){
@@ -432,7 +451,7 @@ fn parse_daily(v:&Value,l:&Location)->Result<(Vec<Day>,Option<SunTimes>,Option<S
             }
         }
         let probability=["daytime","nighttime"].iter().filter_map(|p|day[*p]["precipitation"]["probability"].as_f64()).filter(|n|(0.0..=1.0).contains(n)).reduce(f64::max).unwrap_or(0.0);
-        days.push(Day{label:if date==now{"今天".into()}else{["周一","周二","周三","周四","周五","周六","周日"][date.weekday().num_days_from_monday()as usize].into()},date:date.to_string(),high:temperature(&day["temperatureMax"]).ok_or(Error::Response)?,low:temperature(&day["temperatureMin"]).ok_or(Error::Response)?,code:icon_code(day["daytime"]["condition"]["code"].as_str().unwrap_or("999")),rain:(probability*100.0).round()as u32});
+        days.push(Day{label:if date==now{"今天".into()}else if Some(date)==now.succ_opt(){"明天".into()}else{["周一","周二","周三","周四","周五","周六","周日"][date.weekday().num_days_from_monday()as usize].into()},date:date.to_string(),high:temperature(&day["temperatureMax"]).ok_or(Error::Response)?,low:temperature(&day["temperatureMin"]).ok_or(Error::Response)?,code:icon_code(day["daytime"]["condition"]["code"].as_str().unwrap_or("999")),rain:(probability*100.0).round()as u32});
     }
     if days.is_empty(){return Err(Error::Response);}days.truncate(7);Ok((days,sun,next_sun))
 }
