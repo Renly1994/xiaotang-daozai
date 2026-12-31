@@ -695,6 +695,12 @@ fn settings_feedback_links_and_optional_alerts_fit_in_both_languages() {
                 assert!(ui.text("GitHub", false).is_some());
             }
         }
+        let only = crate::tr!("仅常驻", "Bar only");
+        ui.type_query(only);
+        ui.click_result(only);
+        for _ in 0..4 { ui.frame(vec![]); }
+        ui.capture(&format!("feedback-{code}-resident.png"));
+        assert!(ui.text(crate::tr!("无线电量", "Wireless"), false).is_some());
         let weekday = crate::tr!("星期", "Weekday");
         ui.type_query(weekday);
         ui.click_result(crate::tr!("日期常驻", "Show Date"));

@@ -6025,6 +6025,72 @@ fn battery_module_can_disable_only_the_power_warning() {
 }
 
 #[test]
+fn resident_only_pages_keep_badges_and_temporary_details_out_of_navigation() {
+    use crate::app::{WATER_PAGE,BLUETOOTH_PAGE,MUSIC_PAGE,FOCUS_PAGE};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.visible_pages=[false;13];
+    for page in [MUSIC_PAGE,FOCUS_PAGE,WATER_PAGE,BLUETOOTH_PAGE] {h.app.set_page_visible(page,true);}
+    h.app.settings.save();
+    let path=crate::model::config_dir().join("settings.txt");
+    let saved=std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path,format!("{saved}\nresident_only=11\n")).unwrap();
+    h.app.settings=crate::model::Settings::load();
+    h.app.settings.save();
+    h.app.settings=crate::model::Settings::load();
+    h.bt.push(crate::bt::Device{id:"mouse".into(),name:"鼠标".into(),battery:Some(56),..Default::default()});
+    h.app.settings.show_bluetooth=true;
+    h.app.water.remind=true;
+    h.app.health_pending[0]=true;
+    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+    assert_eq!(h.app.health_badges().len(),1);
+    assert_eq!(h.app.wireless_resident().len(),1);
+    for expected in [FOCUS_PAGE,MUSIC_PAGE,FOCUS_PAGE] {
+        h.click(H::local(398.0,68.0));
+        assert_eq!(h.app.page,expected);
+        h.hover(H::local(300.0,60.0),0.6);
+    }
+    h.app.show_page(BLUETOOTH_PAGE);
+    assert_eq!(h.app.page,BLUETOOTH_PAGE);
+    h.cursor=None;
+    h.frame(vec![egui::Event::PointerGone]);
+    for _ in 0..330 {h.frame(vec![]);}
+    assert!(!h.app.open);
+    assert_eq!(h.app.page,FOCUS_PAGE,"查看常驻详情后应回原页");
+    h.app.set_page_visible(MUSIC_PAGE,false);
+    h.app.set_page_visible(FOCUS_PAGE,false);
+    assert!(h.app.module_on(FOCUS_PAGE),"需保留可展开的页面");
+    h.app.set_page_visible(BLUETOOTH_PAGE,false);
+    h.app.set_page_visible(WATER_PAGE,false);
+    assert!(h.app.wireless_resident().is_empty() && h.app.health_badges().is_empty());
+}
+
+#[test]
+fn page_management_resident_only_switch_moves_current_page_and_persists() {
+    use crate::app::{WATER_PAGE,BLUETOOTH_PAGE,SHELF_PAGE};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.go(WATER_PAGE,1.0);
+    h.app.settings_tab=crate::extras::SETTINGS_TAB_PAGES;
+    h.app.open_settings();
+    h.ctx.set_embed_viewports(false);
+    for _ in 0..3 {draw_page_management(&mut h,vec![]);}
+    for label in ["喝水与久坐","无线电量"] {
+        let p=page_management_text_rects(&h,label).next().unwrap().center();
+        click_page_management(&mut h,p);
+        draw_page_management(&mut h,vec![]);
+    }
+    assert_eq!(h.app.page,SHELF_PAGE);
+    assert!(h.app.module_on(WATER_PAGE) && h.app.module_on(BLUETOOTH_PAGE));
+    let saved=||std::fs::read_to_string(crate::model::config_dir().join("settings.txt")).unwrap();
+    assert!(saved().lines().any(|s|s=="resident_only=11"));
+    let p=page_management_text_rects(&h,"喝水与久坐").next().unwrap().center();
+    click_page_management(&mut h,p);
+    draw_page_management(&mut h,vec![]);
+    assert!(saved().lines().any(|s|s=="resident_only=01"));
+}
+
+#[test]
 fn page_visibility_skips_hidden_pages_in_every_navigation_control() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();

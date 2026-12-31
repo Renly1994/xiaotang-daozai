@@ -2377,6 +2377,9 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::CheckUpdates, ("检查更新", "Check for updates"), ("手动检查更新", "Manual update check")),
             (Target::ProjectLinks, ("提交反馈", "Feedback"), ("GitHub|作者主页|问题反馈|项目主页", "GitHub|Issues|Author|Report issue")),
         ],
+        SETTINGS_TAB_PAGES => &[
+            (Target::ResidentOnly, ("仅常驻", "Bar only"), ("仅在收起时显示|隐藏展开页", "Hide from navigation|Collapsed only")),
+        ],
         12 => &[
             (Target::WeatherSource, ("天气来源", "Weather source"), ("天气源", "Weather provider")),
             (Target::WeatherLocation, WEATHER_AUTO_LOCATE_LABEL, ("天气定位", "Weather location")),
@@ -3720,7 +3723,7 @@ impl App {
                                         OrderedPage::Builtin(page) => {
                                             let mut visible=self.settings.visible_pages[page];
                                             let hidden=self.settings.hidden_settings_pages[page];
-                                            let can_disable=!visible || self.settings.visible_pages.iter().filter(|enabled|**enabled).count()>1;
+                                            let can_disable=!visible || self.settings.can_hide_page(page);
                                             let jump_w=if crate::locale::is_english() {68.0} else {58.0};
                                             let text_w=ui.available_width()-jump_w-SETTINGS_SWITCH_W-PAGE_VISIBILITY_ACTION_WIDTH-3.0*ui.spacing().item_spacing.x;
                                             setting_row_text(ui,self.navigation_page_name(page),descriptions[page],text_w);
@@ -3784,7 +3787,27 @@ impl App {
                                 ctx.request_repaint();
                                 ctx.request_repaint_of(egui::ViewportId::ROOT);
                             }
-                            if self.settings.visible_pages.iter().filter(|enabled|**enabled).count()==1 {
+                            ui.separator();
+                            settings_search_focus::row(ui,Target::ResidentOnly,|ui|{
+                                ui.horizontal_wrapped(|ui|{
+                                    ui.label(crate::tr!("仅常驻","Bar only"));
+                                    let labels=[crate::tr!("喝水与久坐","Health"),crate::tr!("无线电量","Wireless")];
+                                    for (slot,page) in crate::model::Settings::RESIDENT_ONLY_PAGES.into_iter().enumerate() {
+                                        let mut only=self.settings.resident_only[slot];
+                                        let enabled=self.module_on(page) && (only || self.settings.can_hide_page(page));
+                                        ui.add_enabled_ui(enabled,|ui|{
+                                            switch(ui,&mut only);
+                                            if ui.add(egui::Label::new(labels[slot]).sense(egui::Sense::click())).clicked() {only=!only;}
+                                        });
+                                        if only!=self.settings.resident_only[slot] {
+                                            self.set_resident_only(slot,only);
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
+                                });
+                                settings_hint(ui,crate::tr!("翻页时跳过所选页面，保留常驻显示和提醒。","Skip these pages when switching. Indicators and alerts stay active."));
+                            });
+                            if self.settings.visible_pages.iter().enumerate().filter(|&(i,&on)|on&&!self.settings.is_resident_only(i)).count()==1 {
                                 ui.add_space(5.0);
                                 ui.label(egui::RichText::new(crate::tr!("至少保留一个页面。", "Keep at least one page.")).size(11.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
                             }

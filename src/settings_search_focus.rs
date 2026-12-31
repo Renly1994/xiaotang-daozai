@@ -2,7 +2,7 @@ use eframe::egui::{self, Rect};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Target {
-    Language, OpenIsland, ClickThroughKey, Theme, Autostart, Fullscreen, FullscreenStrip, FullscreenGame,
+    ResidentOnly, Language, OpenIsland, ClickThroughKey, Theme, Autostart, Fullscreen, FullscreenStrip, FullscreenGame,
     ExpandSpeed, HoverSwitchPages, AutoAvoid, IslandLyrics, ExpandedLyrics, LyricsOffset, BrowserAudio,
     #[cfg(feature="sdk-js")] LyricsPicker,
     #[cfg(feature="sdk-js")] IslandLyricStyle,

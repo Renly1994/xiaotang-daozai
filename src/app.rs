@@ -959,7 +959,6 @@ pub struct App {
     pub(crate) lyric_control_rects: Vec<(model::Dock, Rect)>,
     pub(crate) hover_page_rects: Vec<(model::Dock, bool, Rect, HoverTarget)>,
     hover_navigation: HoverNavigation,
-    #[cfg(feature="sdk-js")]
     pinned_return_page: Option<usize>,
     #[cfg(feature="sdk-js")]
     pub(crate) pinned_frame: PinnedFrame,
@@ -1329,7 +1328,6 @@ impl App {
             lyric_control_rects: Vec::new(),
             hover_page_rects: Vec::new(),
             hover_navigation: HoverNavigation::default(),
-            #[cfg(feature="sdk-js")]
             pinned_return_page: None,
             #[cfg(feature="sdk-js")]
             pinned_frame: PinnedFrame::default(),
@@ -2573,9 +2571,16 @@ impl App {
         if settings_changed {self.settings.save();}
     }
 
+    pub(crate) fn set_resident_only(&mut self,slot:usize,on:bool) {
+        let page=model::Settings::RESIDENT_ONLY_PAGES[slot];
+        if on && !self.settings.can_hide_page(page) {return;}
+        if on && self.page==page {self.navigate_page(true);}
+        self.settings.resident_only[slot]=on;
+        if !on && self.page==page {self.pinned_return_page=None;}
+    }
+
     pub(crate) fn set_page_visible(&mut self,page:usize,visible:bool) {
-        if !visible && self.settings.visible_pages.iter().filter(|enabled|**enabled).count()==1
-            && self.settings.visible_pages[page] { return; }
+        if !visible && !self.settings.can_hide_page(page) {return;}
         self.settings.visible_pages[page]=visible;
         if visible {self.settings.hidden_settings_pages[page]=false;}
         #[cfg(feature="sdk-js")]
@@ -2652,7 +2657,7 @@ impl App {
         use model::OrderedPage;
         model::ordered_pages(&settings.page_order, &settings.plugin_page_order, status_pages.iter().map(|(id, _)| id.as_str()))
             .filter_map(move |page| match page {
-                OrderedPage::Builtin(page) => (settings.visible_pages[page] && !settings.merged_into_office(page)).then_some(page),
+                OrderedPage::Builtin(page) => (settings.visible_pages[page] && !settings.merged_into_office(page) && !settings.is_resident_only(page)).then_some(page),
                 OrderedPage::Plugin(id) => status_pages.iter().position(|(source, _)| source == id)
                     .map(|index| PAGE_NAMES.len() + index),
             })
@@ -2832,6 +2837,12 @@ impl App {
     fn navigate_page(&mut self,next:bool) {
         let pages:Vec<_>=self.navigation_pages().collect();
         let Some(position)=pages.iter().position(|&page|page==self.page) else {
+            if self.settings.is_resident_only(self.page) {
+                if let Some(&page)=pages.first() {
+                    self.go(self.pinned_return_page.filter(|p|pages.contains(p)).unwrap_or(page),if next {1.0}else{-1.0});
+                }
+                return;
+            }
             // 当前页已并入工作台、不在页码里时，翻页回到工作台。
             if self.settings.merged_into_office(self.page) {self.go(OFFICE_PAGE,if next {1.0}else{-1.0});}
             return;
@@ -2873,8 +2884,13 @@ impl App {
     /// 带过渡地切到某页。`dir` > 0 表示内容从右侧进入。
     pub(crate) fn go(&mut self, page: usize, dir: f32) {
         if !self.module_on(page) { return; }
-        #[cfg(feature="sdk-js")]
-        if self.pinned_return_page.take().is_some() {self.plugins.clear_pinned_entry();}
+        // 点击仅常驻的图标仍可临时查看详情，收起时回到原页。
+        if self.settings.is_resident_only(page) {
+            self.pinned_return_page.get_or_insert(self.page);
+        } else if self.pinned_return_page.take().is_some() {
+            #[cfg(feature="sdk-js")]
+            self.plugins.clear_pinned_entry();
+        }
         if page == self.page {return;}
         #[cfg(feature="sdk-js")]
         self.plugins.clear_island_prompts();
@@ -4020,11 +4036,11 @@ impl App {
         if !hover_enabled || !self.open || self.page!=QUOTA_PAGE || self.settings_open {
             self.quota.hover_account=None;
         }
-        #[cfg(feature="sdk-js")]
         if !self.open || env.screen_locked || env.fullscreen_hidden {
             if let Some(saved) = self.pinned_return_page.take() {
+                #[cfg(feature="sdk-js")]
                 self.plugins.clear_pinned_entry();
-                let page = if self.module_on(saved) { saved } else {
+                let page = if self.module_on(saved) && !self.settings.is_resident_only(saved) { saved } else {
                     self.navigation_pages().next().unwrap_or(MUSIC_PAGE)
                 };
                 self.go(page, -1.0);
@@ -4305,7 +4321,6 @@ impl App {
         }
         let previous_scroll=self.content_scroll.take();
         self.todo_input_rect = None;
-        #[cfg(feature="sdk-js")]
         if !was_open && self.open && self.pinned_return_page.is_some() {
             self.hover_open_area = Some(hit.translate(-win.center().to_vec2()));
         }
