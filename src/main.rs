@@ -823,13 +823,17 @@ impl eframe::App for Shell {
             self.app.set_cursor_display(cursor_display);
         }
         #[cfg(windows)]
-        let placement_key=(self.app.island_display_id().to_owned(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
-        #[cfg(windows)]
         let refresh=self.placement_at.ready(Duration::from_secs(1));
         #[cfg(windows)]
         if refresh {self.placement_at=PollClock::now();}
         #[cfg(windows)]
         let refresh=self.display_refresh.update(&mut self.app.displays,refresh,display_changed) || refresh;
+        #[cfg(windows)]
+        let (fullscreen_activity,home_activity)=daozai::system::fullscreen_with_home(foreground_changed,self.app.fullscreen_home_bounds());
+        #[cfg(windows)]
+        self.app.update_fullscreen_fallback(home_activity,fullscreen_activity);
+        #[cfg(windows)]
+        let placement_key=(self.app.island_display_id().to_owned(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
         #[cfg(windows)]
         let display=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id()).cloned();
         #[cfg(windows)]
@@ -940,7 +944,10 @@ impl eframe::App for Shell {
                 self.system_ready=true;
             }
             let island = daozai::display_layout::selected(&self.app.displays,self.app.island_display_id()).map(|d|d.bounds);
-            (self.hidden, game_guard) = self.app.update_fullscreen(daozai::system::fullscreen(foreground_changed), island);
+            let activity=if self.app.fullscreen_fallback_enabled() {
+                fullscreen_activity.filter(|full|Some(full.monitor)==island).or(home_activity.filter(|full|Some(full.monitor)==island))
+            } else {fullscreen_activity};
+            (self.hidden, game_guard) = self.app.update_fullscreen(activity, island);
             // 毛玻璃：在岛体左右两侧和画布底边（都在窗口区域之外）取样，估计岛背后的明暗。
             if self.app.effective_skin().is_glass() && !self.hidden {
                 let sampler=self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);

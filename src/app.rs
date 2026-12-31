@@ -882,6 +882,7 @@ impl TaskCalendarState {
 
 struct PositionDrag {
     original_display:String,
+    original_preferred_display:Option<String>,
     original_monitor:Option<String>,
     start: Vec2,
     /// 本段拖动的起始偏移（未取整，换边后重置），单位与 `island_offset` 相同。
@@ -938,6 +939,9 @@ impl PinnedFrame {
         self.animating |= animating;
     }
 }
+
+#[path = "fullscreen_display.rs"]
+mod fullscreen;
 
 pub struct App {
     #[cfg(windows)]
@@ -1170,6 +1174,7 @@ pub struct App {
     /// 「跟随鼠标」的换屏状态与光标所在的屏幕。
     follow:crate::follow_display::Follow,
     cursor_display:Option<String>,
+    fullscreen_fallback_display:Option<String>,
     /// 毛玻璃着色量（平滑过渡，避免背景变化时闪烁）；0 表示尚未初始化。
     glass_tint:f32,
     pub(crate) fluid:crate::fluid::Fluid,
@@ -1475,7 +1480,7 @@ impl App {
             settings_plugin:None,
             #[cfg(windows)]
             island_hotkey_error: false,
-            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), taskbar_slot:None, taskbar_drop:None, taskbar_lane:None, taskbar_lift:Spring::new(0.0,CLOSE.0,1.0), browser_at_top:false, browser_minimal_active:false, follow:Default::default(), cursor_display:None, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), taskbar_slot:None, taskbar_drop:None, taskbar_lane:None, taskbar_lift:Spring::new(0.0,CLOSE.0,1.0), browser_at_top:false, browser_minimal_active:false, follow:Default::default(), cursor_display:None, fullscreen_fallback_display:None, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, message_light: Default::default(), notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), qq_order:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -3057,11 +3062,11 @@ impl App {
     /// 岛体当前所在屏幕的 ID：跟随鼠标时是换屏后的屏幕，否则是设置里选的屏幕。
     /// 外壳先定位窗口再推进跟随状态，刚启动还没有岛体所在的屏幕时先按光标所在的屏幕放。
     pub fn island_display_id(&self)->&str {
-        if self.follows_cursor() {self.follow.active().or(self.cursor_display.as_deref()).unwrap_or("")} else {&self.settings.display_id}
+        if self.follows_cursor() {self.follow.active().or(self.cursor_display.as_deref()).unwrap_or("")} else if self.fullscreen_fallback_enabled() {self.fullscreen_fallback_display.as_deref().unwrap_or(&self.settings.display_id)} else {&self.settings.display_id}
     }
 
     fn set_island_display(&mut self,id:String) {
-        if self.follows_cursor() {self.follow.set_active(id);} else {self.settings.display_id=id;}
+        if self.follows_cursor() {self.follow.set_active(id);} else {self.fullscreen_fallback_display=None;self.settings.display_id=id;}
     }
 
     /// 外壳每帧告知光标所在的屏幕。
@@ -5138,7 +5143,10 @@ impl App {
             let monitor=if current_id==drag.original_display {drag.original_monitor.as_ref()}else{Some(&current_id)};
             let disconnected=monitor.is_some_and(|id|!self.displays.iter().any(|d|d.id==*id));
             if disconnected || env.fullscreen_hidden || env.cancel_position_drag || ctx.input(|i|i.key_pressed(egui::Key::Escape)) {
-                self.set_island_display(drag.original_display);
+                if let Some(preferred)=drag.original_preferred_display {
+                    self.settings.display_id=preferred;
+                    self.fullscreen_fallback_display=Some(drag.original_display);
+                }else{self.set_island_display(drag.original_display);}
                 (self.settings.dock,self.settings.island_offset)=drag.original;
                 (self.settings.taskbar,self.settings.taskbar_spot)=drag.taskbar;
                 self.drag_glide=None;
@@ -5402,7 +5410,7 @@ impl App {
     fn start_position_drag(&mut self,start:Pos2,screen:Rect) {
         let offset=self.settings.island_offset;
         let original_monitor=crate::display_layout::selected(&self.displays,self.island_display_id()).map(|d|d.id.clone());
-        self.position_drag=Some(PositionDrag{original_display:self.island_display_id().to_owned(),original_monitor,start:start-screen.min,offset:offset as f32,original:(self.dock(),offset),
+        self.position_drag=Some(PositionDrag{original_display:self.island_display_id().to_owned(),original_preferred_display:self.fullscreen_fallback_display.as_ref().filter(|_|self.fullscreen_fallback_enabled()).map(|_|self.settings.display_id.clone()),original_monitor,start:start-screen.min,offset:offset as f32,original:(self.dock(),offset),
             taskbar:(self.settings.taskbar,self.settings.taskbar_spot),from:self.grab_cursor,moved:!self.settings.in_taskbar()});
         let mut glide=anim::Spring::new(offset as f32,GLIDE_FOLLOW.0,GLIDE_FOLLOW.1);
         if let Some(g)=self.drag_glide {glide.pos=g.pos;glide.vel=g.vel;}

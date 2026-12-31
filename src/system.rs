@@ -101,7 +101,7 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
         let mut current=Observation{system:initial,input,
             #[cfg(feature="sdk-js")] plugin_input_state:Default::default()};
         let mut delivered=None;
-        let mut last_fullscreen = None;
+        let mut last_fullscreen = (None, None);
         #[cfg(feature="sdk-js")]
         let mut previous_input=None;
         let mut sampled=crate::poll_clock::PollClock::default();
@@ -117,7 +117,7 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
                 if changed || crate::input::switch_recent() || input_at.ready(std::time::Duration::from_secs(1)){
                     current.input=crate::input::State::read();input_at=crate::poll_clock::PollClock::now();
                 }
-                let activity = fullscreen(false);
+                let activity = sample_fullscreen(false, FullscreenQuery::Observe);
                 if activity != last_fullscreen {
                     last_fullscreen = activity;
                     ctx.request_repaint();
@@ -463,23 +463,44 @@ impl FullscreenWindow {
     }
 }
 
-// 后台负责在窗口原地切换全屏时唤醒界面，前台切换事件可立即刷新同一份采样。
-pub fn fullscreen(foreground_changed: bool) -> Option<crate::display_layout::Fullscreen> {
-    use std::sync::Mutex;
+use crate::display_layout::{Bounds, Fullscreen};
+
+type FullscreenSample = (Option<Fullscreen>, Option<Fullscreen>);
+
+#[path = "fullscreen_observer.rs"]
+mod fullscreen_observer;
+use fullscreen_observer::{FullscreenQuery, HomeTracker};
+
+pub fn fullscreen(foreground_changed: bool) -> Option<Fullscreen> {
+    sample_fullscreen(foreground_changed, FullscreenQuery::Observe).0
+}
+
+pub fn fullscreen_with_home(foreground_changed: bool, home: Option<Bounds>) -> FullscreenSample {
+    sample_fullscreen(foreground_changed, FullscreenQuery::Select(home))
+}
+
+fn sample_fullscreen(foreground_changed: bool, query: FullscreenQuery) -> FullscreenSample {
+    use std::sync::{LazyLock, Mutex};
+    #[derive(Default)]
     struct Tracker {
         last: Option<FullscreenWindow>,
-        sample: Option<(Instant, Option<crate::display_layout::Fullscreen>)>,
+        home: HomeTracker,
+        sample: Option<(Instant, FullscreenSample)>,
     }
-    static TRACKER: Mutex<Tracker> = Mutex::new(Tracker { last: None, sample: None });
+    static TRACKER: LazyLock<Mutex<Tracker>> = LazyLock::new(Default::default);
     let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    if !foreground_changed {
-        if let Some((at, activity)) = tracker.sample {
-            if at.elapsed() < Duration::from_millis(90) { return activity; }
+    if !tracker.home.select(query) && !foreground_changed {
+        if let Some((at, sample)) = tracker.sample {
+            if at.elapsed() < Duration::from_millis(90) { return sample; }
         }
     }
-    let activity = unsafe { fullscreen_for_window(GetForegroundWindow(), &mut tracker.last) };
-    tracker.sample = Some((Instant::now(), activity));
-    activity
+    let hwnd = unsafe { GetForegroundWindow() };
+    let active = unsafe { fullscreen_for_window(hwnd, &mut tracker.last) };
+    let owner = tracker.last.as_ref().map(|window| window.foreground);
+    let home_activity = tracker.home.observe(hwnd, active, owner);
+    let sample = (active, home_activity);
+    tracker.sample = Some((Instant::now(), sample));
+    sample
 }
 
 unsafe fn fullscreen_for_window(hwnd: HWND, last: &mut Option<FullscreenWindow>) -> Option<crate::display_layout::Fullscreen> {

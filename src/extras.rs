@@ -2384,7 +2384,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::Mascot, ("岛仔吉祥物", "Daozai Mascot"), NO_SEARCH_ALIAS),
         ],
         SETTINGS_TAB_POSITION => &[
-            (Target::Display, ("显示屏", "Display"), ("显示器|屏幕|跟随主屏|跟随鼠标", "Monitor|Primary display|Follow mouse")),
+            (Target::Display, ("显示屏", "Display"), ("显示器|屏幕|跟随主屏|跟随鼠标|全屏切换", "Monitor|Primary display|Follow mouse|Fullscreen fallback")),
             (Target::Dock, ("停靠", "Dock"), ("停靠边缘|任务栏|任务栏位置|任务栏停靠", "Dock edge|Taskbar|Taskbar Spot|Taskbar Dock")),
             (Target::VerticalPosition, VERTICAL_POSITION_LABEL, ("位置偏移", "Position offset")),
             (Target::HorizontalPosition, HORIZONTAL_POSITION_LABEL, ("位置偏移", "Position offset")),
@@ -4179,12 +4179,15 @@ impl App {
                         settings_card(ui,|ui|{
                             let selected=self.displays.iter().find(|d|d.id==self.settings.display_id);
                             let follow_cursor=self.follows_cursor();
+                            let fullscreen_fallback=self.fullscreen_fallback_enabled();
                             let label=if self.settings.display_id.is_empty(){crate::tr!("跟随主屏", "Primary Display")}
+                                else if fullscreen_fallback {crate::tr!("跟随主屏（全屏时切换）", "Primary Display (Fullscreen Fallback)")}
                                 else if follow_cursor {crate::tr!("跟随鼠标", "Follow Mouse")}
                                 else{selected.map_or(crate::tr!("所选屏幕未连接", "Display disconnected"),|d|d.label.as_str())};
                             settings_search_focus::row(ui, Target::Display, |ui| settings_control_row(ui,crate::tr!("显示屏", "Display"),56.0,|ui|{
                                 egui::ComboBox::from_id_salt("island-display").selected_text(label).width(ui.available_width().min(300.0)).truncate().show_ui(ui,|ui|{
                                     ui.selectable_value(&mut self.settings.display_id,String::new(),crate::tr!("跟随主屏", "Primary Display"));
+                                    ui.selectable_value(&mut self.settings.display_id,crate::display_layout::PRIMARY_FULLSCREEN_FALLBACK.to_owned(),crate::tr!("跟随主屏（全屏时切换）", "Primary Display (Fullscreen Fallback)"));
                                     if self.displays.len()>1 || follow_cursor {
                                         ui.selectable_value(&mut self.settings.display_id,crate::follow_display::FOLLOW_CURSOR.to_owned(),crate::tr!("跟随鼠标", "Follow Mouse"));
                                     }
@@ -4192,7 +4195,8 @@ impl App {
                                 }).response
                             }));
                             // 只在所选屏幕断开时说明，平时不占位置。
-                            if !self.settings.display_id.is_empty()&&!follow_cursor&&selected.is_none(){settings_hint(ui,crate::tr!("暂时显示在主屏，重新连接所选屏幕后自动恢复。", "Using the primary display until the selected display reconnects."));}
+                            if fullscreen_fallback {settings_hint(ui,crate::tr!("主屏全屏时暂时移动到可用屏幕，没有可用屏幕时按原有全屏保护处理。", "Move temporarily to a free display when primary fullscreen protection applies; otherwise use the existing protection."));}
+                            else if !self.settings.display_id.is_empty()&&!follow_cursor&&selected.is_none(){settings_hint(ui,crate::tr!("暂时显示在主屏，重新连接所选屏幕后自动恢复。", "Using the primary display until the selected display reconnects."));}
                             ui.separator();
                             // 停靠边缘：上下为横向；左右为竖向排列，展开面板从边缘滑出。
                             let mut docks:Vec<((crate::model::Dock,bool),&str)>=crate::model::Dock::ALL.iter().map(|d|((*d,false),d.label())).collect();

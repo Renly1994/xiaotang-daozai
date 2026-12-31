@@ -2342,3 +2342,32 @@ fn hover_switch_general_settings_toggle() {
         assert!(!ui.h.app.settings.hover_switch_pages);
     }
 }
+
+#[test]
+fn fullscreen_fallback_is_a_display_dropdown_option() {
+    use crate::display_layout::{Bounds, Display, PRIMARY_FULLSCREEN_FALLBACK};
+    use crate::extras::SETTINGS_TAB_POSITION;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ui = SettingsSearchUi::at_size(crate::locale::Language::English, crate::settings_theme::SettingsTheme::Dark, [900, 600]);
+    let display = |id: &str, left, primary| {
+        let bounds = Bounds { left, top: 0, right: left + 1920, bottom: 1080 };
+        Display { id: id.into(), label: id.into(), bounds, work: bounds, auto_bottom: 0, primary, dpi: 96, refresh_millihertz: 60000 }
+    };
+    ui.h.app.displays = vec![display("Display 1", 0, true), display("Display 2", 1920, false)];
+    ui.h.app.settings_tab = SETTINGS_TAB_POSITION;
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert_eq!(ui.h.app.settings.display_id, "");
+    let choice = ui.text("Primary Display", false).expect("primary display selection");
+    ui.click_at(choice);
+    let label = "Primary Display (Fullscreen Fallback)";
+    let option = ui.text(label, false).expect("fullscreen fallback option in Display dropdown");
+    ui.capture("fullscreen-display-options.png");
+    ui.click_at(option);
+    ui.frame(vec![]);
+    assert_eq!(ui.h.app.settings.display_id, PRIMARY_FULLSCREEN_FALLBACK);
+    let saved = crate::model::Settings::load();
+    assert_eq!(saved.display_id, PRIMARY_FULLSCREEN_FALLBACK);
+    assert!(saved.hide_fullscreen && saved.fullscreen_game_guard);
+    ui.capture("fullscreen-display-selected.png");
+}
