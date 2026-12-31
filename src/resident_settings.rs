@@ -39,7 +39,7 @@ impl crate::app::App {
         layout.append_bluetooth(if wireless_width>0.0 {wireless_width}else{24.0});
         #[cfg(feature="sdk-js")]
         layout.append_pinned(
-            &plugins.iter().map(|(_, _, display)| display.as_ref().map_or(84.0, |display| display.width(156.0))).collect::<Vec<_>>(),
+            plugins.iter().map(|(_, _, display)| display.as_ref().map_or(84.0, |display| display.width(156.0))),
             f32::INFINITY,
         );
         let entries: Vec<_> = order.iter().enumerate().filter_map(|(index, item)| {
