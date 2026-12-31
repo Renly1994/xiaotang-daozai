@@ -3559,14 +3559,14 @@ impl App {
             let previous_pinned_width = self.pinned_horizontal_width;
             self.pinned_horizontal_width = WIN_W;
             if !self.side() {
-                let widths: Vec<_> = displays.iter().map(|display| display.width(156.0)).collect();
+                let widths = displays.iter().map(|display| display.width(156.0));
                 let pinned_width = if self.open && !suppress && self.render_compat_running
                     && self.placement_offset() == 0.0 && self.position_drag.is_none()
                     && self.drag_glide.is_none() && self.w.settled(self.panel_width()) && self.h.settled(self.expanded_height()) {
                     // 先扩背景交换链，收起时再按原节奏加入常驻项。
                     self.plugins.pinned_reserved_width(ui)
                 } else {
-                    widths.iter().map(|width| width + 12.0).sum()
+                    widths.clone().map(|width| width + 12.0).sum()
                 };
                 if pinned_width > 0.0 {
                     self.pinned_horizontal_width =
@@ -3578,9 +3578,9 @@ impl App {
                 }
                 // 任务栏里先压缩插件的可伸缩部分，仍放不下时再从末尾收起，不把组件挤没。
                 let limit = if self.taskbar_lane.is_some() {
-                    self.resident_limit().max(layout.width + widths.iter().map(|width| width.min(58.0) + 12.0).sum::<f32>())
+                    self.resident_limit().max(layout.width + widths.clone().map(|width| width.min(58.0) + 12.0).sum::<f32>())
                 } else { self.resident_limit() };
-                layout.append_pinned(&widths, limit);
+                layout.append_pinned(widths, limit);
             }
             self.pinned_displays = displays;
             self.visible_plugin_pins.clear();
