@@ -1,5 +1,5 @@
 //! 和风天气：凭据保存在系统凭据库，所有出站请求先持久化计数。
-use crate::weather::{Day,Hour,Position,Snapshot,SunTimes};
+use crate::weather::{place_name,Day,Hour,Position,Snapshot,SunTimes};
 use serde::{Deserialize,Serialize};
 use serde_json::Value;
 use std::{path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver}}};
@@ -106,7 +106,7 @@ impl Client {
     pub fn search(&self,query:&str,adm:&str)->Result<Search,Error> {
         let v=self.request("/geo/v2/city/lookup",&[("location",query),("adm",adm),("number","20"),("lang",crate::tr!("zh","en")),("range","cn")])?;
         let locations=v["location"].as_array().into_iter().flatten().filter_map(|v|{
-            let location=Location{position:Position{label:v["name"].as_str()?.into(),lat:v["lat"].as_str()?.parse().ok()?,lon:v["lon"].as_str()?.parse().ok()?,region:["adm1","adm2"].iter().filter_map(|k|v[*k].as_str()).collect::<Vec<_>>().join(" · ")},timezone:v["tz"].as_str()?.into()};
+            let location=Location{position:Position{label:place_name(v["name"].as_str()?),lat:v["lat"].as_str()?.parse().ok()?,lon:v["lon"].as_str()?.parse().ok()?,region:["adm1","adm2"].iter().filter_map(|k|v[*k].as_str()).map(place_name).collect::<Vec<_>>().join(" · ")},timezone:v["tz"].as_str()?.into()};
             location.valid().then_some(location)
         }).collect();
         let credits=["sources","license"].iter().flat_map(|k|v["refer"][*k].as_array().into_iter().flatten()).filter_map(Value::as_str).map(str::to_string).collect();

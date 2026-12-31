@@ -326,6 +326,23 @@ fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Opti
     Err(last_error)
 }
 
+// 地名服务的中文结果可能混用简繁。只转换新请求返回的地名，保留用户已保存的城市。
+pub(crate) fn place_name(value: &str) -> String {
+    #[cfg(windows)]
+    if !crate::locale::is_english() && !value.is_ascii() {
+        use windows_sys::Win32::Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE};
+        let input: Vec<_> = value.encode_utf16().collect();
+        let mut output = vec![0; input.len()];
+        let n = unsafe {
+            LCMapStringEx(windows_sys::core::w!("zh-CN"), LCMAP_SIMPLIFIED_CHINESE,
+                input.as_ptr(), input.len() as i32, output.as_mut_ptr(), output.len() as i32,
+                std::ptr::null(), std::ptr::null(), 0)
+        };
+        if n > 0 { return String::from_utf16_lossy(&output[..n as usize]); }
+    }
+    value.to_string()
+}
+
 fn parse_location(value: &Value, backup: bool) -> Result<Position,String> {
     if !backup && !value["success"].as_bool().unwrap_or(false) { return Err("自动定位失败，请在设置里填写城市".into()); }
     let lat = value["latitude"].as_f64().ok_or("定位结果缺少坐标")?;
@@ -334,8 +351,8 @@ fn parse_location(value: &Value, backup: bool) -> Result<Position,String> {
     let name=|key:&str|value[key].as_str().map(str::trim).filter(|s|!s.is_empty() && *s!="-");
     let label = fields.iter().find_map(|key|name(key));
     if backup && label.is_none() {return Err("定位结果缺少地区".into());}
-    let label=label.unwrap_or(crate::tr!("当地","Local area")).to_string();
-    let region=name(fields[1]).unwrap_or_default().to_string();
+    let label=place_name(label.unwrap_or(crate::tr!("当地","Local area")));
+    let region=place_name(name(fields[1]).unwrap_or_default());
     let position=Position { lat, lon, label, region };
     if !position.valid() {return Err("定位结果坐标无效".into());}
     Ok(position)
@@ -398,10 +415,10 @@ fn skip_feature(code: &str) -> bool {
 fn city_candidates(value: &Value) -> Vec<(Position, u64)> {
     value["results"].as_array().into_iter().flatten().filter_map(|item|{
         if skip_feature(item["feature_code"].as_str().unwrap_or_default()) {return None;}
-        let label=item["name"].as_str()?.trim().to_string();
+        let label=place_name(item["name"].as_str()?.trim());
         let mut areas=Vec::new();
         for key in ["admin2","admin1","country"] {
-            if let Some(area)=item[key].as_str().filter(|s|!s.is_empty() && *s!=label) {
+            if let Some(area)=item[key].as_str().map(place_name).filter(|s|!s.is_empty() && *s!=label) {
                 if !areas.contains(&area) {areas.push(area);}
             }
         }
@@ -876,6 +893,19 @@ mod tests {
         assert_eq!(day.display_label(),"Tomorrow");
         crate::locale::set(crate::locale::Language::Chinese);
         assert_eq!(day.display_label(),"明天");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn weather_new_locations_use_simplified_names_only_in_chinese() {
+        let data=serde_json::json!({"results":[{"name":"倫敦","admin1":"英格蘭","latitude":51.51,"longitude":-0.13}]});
+        crate::locale::set(crate::locale::Language::Chinese);
+        let p=city_candidates(&data).remove(0).0;
+        assert_eq!((&*p.label,&*p.region),("伦敦","英格兰"));
+        let auto=parse_location(&serde_json::json!({"city":"重慶","latitude":29.5,"longitude":106.5,"success":true}),false).unwrap();
+        assert_eq!(auto.label,"重庆");
+        crate::locale::set(crate::locale::Language::English);
+        assert_eq!(city_candidates(&data)[0].0.label,"倫敦");
     }
 
     #[test]

@@ -585,8 +585,9 @@ fn paint_forecast(c: &Card, snapshot: &weather::Snapshot, t: f32, lift: f32, pre
     let entry = c.scaled(tx[1] + tw / 2.0, 94.0, 1.0 - 0.05 * press);
     entry.fill(tx[1], 77.0, tw, 34.0, 9.0, paint::alpha(SUN, 0.13 + 0.07 * lift));
     sunrise_glyph(&entry, tx[1] + 14.0, 77.0 + 16.0, lift, SUN);
-    entry.text(tx[1] + 27.0, 77.0 + 14.5, &crate::tr!("日出 {}", "Sunrise {}"; snapshot.sunrise.as_deref().unwrap_or("--:--")), 9.5, W::Regular, theme::GRAY, H::Left);
-    entry.text(tx[1] + 27.0, 77.0 + 28.0, &crate::tr!("日落 {}", "Sunset {}"; snapshot.sunset.as_deref().unwrap_or("--:--")), 9.5, W::Semibold, theme::WHITE, H::Left);
+    let (indent, size) = if crate::locale::is_english() { (23.0, 8.0) } else { (27.0, 9.5) };
+    entry.text(tx[1] + indent, 77.0 + 14.5, &crate::tr!("日出 {}", "Sunrise {}"; snapshot.sunrise.as_deref().unwrap_or("--:--")), size, W::Regular, theme::GRAY, H::Left);
+    entry.text(tx[1] + indent, 77.0 + 28.0, &crate::tr!("日落 {}", "Sunset {}"; snapshot.sunset.as_deref().unwrap_or("--:--")), size, W::Semibold, theme::WHITE, H::Left);
     let nudge = (t * 3.0).sin() * 1.2;
     entry.path(&[(tx[1] + tw - 9.0 + nudge, 90.0), (tx[1] + tw - 6.0 + nudge, 94.0), (tx[1] + tw - 9.0 + nudge, 98.0)], 1.3, paint::alpha(SUN, 0.9));
 

@@ -576,6 +576,21 @@ fn weather_week_shows_all_seven_days(){
 }
 
 #[test]
+fn weather_english_sun_times_leave_room_for_the_arrow(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
+    h.app.settings.language=crate::locale::Language::English;
+    crate::locale::set(h.app.settings.language);
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"London".into(),sunrise:Some("06:52".into()),sunset:Some("17:21".into()),..Default::default()});
+    h.app.show_page(8);h.hover(H::local(250.0,65.0),1.0);
+    for label in ["Sunrise 06:52","Sunset 17:21"] {
+        let bounds=h.shapes.iter().find_map(|s|match &s.shape {
+            egui::Shape::Text(t) if t.galley.text()==label=>Some(t.visual_bounding_rect()),_=>None
+        }).expect(label);
+        assert!(bounds.right()<H::local(373.0,0.0).x,"日照入口箭头被文字遮挡：{label} {bounds:?}");
+    }
+}
+
+#[test]
 fn weather_week_keeps_each_forecast_date_visible(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.weather.snapshot=Some(crate::weather::parse("杭州",&serde_json::json!({"current":{"temperature_2m":19},
