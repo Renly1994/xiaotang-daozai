@@ -162,6 +162,9 @@ pub struct Snapshot {
     /// 来自自动定位；多城市缓存据此区分「自动定位」与同名的指定城市。
     #[serde(default)]
     pub auto: bool,
+    /// Locale of the automatic place name. Older snapshots have no reliable locale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_english: Option<bool>,
     pub temp: f32,
     pub feels: Option<f32>,
     pub humidity: Option<u32>,
@@ -559,6 +562,7 @@ pub fn parse(place: &str, value: &Value) -> Result<Snapshot, String> {
         place: place.to_string(),
         position: None,
         auto: false,
+        auto_english: None,
         temp,
         feels: current["apparent_temperature"].as_f64().map(|n| n as f32),
         humidity: current["relative_humidity_2m"].as_u64().map(|n| n as u32),
@@ -820,6 +824,7 @@ impl State {
                 match result {
                     Ok(mut snapshot) => {
                         snapshot.auto=city.trim().is_empty();
+                        snapshot.auto_english=snapshot.auto.then_some(self.location_english);
                         // 同一城市只留最新一份，新数据放最前；超出上限时丢掉最旧的。
                         let key=snapshot.clone();
                         self.cached.retain(|s|!(s.auto==key.auto && (key.auto || s.position==key.position)));
@@ -853,7 +858,9 @@ impl State {
 }
 
 fn cache_matches(snapshot: &Snapshot, city: &str, position: Option<&Position>) -> bool {
-    if city.trim().is_empty() {return snapshot.auto;}
+    if city.trim().is_empty() {
+        return snapshot.auto && snapshot.auto_english == Some(crate::locale::is_english());
+    }
     !snapshot.auto && position.is_some_and(|p|p.valid() && p.label==city.trim() && snapshot.position.as_ref()==Some(p))
 }
 
@@ -880,6 +887,32 @@ mod tests {
             assert!(city.query_pairs().any(|(key,value)|key=="language" && value==city_lang));
             assert!(city.query_pairs().any(|(key,value)|key=="name" && value=="London"));
         }
+    }
+
+    #[test]
+    fn weather_auto_snapshot_keeps_its_language_across_manual_refresh_and_restart() {
+        use crate::locale::{set, Language};
+        set(Language::Chinese);
+        let (tx, rx) = mpsc::channel();
+        let mut state = State { last_city: Some(String::new()), rx: Some((rx, true)), ..Default::default() };
+        tx.send(Ok(Snapshot { place: "伦敦".into(), at: 1000, ..Default::default() })).unwrap();
+        assert!(state.poll("", true));
+        let bytes = serde_json::to_vec(&state.cached).unwrap();
+        state.cached = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(state.cached_for("", None).unwrap().place, "伦敦");
+
+        set(Language::English);
+        let paris = Position { label: "Paris".into(), lat: 48.85, lon: 2.35, region: "France".into() };
+        state.cached.push(Snapshot { position: Some(paris.clone()), at: 1010, ..Default::default() });
+        state.switch("Paris", Some(paris.clone()), 1020);
+        state.cached_location("Paris", 1020, None, true);
+        assert_eq!(state.snapshot.as_ref().unwrap().position.as_ref(), Some(&paris));
+        state.switch("", None, 1040);
+        assert!(state.snapshot.is_none());
+        assert!(state.should_refresh("", 200.0, 1040, true));
+        assert!(!cache_matches(&Snapshot { auto: true, ..Default::default() }, "", None));
+        set(Language::Chinese);
+        assert!(state.cached_for("", None).is_some());
     }
 
     #[test]
