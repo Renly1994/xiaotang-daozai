@@ -73,7 +73,7 @@ A 定好了数据结构。本任务让画布动起来、能点：
 - 绘制复用 `src/pet.rs` 和 `src/pet_expressions.rs`：同样的造型、表情图集和配色，并跟随用户安装的表情包。
 - `mood` 可选值：
   - `expressions`：每 6 到 10 秒随机换一个现有表情，共 12 种，即 wink、smug、blush、delighted、side-glance、praised、heart、giggle、shy-peek、scan、peek、search；
-  - `sleeping`：睡觉；
+  - `sleeping`：睡觉。开启系统动画且画布可见时会轻柔呼吸。没有其他动作时，呼吸每 100 毫秒请求一次重绘。
   - `happy`：开心；
   - `praised`：被夸；
   - 具体某个表情名。

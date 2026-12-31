@@ -307,7 +307,7 @@ fn plugin_canvas_static_frame_and_revision_safe_hit() {
 }
 
 #[test]
-fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_stays_idle() {
+fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_breathes_when_visible() {
     let ctx = egui::Context::default();
     theme::load_fonts(&ctx);
     let image = image::RgbaImage::from_pixel(144, 1440, image::Rgba([12, 228, 97, 255]));
@@ -316,66 +316,96 @@ fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_stays_idle() {
     let mut sheets = std::array::from_fn(|_| None);
     sheets[crate::pet_expressions::Expression::Praised as usize] = Some(bytes.into_inner());
     let sheets = Arc::new(sheets);
-    for (mood, animated) in [("praised", true), ("sleeping", false)] {
+    let animations_enabled = crate::bar_layout::animations_enabled();
+    let mut time = 0.0;
+    for (mood, motion, animation_interval) in [
+        ("praised", "run", crate::display_layout::DEFAULT_INTERACTION_INTERVAL),
+        ("sleeping", "none", std::time::Duration::from_millis(100)),
+    ] {
         let canvas = Arc::new(
             Canvas::parse(json!({"height":80,"nodes":[
-                {"pet":{"id":"runner","at":[45,40],"size":28,"mood":mood,"motion":"none"}}
+                {"pet":{"id":"runner","at":[45,40],"size":28,"mood":mood,"motion":motion}}
             ]}))
             .unwrap(),
         );
         let panel = Rect::from_min_size(Pos2::ZERO, vec2(180.0, 80.0));
         let mut result = LiveResult::default();
-        let out = ctx.run(
-            RawInput {
-                screen_rect: Some(panel),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        let c = Card::new(ui, Pos2::ZERO, panel);
-                        result = draw_live_with_pet(
-                            &c,
-                            "pet-sheet",
-                            &canvas,
-                            panel,
-                            CanvasTheme {
-                                palette: None,
-                                background: Color32::BLACK,
-                                accent: None,
-                            },
-                            LiveOptions {
-                                interaction_interval: crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
-                                now: DateTime::from_timestamp(START, 0).unwrap(),
-                                revision: 1,
-                                allow_action: false,
-                                interactive: false,
-                                pinned_elapsed: None,
-                            },
-                            Some(Arc::clone(&sheets)),
-                            |_, _, _| None,
-                        );
-                    });
-            },
-        );
-        if animated {
-            assert!(out
-                .textures_delta
-                .set
-                .iter()
-                .any(|(_, delta)| match &delta.image {
-                    egui::ImageData::Color(image) =>
-                        image.size == [144, 1440]
-                            && image.pixels.first() == Some(&Color32::from_rgb(12, 228, 97)),
-                    _ => false,
-                }));
-        } else {
-            assert!(out
-                .shapes
-                .iter()
-                .any(|entry| matches!(entry.shape, egui::Shape::Path(_))));
-            assert_eq!(result.repaint_after, None);
+        let mut first_sleep_paths = None;
+        let mut last_sleep_paths = None;
+        for frame in 0..=15 {
+            let now = time;
+            time += animation_interval.as_secs_f64();
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(panel),
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let c = Card::new(ui, Pos2::ZERO, panel);
+                            result = draw_live_with_pet(
+                                &c,
+                                "pet-sheet",
+                                &canvas,
+                                panel,
+                                CanvasTheme {
+                                    palette: None,
+                                    background: Color32::BLACK,
+                                    accent: None,
+                                },
+                                LiveOptions {
+                                    interaction_interval: animation_interval,
+                                    now: DateTime::from_timestamp(START, 0).unwrap(),
+                                    revision: 1,
+                                    allow_action: false,
+                                    interactive: false,
+                                    pinned_elapsed: None,
+                                },
+                                Some(Arc::clone(&sheets)),
+                                |_, _, _| None,
+                            );
+                        });
+                },
+            );
+            let expected = animations_enabled.then_some(animation_interval);
+            assert_eq!(result.repaint_after, expected);
+            if mood == "praised" && frame == 0 {
+                assert!(out
+                    .textures_delta
+                    .set
+                    .iter()
+                    .any(|(_, delta)| match &delta.image {
+                        egui::ImageData::Color(image) =>
+                            image.size == [144, 1440]
+                                && image.pixels.first() == Some(&Color32::from_rgb(12, 228, 97)),
+                        _ => false,
+                    }));
+            }
+            if mood == "sleeping" {
+                let paths = out
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Path(path) => Some(path.points.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                match frame {
+                    0 => first_sleep_paths = Some(paths),
+                    15 => last_sleep_paths = Some(paths),
+                    _ => {}
+                }
+            }
+        }
+        if mood == "sleeping" && animations_enabled {
+            assert_ne!(
+                first_sleep_paths.unwrap(),
+                last_sleep_paths.unwrap(),
+                "可见的睡眠姿态应有呼吸起伏"
+            );
         }
     }
 }
