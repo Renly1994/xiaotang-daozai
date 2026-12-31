@@ -68,7 +68,7 @@ fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
         CompXKeyboard | VgnV98Pro | MchoseK87V3 => Some(DeviceKind::Keyboard),
         Haute4ds | BeitongKp40e => Some(DeviceKind::Gamepad),
         InphicIn10 | InphicOm6239 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax
-        | AlienwareAw610m | RapooVt9MaxV2 | AulaSc580 | AulaL9 | MachenikeM721 => {
+        | AlienwareAw610m | RapooVt9MaxV2 | AulaSc580 | AulaL9 | MachenikeM721 | AresonFa7c => {
             Some(DeviceKind::Mouse)
         }
         HyperXCloudIiCore | HyperXCloudIiiS | HyperXCloudAlpha2 | SteelSeriesNova7 | SteelSeriesNovaElite | IkfV11 | ZhuAudioZg4 => {
@@ -86,6 +86,13 @@ fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
 fn lightspeed_c53f(name: &str, usages: &[(Option<u8>, u16, u16)]) -> bool {
     !name.contains("HW098SC-2") && usages.contains(&(Some(1), 0xffbc, 0x88))
         && [1, 2, 4].iter().all(|&u| usages.contains(&(Some(2), 0xff00, u)))
+}
+
+pub(super) fn fa7c_supported(product: &str, usages: &[(Option<u8>, u16, u16)], enhanced: bool) -> bool {
+    // FA7C 多型号共用。未标出型号的设备优先保留已启用的增强组件。
+    (super::receivers::aj199_product(product) || (!enhanced && product == "2.4g wireless receiver"))
+        && [(0xff01, 0), (0xff02, 2), (0xff03, 0), (0xff04, 2)].iter()
+            .all(|&(page, usage)| usages.contains(&(Some(1), page, usage)))
 }
 
 fn sc580_interface(usages: &[(Option<u8>, u16, u16)]) -> bool {
@@ -209,6 +216,11 @@ impl Poller {
                 Some(BatteryProtocol::RapooVt9MaxV2)
             } else if hardware == "VID_38A6&PID_28FD" {
                 Some(BatteryProtocol::AulaL9)
+            } else if hardware == "VID_25A7&PID_FA7C" {
+                let product = device.id.strip_prefix("usb:").and_then(super::receivers::usb_product_name);
+                product.filter(|p| fa7c_supported(&p.trim().to_ascii_lowercase(),
+                    &super::usb_hid::interface_usages(&device.id), enhancement_available))
+                    .map(|_| BatteryProtocol::AresonFa7c)
             } else if hardware == "VID_1A2C&PID_8FFF" {
                 (device.name == super::receivers::M721_RECEIVER).then_some(BatteryProtocol::MachenikeM721)
             } else if hardware == "VID_38B1&PID_3419" {
@@ -448,6 +460,24 @@ mod tests {
         }
         for device in &devices[6..] {
             assert_eq!(poller.protocol(&device.id), None, "{}", device.id);
+        }
+    }
+
+    #[test]
+    fn fa7c_requires_a_known_product_and_all_four_vendor_collections() {
+        let signature = [(Some(1), 0xff01, 0), (Some(1), 0xff02, 2),
+                         (Some(1), 0xff03, 0), (Some(1), 0xff04, 2)];
+        assert!(fa7c_supported("ajazz aj199", &signature, true));
+        assert!(fa7c_supported("aj199", &signature, false));
+        assert!(fa7c_supported("2.4g wireless receiver", &signature, false));
+        assert!(!fa7c_supported("2.4g wireless receiver", &signature, true));
+        assert!(!fa7c_supported("vgn f1", &signature, false));
+        assert!(!fa7c_supported("aj199 pro", &signature, false));
+        assert!(!fa7c_supported("", &signature, false));
+        for i in 0..4 {
+            let mut wrong = signature;
+            wrong[i].0 = Some(0);
+            assert!(!fa7c_supported("aj199", &wrong, false));
         }
     }
 

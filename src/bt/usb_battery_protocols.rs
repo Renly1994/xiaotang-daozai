@@ -68,7 +68,7 @@ fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option
         BatteryProtocol::VgnV98Pro => read_v98_pro(instance),
         BatteryProtocol::BeitongKp40e => read_kp40e(instance),
         BatteryProtocol::RapooVt9MaxV2 | BatteryProtocol::AulaSc580 | BatteryProtocol::AulaL9
-        | BatteryProtocol::MachenikeM721 | BatteryProtocol::IkfV11
+        | BatteryProtocol::MachenikeM721 | BatteryProtocol::AresonFa7c | BatteryProtocol::IkfV11
         | BatteryProtocol::ZhuAudioZg4 | BatteryProtocol::MchoseK87V3 => receiver_status::read(instance, protocol),
         BatteryProtocol::InphicIn10 => inphic::read_in10(instance),
         BatteryProtocol::RogOmni | BatteryProtocol::InphicOm6239 | BatteryProtocol::LogitechHidpp20 => None,

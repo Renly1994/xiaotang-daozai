@@ -19,6 +19,7 @@ pub(super) enum BatteryProtocol {
     AulaSc580,
     AulaL9,
     MachenikeM721,
+    AresonFa7c,
     IkfV11,
     ZhuAudioZg4,
     MchoseK87V3,

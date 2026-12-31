@@ -98,6 +98,7 @@
   { "vid": "2717", "pid": "87B1", "name": "小米无线鼠标 3 彩色舒适版接收器" },
   { "vid": "2717", "pid": "5094", "name": "小米无线鼠标舒适版接收器" },
   { "vid": "17EF", "pid": "60F2", "name": "ThinkPad 2.4G 鼠标接收器" },
+  { "vid": "25A7", "pid": "FA7C", "name": "25A7:FA7C 共用 2.4G 鼠标接收器" },
   { "vid": "25A7", "pid": "FA70", "name": "25A7:FA70 2.4G 键盘接收器" },
   { "vid": "0951", "pid": "16C4", "name": "HyperX Cloud Flight 无线接收器" },
   { "vid": "03F0", "pid": "098D", "name": "HyperX Cloud Alpha Wireless 接收器" },

@@ -34,6 +34,10 @@ pub(super) const M721_RECEIVER: &str = "机械师 M721 2.4G 鼠标接收器";
 pub(super) const V98_PRO_RECEIVER: &str = "VGN V98 Pro 2.4G 接收器";
 pub(super) const V98_PRO_PRODUCT: &str = "VGN V98 PRO 2.4G Dongle";
 
+pub(super) fn aj199_product(product: &str) -> bool {
+    matches!(product, "ajazz aj199" | "aj199")
+}
+
 pub(super) fn m721_product(product: &str) -> bool {
     matches!(product.trim_end_matches(" 2.4g"), "machenike m721" | "机械师m721" | "机械师 m721" | "m721")
 }
@@ -130,6 +134,8 @@ fn receiver_snapshot_with_metadata(
                 let product = product.trim();
                 if product.eq_ignore_ascii_case("GS3104T-PRO 2.4G") {
                     GANSS_GS3104T_PRO_RECEIVER
+                } else if product.eq_ignore_ascii_case("GS3108T-PRO 2.4G") {
+                    "GANSS GS3108T Pro 2.4G 接收器"
                 } else if product.eq_ignore_ascii_case("ES101T 2.4G") {
                     GANSS_ES101T_RECEIVER
                 } else if product.eq_ignore_ascii_case("2.4G Dongle") {
@@ -150,6 +156,7 @@ fn receiver_snapshot_with_metadata(
                         .to_ascii_lowercase()
                 };
                 match hardware {
+                    "VID_25A7&PID_FA7C" if aj199_product(&read_product()) => "黑爵 AJAZZ AJ199 2.4G 鼠标接收器",
                     "VID_1A2C&PID_8FFF" => match read_product().trim_end_matches(" 2.4g") {
                         product if m721_product(product) => M721_RECEIVER,
                         "ajazz ak820 max plus" | "ak820 max plus" => "黑爵 AK820 MAX PLUS 2.4G 键盘接收器",
@@ -803,6 +810,22 @@ mod tests {
         product_name: impl Fn(&str) -> Option<String>,
     ) -> Vec<Device> {
         receiver_snapshot_with_metadata(pack, instances, product_name, |_| None)
+    }
+
+    #[test]
+    fn shared_fa7c_and_sonix_receivers_only_name_confirmed_products() {
+        let snapshot = |id, name: &str| receiver_snapshot_with_product(None, [id], |_| Some(name.into()));
+        let radio = r"USB\VID_25A7&PID_FA7C\RADIO";
+        assert_eq!(snapshot(radio, "AJAZZ AJ199")[0].name, "黑爵 AJAZZ AJ199 2.4G 鼠标接收器");
+        for name in ["VGN F1", "AJ199 Pro", "2.4G Wireless Receiver"] {
+            assert_eq!(snapshot(radio, name)[0].name, "25A7:FA7C 共用 2.4G 鼠标接收器");
+        }
+        assert!(snapshot(r"USB\VID_25A7&PID_FA7B\CABLE", "AJAZZ AJ199").is_empty());
+        let sonix = r"USB\VID_05AC&PID_024F\KEYBOARD";
+        assert_eq!(snapshot(sonix, " GS3108T-PRO 2.4G ")[0].name, "GANSS GS3108T Pro 2.4G 接收器");
+        for other in ["GS3108T-PRO", "Apple Keyboard", "GS3108T-PRO 2.4G USB"] {
+            assert!(snapshot(sonix, other).is_empty());
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub(super) fn read(instance: &str, protocol: BatteryProtocol) -> Option<Level> {
     let hardware = usb.strip_prefix("USB\\")?.split_once('\\')?.0;
     let product = || super::super::receivers::usb_product_name(usb).map(|s| s.trim().to_ascii_lowercase());
     let (mi, page, usage, len, input, output) = match (hardware, protocol) {
+        ("VID_25A7&PID_FA7C", AresonFa7c) => return read_fa7c(instance, &product()?),
         ("VID_24AE&PID_1473", RapooVt9MaxV2) => (1, 0xff00, 2, 19, 7, None),
         ("VID_089D&PID_062F", AulaSc580) => (2, 0xff02, 0, 33, 0, Some(0)),
         ("VID_38A6&PID_28FD", AulaL9) if product()? == "aula receiver" =>
@@ -79,6 +80,40 @@ fn receive<T>(handle: &mut Handle, deadline: Instant, parse: impl Fn(&[u8]) -> O
         if let Some(result) = parse(&handle.read(deadline)?) { return Some(result); }
     }
     None
+}
+
+// AJ199 的查询与回包位于不同集合。只读 GetPower，不使用共用 ID 推断厂牌。
+// https://github.com/Renly1994/xiaotang-daozai-plugins/issues/533
+// https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/blob/main/docs/areson.md
+fn read_fa7c(instance: &str, product: &str) -> Option<Level> {
+    let controls = usb_hid::collections(instance);
+    let usages: Vec<_> = controls.iter().map(|c| (c.interface, c.usage_page, c.usage)).collect();
+    if !super::super::usb_battery::fa7c_supported(product, &usages, false) { return None; }
+    let find = |page| {
+        let mut matching = controls.iter().filter(|c| c.usage_page == page);
+        let first = matching.next()?;
+        matching.next().is_none().then_some(first)
+    };
+    let input = find(0xff01)?;
+    let feature = find(0xff02)?;
+    if input.input_len != 17 || feature.feature_len != 17
+        || !input.supports_report(9, false) || !feature.supports_feature(8)
+        || find(0xff03)?.input_len != 8 || find(0xff04)?.feature_len != 8 { return None; }
+    let mut reply = input.open_read_only()?;
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    let mut request = [0; 17];
+    request[0] = 8;
+    request[1] = 4;
+    request[16] = 0x49;
+    if !feature.open()?.set_feature(&request, deadline) { return None; }
+    receive(&mut reply, deadline, fa7c)
+}
+
+fn fa7c(r: &[u8]) -> Option<Level> {
+    // FA7C 直接返回百分比，不能套用 FA07 的十档换算。
+    if r.len() != 17 || r[..6] != [9, 4, 0, 0, 0, 2] || !(1..=100).contains(&r[6])
+        || r[7] > 1 || r.iter().copied().fold(0u8, u8::wrapping_add) != 0x55 { return None; }
+    Some((r[6], Some(r[7] == 1)))
 }
 
 // https://github.com/evren-oct/vigil-watt/blob/main/docs/hardware/brands/aula.md
@@ -152,6 +187,27 @@ fn k87(r: &[u8]) -> Option<Level> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fa7c_requires_the_matching_power_frame_and_uses_direct_percent() {
+        fn seal(mut frame: [u8; 17]) -> [u8; 17] {
+            frame[16] = frame[..16].iter().fold(0x55u8, |left, &v| left.wrapping_sub(v));
+            frame
+        }
+        let mut frame = [0; 17];
+        frame[..8].copy_from_slice(&[9, 4, 0, 0, 0, 2, 8, 0]);
+        assert_eq!(fa7c(&seal(frame)), Some((8, Some(false))));
+        frame[6] = 100;
+        frame[7] = 1;
+        assert_eq!(fa7c(&seal(frame)), Some((100, Some(true))));
+        assert_eq!(fa7c(&frame[..16]), None);
+        assert_eq!(fa7c(&frame), None);
+        for (field, value) in [(0, 8), (1, 3), (2, 1), (3, 1), (4, 1), (5, 1), (6, 0), (6, 101), (7, 2)] {
+            let mut wrong = frame;
+            wrong[field] = value;
+            assert_eq!(fa7c(&seal(wrong)), None, "{field}={value}");
+        }
+    }
 
     #[test]
     fn l9_checks_online_status_before_taking_the_battery_frame() {
