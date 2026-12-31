@@ -3234,6 +3234,36 @@ fn web_video_does_not_override_the_minimal_island(){
 }
 
 #[test]
+fn classic_strip_contrast_only_tints_the_collapsed_line(){
+    use crate::model::{Settings, Skin};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.minimal=true;
+    h.app.settings.skin=Skin::Classic;
+    let tinted=|h:&H| h.shapes.iter().any(|shape|match &shape.shape {
+        egui::Shape::Mesh(mesh)=>mesh.vertices.iter().any(|v|v.color==egui::Color32::from_gray(85)),
+        egui::Shape::Rect(rect)=>rect.fill==egui::Color32::from_gray(85),
+        _=>false
+    });
+    for _ in 0..90 {h.frame(vec![]);}
+    let hit=h.hit;
+    assert!(!tinted(&h));
+    std::fs::write(crate::model::config_dir().join("settings.txt"),"minimal=1\nbright_strip=1\n").unwrap();
+    Settings::load().save();
+    h.app.settings=Settings::load();
+    h.frame(vec![]);
+    assert!(tinted(&h));
+    assert_eq!(h.hit,hit);
+    h.app.show_page(crate::app::MUSIC_PAGE);
+    h.frame(vec![]);
+    assert!(!tinted(&h));
+    h.app.settings.skin=Skin::Cream;
+    h.app.open=false;
+    for _ in 0..90 {h.frame(vec![]);}
+    assert!(!tinted(&h));
+}
+
+#[test]
 fn minimal_mode_stays_a_line_with_music_and_after_media_changes(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
@@ -5324,6 +5354,28 @@ fn resident_quota_moves_left_and_releases_battery_space(){
     h.app.settings.show_battery=true;h.power=(None,false);for _ in 0..90 {h.frame(vec![]);}
     assert!((h.quota_centers()[0]-after).abs()<0.2,"无电池设备应采用相同补位布局");
     h.click(Pos2::new(after,15.0));assert_eq!(h.app.page(),6,"补位后仍可点击额度圆环");
+}
+
+#[test]
+fn clock_weekday_uses_the_host_date_on_each_dock() {
+    use crate::locale::{self,Language};
+    use crate::model::{Dock,Settings};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.frame(vec![]);
+    std::fs::write(crate::model::config_dir().join("settings.txt"),"resident_date=weekday\n").unwrap();
+    Settings::load().save();
+    h.app.settings=Settings::load();
+    for (language,weekday) in [(Language::Chinese,"周三"),(Language::English,"Wed")] {
+        h.app.settings.language=language;
+        locale::set(language);
+        for dock in [Dock::Top,Dock::Left,Dock::Right,Dock::Bottom] {
+            h.app.settings.dock=dock;
+            for _ in 0..60 {h.frame(vec![]);}
+            assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)
+                if t.galley.text()==weekday && s.clip_rect.contains_rect(t.visual_bounding_rect()))),"{dock:?} {weekday}");
+        }
+    }
 }
 
 #[test]
@@ -9382,6 +9434,15 @@ fn bottom_page_shortcuts_share_a_row_with_dots_on_every_dock() {
         assert_eq!(h.app.page(),TODO_PAGE,"隐藏箭头后仍应能用滚轮翻页");
         h.app.show_page(FOCUS_PAGE);
 
+        std::fs::write(&settings_path,format!("{settings}\nhide_page_dots=1\n")).unwrap();
+        h.app.settings=crate::model::Settings::load();
+        settle(&mut h);
+        check_arrows(&h,true);
+        assert!(pages.iter().all(|&p|control(&h,"dot",p).is_none()));
+        let icons=pages.map(|p|control(&h,"page-shortcut",p).unwrap());
+        assert!(((icons[0].left()+icons[2].right())-(shortcuts[0].left()+dots[2].right())).abs()<3.);
+        click(&mut h,icons[1].center());
+        assert_eq!(h.app.page(),MUSIC_PAGE);
         h.app.settings.show_page_shortcuts=false;
         settle(&mut h);
         assert_eq!(h.app.expanded_height(),PH);
@@ -10675,7 +10736,8 @@ fn page_management_page_shortcuts_use_plugin_controls() {
     for _ in 0..12 {draw_page_management(&mut h,vec![]);}
     let shortcut_title=find_title(&h,"快捷切换图标").expect("页面管理应显示已启用插件的图标设置");
     let arrows_title=find_title(&h,arrow_label).expect("页面管理应显示已启用插件的箭头设置");
-    for title in [shortcut_title,arrows_title] {
+    let dots_title=find_title(&h,"隐藏页码点").expect("快捷切换插件应提供页码点开关");
+    for title in [shortcut_title,arrows_title,dots_title] {
         assert!(h.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
             if text.galley.text()=="插件" && text.visual_bounding_rect().left()>=title.right()
                 && (text.visual_bounding_rect().center().y-title.center().y).abs()<8.0)),
@@ -10702,6 +10764,12 @@ fn page_management_page_shortcuts_use_plugin_controls() {
     let settings=std::fs::read_to_string(crate::model::config_dir().join("settings.txt")).unwrap();
     assert!(settings.lines().any(|line|line=="hide_page_arrows=1"),"切换开关后应保存隐藏箭头偏好");
 
+    let pos=switch_center(&h,dots_title,egui::Color32::from_gray(86)).expect("页码点默认显示");
+    click_switch(&mut h,pos);
+    for _ in 0..12 {draw_page_management(&mut h,vec![]);}
+    assert!(switch_center(&h,dots_title,purple).is_some());
+    let settings=std::fs::read_to_string(crate::model::config_dir().join("settings.txt")).unwrap();
+    assert!(settings.lines().any(|line|line=="hide_page_dots=1"));
     let pos=switch_center(&h,shortcut_title,purple).expect("快捷切换图标开启时应用紫色开关");
     click_switch(&mut h,pos);
     assert!(!h.app.settings.show_page_shortcuts);
@@ -15385,6 +15453,14 @@ fn performance_network_presents_upload_first() {
                 });
             });
             let (up,down)=if side {("602","401")} else {("602 B/s","401 B/s")};
+            if !side {
+                let bounds=|s:&str|out.shapes.iter().find_map(|item|match &item.shape {
+                    egui::Shape::Text(t) if t.galley.text()==s=>Some(t.visual_bounding_rect()),
+                    _=>None,
+                }).unwrap();
+                let gap=bounds(up).left()-bounds("↑").right();
+                assert!((1.0..=7.0).contains(&gap),"{style:?} 间距 {gap}");
+            }
             assert!(y(&out,"↑")<y(&out,"↓"),"{style:?} 的上传应在下载上方");
             assert!((y(&out,"↑")-y(&out,up)).abs()<1.,"上传箭头应配对发送读数");
             assert!((y(&out,"↓")-y(&out,down)).abs()<1.,"下载箭头应配对接收读数");

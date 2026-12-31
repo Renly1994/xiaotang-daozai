@@ -5096,9 +5096,15 @@ impl App {
             }
             return painter.add(egui::Shape::mesh(mesh));
         }
+        // 只在经典皮肤完全收回细线后提亮，展开、通知和插件配色仍用原底色。
+        let color = if self.settings.bright_strip && skin==model::Skin::Classic && self.skin_palette().is_none()
+            && self.effective_minimal() && !self.open && (rect.width().min(rect.height())-BAR_H_MIN).abs()<0.05
+            && self.w.settled(BAR_W_MIN) && self.h.settled(BAR_W_MIN) {
+            Color32::from_gray(85)
+        } else { self.glass_fill() };
         if self.pill() {
             let radius=radius.min(rect.height().min(rect.width())*0.5);
-            let fill = painter.rect_filled(rect,radius,self.glass_fill());
+            let fill = painter.rect_filled(rect,radius,color);
             if skin.is_glass() && rect.height()>=10.0 {
                 painter.rect_stroke(rect,radius,egui::Stroke::new(1.0_f32,self.glass_rim()),egui::StrokeKind::Inside);
             }
@@ -5106,7 +5112,7 @@ impl App {
         }
         let dock=self.dock();
         if dock!=model::Dock::Top {
-            let fill = shape::fill_docked(painter,rect,dock,flare,flare_h,radius,self.glass_fill(),feather);
+            let fill = shape::fill_docked(painter,rect,dock,flare,flare_h,radius,color,feather);
             if !skin.is_glass() {return fill;}
             if skin==model::Skin::GlassLight {
                 let sheen=Color32::from_white_alpha(15);
@@ -5120,7 +5126,7 @@ impl App {
             }
             return fill;
         }
-        let fill = shape::fill(painter,rect,flare,flare_h,radius,self.glass_fill(),feather);
+        let fill = shape::fill(painter,rect,flare,flare_h,radius,color,feather);
         if !skin.is_glass() {return fill;}
         // 玻璃厚度带来的上亮下暗：顶部白光在前 60% 高度（最多 64 点）内淡出；浅色玻璃更亮。
         if skin==model::Skin::GlassLight {
@@ -6277,9 +6283,10 @@ impl App {
             self.page_height.pos - 7.2
         };
         // 图标和页码点共用底部一行，按可见页面的数量整体居中。
-        let dots_width = pages.iter().copied().map(dot_width).sum::<f32>() * dot_scale
-            + gap * (pages.len() - 1) as f32;
-        let group_gap = if pages.len()>=12 {10.0}else{14.0};
+        let dots = if shortcuts && self.settings.hide_page_dots { &[][..] } else { pages };
+        let dots_width = dots.iter().copied().map(dot_width).sum::<f32>() * dot_scale
+            + gap * dots.len().saturating_sub(1) as f32;
+        let group_gap = if dots.is_empty() {0.0}else if pages.len()>=12 {10.0}else{14.0};
         // 页面全开时略微收窄图标间距，整行不碰到岛边。
         let shortcut_slot = ((self.page_width.pos - 24.0 - group_gap - dots_width) / pages.len() as f32).min(if pages.len()>=12 {25.0}else{26.0});
         let shortcut_width = if shortcuts { shortcut_slot * pages.len() as f32 + group_gap } else { 0.0 };
@@ -6337,10 +6344,12 @@ impl App {
                 if button.clicked() { clicked = Some(page); }
                 x += shortcut_slot;
             }
-            row.seg((x + group_gap / 2.0, dot_y - 6.0), (x + group_gap / 2.0, dot_y + 6.0), 1.0, Color32::from_gray(55));
-            x += group_gap;
+            if !dots.is_empty() {
+                row.seg((x + group_gap / 2.0, dot_y - 6.0), (x + group_gap / 2.0, dot_y + 6.0), 1.0, Color32::from_gray(55));
+                x += group_gap;
+            }
         }
-        for &i in pages {
+        for &i in dots {
             let w = dot_width(i).max(3.0) * dot_scale;
             let on = anim::remap(w, 4.0 * dot_scale, 16.0 * dot_scale);
             let col = paint::mix(Color32::from_rgb(92, 92, 96), theme::WHITE, on);

@@ -56,6 +56,11 @@ impl ResidentDay {
     pub(crate) fn new(mode: ResidentDate, date: NaiveDate) -> Option<Self> {
         match mode {
             ResidentDate::Off => None,
+            ResidentDate::Weekday => {
+                let day = crate::model::weekday_names()[date.weekday().num_days_from_monday() as usize];
+                let label = if crate::locale::is_english() { day.to_owned() } else { format!("周{day}") };
+                Some(Self::Gregorian { date: label.clone(), short: label })
+            }
             ResidentDate::LunarOnly => lunar_calendar::for_date(date).map(Self::LunarOnly),
             ResidentDate::Gregorian | ResidentDate::Lunar => {
                 let short = format!("{}/{}", date.month(), date.day());

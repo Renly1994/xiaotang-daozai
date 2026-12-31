@@ -51,7 +51,7 @@ impl App {
         if self.settings.show_clock {items.push(SideItem::Clock);}
         match self.settings.resident_date {
             ResidentDate::Off=>{},
-            ResidentDate::Gregorian=>items.push(SideItem::Date(20.0)),
+            ResidentDate::Weekday | ResidentDate::Gregorian=>items.push(SideItem::Date(20.0)),
             ResidentDate::LunarOnly | ResidentDate::Lunar=>items.push(SideItem::Date(44.0)),
         }
         if self.weather_pill().is_some() {items.push(SideItem::Weather);}

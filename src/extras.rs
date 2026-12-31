@@ -2299,7 +2299,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::TimeFormat, ("时间制式", "Time Format"), ("12小时|24小时|12小时制|24小时制|12/24小时制|时钟", "12-hour|24-hour|12/24-hour|Clock")),
             (Target::TimeOfDay, ("时段文字", "Time of Day"), NO_SEARCH_ALIAS),
             (Target::ClockSeconds, ("显示秒数", "Show Seconds"), NO_SEARCH_ALIAS),
-            (Target::ResidentDate, ("日期常驻", "Show Date"), ("农历", "Lunar calendar")),
+            (Target::ResidentDate, ("日期常驻", "Show Date"), ("农历|星期|星期几|周几", "Lunar calendar|Weekday|Day of week")),
             (Target::Autostart, ("开机启动", "Start with Windows"), ("开机自启|自启动|自启", "Auto start|Startup")),
             (Target::Fullscreen, ("全屏时隐藏", "Hide in Full Screen"), ("全屏隐藏", "Fullscreen|Hide in fullscreen")),
             (Target::FullscreenStrip, ("全屏时收成细线", "Full-Screen Strip"), ("全屏避让|全屏细条|全屏细线", "Minimal in fullscreen")),
@@ -2323,7 +2323,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
         3 => &[
             (Target::Hydration, ("喝水提醒", "Hydration Alerts"), ("饮水", "Drink Water")),
             (Target::WaterInterval, ("提醒间隔", "Interval"), ("喝水间隔|饮水间隔", "Hydration interval")),
-            (Target::WaterBanner, ("喝水提醒时长", "Hydration banner duration"), ("喝水弹窗|饮水提醒时长", "Water alert duration")),
+            (Target::WaterBanner, ("喝水提醒时长", "Alert length"), ("喝水弹窗|饮水提醒时长", "Water alert duration|Hydration banner duration")),
             (Target::ServingSize, ("每次记录", "Serving Size"), ("每次饮水量", "")),
             (Target::WaterGoal, ("每日目标", "Daily Goal"), ("饮水目标|喝水目标", "Hydration goal")),
             (Target::StandUp, ("久坐提醒", "Stand-up Alerts"), NO_SEARCH_ALIAS),
@@ -2375,6 +2375,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
         9 => &[
             (Target::AutomaticUpdates, ("自动更新", "Automatic updates"), ("自动升级", "Auto update")),
             (Target::CheckUpdates, ("检查更新", "Check for updates"), ("手动检查更新", "Manual update check")),
+            (Target::ProjectLinks, ("提交反馈", "Feedback"), ("GitHub|作者主页|问题反馈|项目主页", "GitHub|Issues|Author|Report issue")),
         ],
         12 => &[
             (Target::WeatherSource, ("天气来源", "Weather source"), ("天气源", "Weather provider")),
@@ -2386,6 +2387,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::IslandShape, ("形状", "Shape"), ("岛形", "Island shape")),
             (Target::IslandSize, ("大小", "Size"), ("岛仔大小", "Island size")),
             (Target::Minimal, ("极简刘海", "Minimal Mode"), ("极简模式", "")),
+            (Target::BrightStrip, ("提亮收起细线", "Brighter Strip"), ("极简细线|细线颜色|细条颜色", "Strip color|Strip contrast")),
             (Target::Mascot, ("岛仔吉祥物", "Daozai Mascot"), NO_SEARCH_ALIAS),
         ],
         SETTINGS_TAB_POSITION => &[
@@ -3678,7 +3680,7 @@ impl App {
                         settings_label(ui,crate::tr!("功能页面", "Feature Pages"));
                         settings_card(ui,|ui|{
                             #[cfg(feature = "sdk-js")]
-                            if self.plugins.page_shortcut_settings(ui,&mut self.settings.show_page_shortcuts,&mut self.settings.hide_page_arrows) {
+                            if self.plugins.page_shortcut_settings(ui,&mut self.settings.show_page_shortcuts,&mut self.settings.hide_page_arrows,&mut self.settings.hide_page_dots) {
                                 ui.separator();
                             }
                             let descriptions:[&str;crate::app::PAGE_NAMES.len()]=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels"),crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),crate::tr!("日程、待办、文件和剪贴板放在一页", "Schedule, tasks, files and clipboard in one page")];
@@ -3915,16 +3917,17 @@ impl App {
                                 use crate::model::ResidentDate;
                                 let modes=[
                                     (ResidentDate::Off,crate::tr!("关闭", "Off")),
-                                    (ResidentDate::LunarOnly,crate::tr!("仅农历", "Lunar Only")),
-                                    (ResidentDate::Gregorian,crate::tr!("仅公历", "Gregorian Only")),
+                                    (ResidentDate::LunarOnly,crate::tr!("仅农历", "Lunar")),
+                                    (ResidentDate::Gregorian,crate::tr!("仅公历", "Gregorian")),
                                     (ResidentDate::Lunar,crate::tr!("公历＋农历", "Both")),
+                                    (ResidentDate::Weekday,crate::tr!("星期", "Weekday")),
                                 ];
-                                if settings_segmented(ui,&mut self.settings.resident_date,&modes,52.0) {
+                                if settings_segmented(ui,&mut self.settings.resident_date,&modes,45.0) {
                                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 }
                             };
                             settings_search_focus::row(ui, Target::ResidentDate, |ui| {
-                                if ui.available_width()<360.0 {
+                                if ui.available_width()<420.0 {
                                     ui.label(crate::tr!("日期常驻", "Show Date"));
                                     date_modes(ui);
                                 } else {
@@ -4179,6 +4182,12 @@ impl App {
                             ui.add_enabled_ui(!taskbar,|ui|{settings_search_focus::row(ui, Target::Minimal, |ui| setting_row(ui,crate::tr!("极简刘海", "Minimal Mode"),crate::tr!("收起时显示一条细线", "Show a thin line when collapsed"),&mut minimal));});
                             if minimal!=self.settings.minimal {self.set_minimal(minimal);}
                             ui.separator();
+                            ui.add_enabled_ui(!taskbar,|ui|settings_search_focus::row(ui,Target::BrightStrip,|ui|{
+                                setting_row(ui,crate::tr!("提亮收起细线","Brighter Strip"),
+                                    crate::tr!("经典皮肤收起成细线后改用灰色，方便在深色背景上找到它","Use a gray strip on the Classic skin for better visibility on dark backgrounds"),
+                                    &mut self.settings.bright_strip);
+                            }));
+                            ui.separator();
                             let mut pet=self.settings.pet;
                             settings_search_focus::row(ui, Target::Mascot, |ui| setting_row(ui,crate::tr!("岛仔吉祥物", "Daozai Mascot"),crate::tr!("收起时常驻，播放音乐时一起唱歌", "Show the mascot when collapsed and animate it during music playback"),&mut pet));
                             if pet!=self.settings.pet {self.set_pet(pet);}
@@ -4342,7 +4351,7 @@ impl App {
                                 ui.add_enabled_ui(self.water.remind,|ui|{
                                     settings_search_focus::row(ui, Target::WaterInterval, |ui| setting_number(ui,crate::tr!("提醒间隔", "Interval"),&mut self.settings.water_minutes,5,180,crate::tr!(" 分钟", " min"),1.0));
                                     settings_search_focus::row(ui, Target::WaterBanner, |ui| {
-                                        settings_control_row_right(ui,crate::tr!("喝水提醒时长", "Hydration banner duration"),|ui|{
+                                        settings_control_row_right(ui,crate::tr!("喝水提醒时长", "Alert length"),|ui|{
                                             settings_segmented(ui,&mut self.settings.water_banner_seconds,&[
                                                 (8,crate::tr!("8 秒","8 s")),(12,crate::tr!("12 秒","12 s")),(20,crate::tr!("20 秒","20 s"))
                                             ],55.0);
@@ -4868,6 +4877,16 @@ impl App {
                                 ui.vertical(|ui|self.updates.ui(ui));
                             }));
                             ui.label(egui::RichText::new(crate::tr!("桌面顶部的音乐、专注、提醒与日程小助手。", "Music, focus timers, alerts, and your calendar at the top of your desktop.")).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
+                            settings_search_focus::row(ui,Target::ProjectLinks,|ui|ui.horizontal_wrapped(|ui|{
+                                ui.spacing_mut().item_spacing.x=15.0;
+                                for (label,url) in [
+                                    ("GitHub",env!("CARGO_PKG_REPOSITORY")),
+                                    (crate::tr!("作者主页","Author"),"https://github.com/Renly1994"),
+                                    (crate::tr!("提交反馈","Feedback"),concat!(env!("CARGO_PKG_REPOSITORY"),"/issues"))
+                                ] {
+                                    ui.hyperlink_to(egui::RichText::new(label).underline(),url);
+                                }
+                            }));
                             ui.horizontal_wrapped(|ui|{
                                 ui.spacing_mut().button_padding.x=6.0;
                                 ui.spacing_mut().item_spacing.x=6.0;

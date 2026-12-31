@@ -1046,7 +1046,7 @@ fn material_error(ui: &mut egui::Ui) {
 }
 
 impl LocalPlugins {
-    pub(crate) fn page_shortcut_settings(&self, ui: &mut egui::Ui, show: &mut bool, hide_arrows: &mut bool) -> bool {
+    pub(crate) fn page_shortcut_settings(&self, ui: &mut egui::Ui, show: &mut bool, hide_arrows: &mut bool, hide_dots: &mut bool) -> bool {
         if self.active_page_shortcut_colors().is_none() {
             return false;
         }
@@ -1054,7 +1054,7 @@ impl LocalPlugins {
             ui,
             "page-shortcuts-display",
             crate::tr!("快捷切换图标", "Page shortcut icons"),
-            crate::tr!("开启至少两个页面后，图标显示在展开页底部的页码点旁", "Enable at least two pages to show icons next to the page dots"),
+            crate::tr!("开启至少两个页面后，图标显示在展开页底部", "Enable at least two pages to show icons at the bottom"),
             *show,
             true,
         );
@@ -1073,7 +1073,19 @@ impl LocalPlugins {
         if arrows_changed {
             *hide_arrows = !*hide_arrows;
         }
-        if display_changed || arrows_changed {
+        ui.separator();
+        let dots_changed = plugin_setting_switch_row(
+            ui,
+            "page-shortcuts-hide-dots",
+            crate::tr!("隐藏页码点", "Hide page dots"),
+            crate::tr!("只显示居中的快捷切换图标", "Center the shortcut icons without page dots"),
+            *hide_dots,
+            true,
+        );
+        if dots_changed {
+            *hide_dots = !*hide_dots;
+        }
+        if display_changed || arrows_changed || dots_changed {
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
         true

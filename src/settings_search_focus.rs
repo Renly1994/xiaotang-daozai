@@ -15,7 +15,7 @@ pub(crate) enum Target {
     #[cfg(windows)] ShelfApiKey,
     EnableAlerts, Delivery, VerificationOnly, VerificationHighlight,
     HiddenCodes, HideCodes, CalendarSync, MeetingLead, WeatherSource, WeatherLocation,
-    Skin, Blur, IslandShape, IslandSize, Minimal, Mascot, Display, Dock, VerticalPosition,
+    Skin, Blur, IslandShape, IslandSize, Minimal, BrightStrip, Mascot, Display, Dock, VerticalPosition,
     HorizontalPosition, TopBar, TopBarPlacement, Temperature, PerformanceResident, PerformanceView,
     WirelessBattery, IslandAlerts,
     #[cfg(windows)] TrayButton,
@@ -23,7 +23,7 @@ pub(crate) enum Target {
     OfficeMode,
     ClockTimeZone, TimeFormat, TimeOfDay, ClockSeconds, ResidentDate, CaptureExclusion,
     SystemStatus, InputLanguage, BluetoothConnections, WeChat, WeCom, Feishu, DingTalk,
-    QqApps, NotificationText, SyncMailChanges, MailCheckInterval, AutomaticUpdates, CheckUpdates,
+    QqApps, NotificationText, SyncMailChanges, MailCheckInterval, AutomaticUpdates, CheckUpdates, ProjectLinks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

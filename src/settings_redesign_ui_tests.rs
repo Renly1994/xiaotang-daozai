@@ -665,6 +665,48 @@ impl SettingsSearchUi {
 }
 
 #[test]
+fn settings_feedback_links_and_optional_alerts_fit_in_both_languages() {
+    use crate::locale::Language::{Chinese, English};
+    use crate::settings_theme::SettingsTheme::{Dark, Light};
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (lang, theme, code, labels) in [
+        (Chinese, Light, "zh", ["作者主页", "提交反馈", "全屏时收成细线", "喝水提醒时长"]),
+        (English, Dark, "en", ["Author", "Feedback", "Full-Screen Strip", "Alert length"]),
+    ] {
+        let mut ui = SettingsSearchUi::at_size(lang, theme, [600, 560]);
+        ui.h.app.settings.hide_fullscreen = false;
+        ui.h.app.water.remind = true;
+        for (tab, label) in [(0, labels[2]), (2, labels[3]), (9, labels[1])] {
+            ui.type_query(label);
+            ui.click_result(label);
+            for _ in 0..4 { ui.frame(vec![]); }
+            ui.capture(&format!("feedback-{code}-{tab}.png"));
+            assert!(ui.text(label, false).is_some(), "{label}");
+            if tab == 2 {
+                let end = ui.h.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label && t.pos.x > 180.0 => Some(t.visual_bounding_rect().right()),
+                    _ => None,
+                }).unwrap();
+                let first = ui.text(crate::tr!("8 秒", "8 s"), false).unwrap();
+                assert!(end + 30.0 < first.x, "标题不应压住时长按钮");
+            }
+            if tab == 9 {
+                assert!(ui.text(labels[0], false).is_some());
+                assert!(ui.text("GitHub", false).is_some());
+            }
+        }
+        let weekday = crate::tr!("星期", "Weekday");
+        ui.type_query(weekday);
+        ui.click_result(crate::tr!("日期常驻", "Show Date"));
+        for _ in 0..4 { ui.frame(vec![]); }
+        ui.capture(&format!("feedback-{code}-date.png"));
+        let first = ui.text(crate::tr!("关闭", "Off"), false).unwrap();
+        let last = ui.text(weekday, false).unwrap();
+        assert!((first.y - last.y).abs() < 2.0 && last.x < 565.0, "{first:?} {last:?}");
+    }
+}
+
+#[test]
 fn settings_search_prioritizes_real_pages_and_lists_their_visible_controls() {
     use crate::locale::Language::{Chinese, English};
     let _guard = ENV_LOCK.lock().unwrap();
@@ -1315,6 +1357,10 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
             ("剪贴板历史", &[("记录剪贴板", Some("待办与置物"))]),
             ("粘贴板历史", &[("记录剪贴板", Some("待办与置物"))]),
             ("喝水目标", &[("每日目标", Some("专注与健康"))]),
+            ("喝水弹窗", &[("喝水提醒时长", Some("专注与健康"))]),
+            ("全屏细线", &[("全屏时收成细线", Some("通用"))]),
+            ("任务栏背景", &[("停靠", Some("位置"))]),
+            ("提交反馈", &[("提交反馈", Some("关于"))]),
             ("天气预报", &[("天气", None)]),
             ("12 小时制", &[("时间制式", Some("通用"))]),
             ("时钟", &[("时间制式", Some("通用"))]),
@@ -1347,7 +1393,7 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
             ("全屏隐藏岛仔", &[]),
             ("深色皮肤", &[]),
             ("专注 喝水", &[]),
-            ("专注与健康 喝水", &[("喝水提醒", Some("专注与健康"))]),
+            ("专注与健康 喝水", &[("喝水提醒", Some("专注与健康")), ("喝水提醒时长", Some("专注与健康"))]),
         ][..]),
         (English, "en", &[
             ("Auto start", &[("Start with Windows", Some("General"))][..]),

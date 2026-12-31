@@ -1139,6 +1139,7 @@ impl LocalPlugins {
             .unwrap_or_default();
         let mut manage = false;
         let close = plugin_guide_ui::side_drawer(ui, "plugin-detail", opened, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
             let mut close = false;
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(id).size(11.0).color(muted_color(ui)));
