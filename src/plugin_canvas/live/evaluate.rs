@@ -71,7 +71,7 @@ impl Binding {
                 let left = (countdown.target_at - second).max(0);
                 Sample {
                     numeric: Some(left as f64),
-                    text: countdown.format.value(left, None),
+                    text: countdown.format.value(left, countdown.done_label.as_deref()),
                     next_second: countdown.format.repaint_at(second, left),
                 }
             }

@@ -142,6 +142,8 @@ pub(crate) struct StatusCountdown {
 pub(crate) enum CountdownFormat {
     #[serde(rename = "d天 HH:mm")]
     DayMinute,
+    #[serde(rename = "d天 HH:mm:ss")]
+    DaySecond,
     #[serde(rename = "HH:mm:ss")]
     Second,
 }
@@ -182,6 +184,10 @@ impl CountdownFormat {
                     minutes % 60
                 )
             }
+            CountdownFormat::DaySecond => format!(
+                "{}天 {:02}:{:02}:{:02}",
+                left / 86400, left / 3600 % 24, left / 60 % 60, left % 60
+            ),
             CountdownFormat::Second => {
                 format!("{:02}:{:02}:{:02}", left / 3600, left / 60 % 60, left % 60)
             }
@@ -194,7 +200,7 @@ impl CountdownFormat {
         }
         Some(match self {
             CountdownFormat::DayMinute => now + 1 + (left - 1) % 60,
-            CountdownFormat::Second => now + 1,
+            CountdownFormat::Second | CountdownFormat::DaySecond => now + 1,
         })
     }
 }

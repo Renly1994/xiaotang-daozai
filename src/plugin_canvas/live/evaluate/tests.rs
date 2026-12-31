@@ -40,6 +40,30 @@ fn sdk_spike_canvas_counter_starts_and_stops_at_its_declared_times() {
 }
 
 #[test]
+fn canvas_countdown_with_days_and_seconds_stops_at_deadline() {
+    let make = |label: &str| parse_binding(json!({"countdown":{
+        "target_at": 90_061, "format": "d天 HH:mm:ss", "done_label": label
+    }}));
+    let countdown = make("已到期");
+    assert!(countdown.valid());
+    for (now, value, next) in [
+        (0, "1天 01:01:01", Some(1)),
+        (3661, "1天 00:00:00", Some(3662)),
+        (3662, "0天 23:59:59", Some(3663)),
+        (90_060, "0天 00:00:01", Some(90_061)),
+        (90_061, "已到期", None),
+        (90_062, "已到期", None),
+    ] {
+        let sample = countdown.sample(seconds(now));
+        assert_eq!(sample.text, value);
+        assert_eq!(sample.next_second, next);
+    }
+    for label in ["", "无效\n文案", &"字".repeat(29)] {
+        assert!(!make(label).valid());
+    }
+}
+
+#[test]
 fn sdk_spike_canvas_countdown_shares_standard_formats_and_deadline() {
     let countdown = parse_binding(json!({"countdown":{"target_at":200,"format":"d天 HH:mm"}}));
     for (now, value, text, next) in [

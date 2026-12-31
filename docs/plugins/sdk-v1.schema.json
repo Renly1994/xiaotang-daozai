@@ -749,7 +749,8 @@
           "additionalProperties": false,
           "properties": {
             "target_at": {"$ref": "#/$defs/canvasTimestamp"},
-            "format": {"enum": ["HH:mm:ss", "d天 HH:mm"]}
+            "format": {"enum": ["HH:mm:ss", "d天 HH:mm", "d天 HH:mm:ss"]},
+            "done_label": {"type": "string", "minLength": 1, "maxLength": 28, "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F-\\x9F]+$"}
           }
         },
         "progress": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/canvasTimestamp"}},

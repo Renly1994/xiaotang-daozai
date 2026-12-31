@@ -668,7 +668,8 @@ mod tests {
             "counter":{"start_value":10.0,"per_second":0.5,"start_at":100,"until":110,
                        "decimals":2,"prefix":"¥","sensitive":true},
             "clock":[{"label":"东京","utc_offset_minutes":540,"format":"HH:mm:ss"}],
-            "countdown":{"label":"倒数","target_at":100,"format":"d天 HH:mm","done_label":"到了"},
+            "countdown":[{"label":"倒数","target_at":100,"format":"d天 HH:mm","done_label":"到了"},
+                         {"label":"剩余","target_at":90161,"format":"d天 HH:mm:ss"}],
             "items":[{"label":"便签","action":"delete-1","sensitive":true}],
             "series":[1, 2],"series_label":"走势"
         });
@@ -686,6 +687,9 @@ mod tests {
         assert_eq!(status.countdown[0].value_at(100), "到了");
         assert_eq!(status.countdown[0].value_at(101), "到了");
         assert_eq!(status.countdown[0].repaint_at(101), None);
+        assert_eq!(status.countdown[1].value_at(100), "1天 01:01:01");
+        assert_eq!(status.countdown[1].repaint_at(100), Some(101));
+        assert_eq!(status.countdown[1].value_at(90161), "已结束");
 
         for (key, value) in [
             ("counter", json!(vec![input["counter"].clone(); 5])),

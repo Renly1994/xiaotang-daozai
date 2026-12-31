@@ -383,7 +383,7 @@ JS 清单使用 `"owner":"status"`，能力列出 `status.page`。可选的 `tim
 | `tags` | 可选，最多 4 个标签，每个 1 至 8 字 |
 | `counter` | 跳动数字，每项填 `start_value`、`per_second`、`start_at`（Unix 秒）及 `decimals`（0 至 4）。可用 `until`（Unix 秒）在终点停住，可加 `prefix`、`suffix`（各最多 12 字）及 `sensitive:true` |
 | `clock` | 时钟，每项填 `label`、`utc_offset_minutes`（–840 至 +840）及 `format`（`HH:mm` 或 `HH:mm:ss`） |
-| `countdown` | 倒计时，每项填 `label`、`target_at`（Unix 秒）及 `format`（`d天 HH:mm` 或 `HH:mm:ss`）。分钟格式向上取整，到时显示 `done_label`，省略时显示「已结束」 |
+| `countdown` | 倒计时，每项填 `label`、`target_at`（Unix 秒）及 `format`（`d天 HH:mm`、`d天 HH:mm:ss` 或 `HH:mm:ss`）。分钟格式向上取整，到时显示 `done_label`，省略时显示「已结束」 |
 | `observed_at`、`expires_at` | 可选的 Unix 秒，分别表示观察和过期时间。观察时间须早于或等于过期时间，到了过期时间会撤下旧读数 |
 
 #### 自定义详情页布局
@@ -493,7 +493,7 @@ function refresh() {
 | 来源 | 声明与结果 |
 | --- | --- |
 | 计数 | `{counter:{start_value:0,per_second:0.02,start_at:1795400000,decimals:2}}`。同时提供数字和格式化文字，小数位为 0 至 4。开始前保持起始值，可用 `until` 指定停止时间 |
-| 倒计时 | `{countdown:{target_at:1795431600,format:"HH:mm:ss"}}`。数字为剩余秒数，也支持文字格式 `d天 HH:mm`。到点数字归零，文字显示「已结束」 |
+| 倒计时 | `{countdown:{target_at:1795431600,format:"HH:mm:ss"}}`。数字为剩余秒数，还可用 `d天 HH:mm` 或 `d天 HH:mm:ss`。到点数字归零，文字显示可选的 `done_label`（1 至 28 字，默认「已结束」），停止刷新 |
 | 进度 | `{progress:[1795392000,1795424400]}`。在开始到结束之间从 0 到 1，区间外保持端点值 |
 | 指针 | `{clock_angle:{zone:"America/New_York",hand:"hour"}}`。分钟粒度，`hand` 选择 hour 或 minute，12 点为 0 度，顺时针增加 |
 | 现在 | `{now:"HH:mm",zone:"Asia/Shanghai"}`。提供时间文字，也支持 `HH:mm:ss`。省略 `zone` 时使用本机时区 |
@@ -577,7 +577,7 @@ version 是插件版本，api 是需要的接口主版本，dataVersion 是存�
 
 清单 `data` 可列出包根目录的 UTF-8 JSON，单个 64 KiB、合计 256 KiB。脚本通过 `input.data[文件名]` 读取。安装、测试集市和 `--plugin-pack` 都包含已声明的数据。节假日示例自带 2026 年数据，2027 年起由作者随新版本按年更新。
 
-带 `timer` 的插件可返回 Unix 秒 `next_refresh_at`。宿主将脚本指定的时刻限制在至少 60 秒之后，并与正常周期比较，取较早的时间。已授权且正在显示的本机回环状态插件仍按清单配置执行秒级自动刷新。`storage` 单独限 256 KiB，其余输出限 16 KiB，包含画布时为 64 KiB。写入超限时保留原有数据，在插件详情提示错误。
+带 `timer` 的插件可返回 Unix 秒 `next_refresh_at`。宿主将脚本指定的时刻限制在至少 60 秒之后，并与正常周期比较，取较早的时间。秒级倒计时请用实时绑定，脚本刷新不保证准点触发。已授权且正在显示的本机回环状态插件仍按清单配置执行秒级自动刷新。`storage` 单独限 256 KiB，其余输出限 16 KiB，包含画布时为 64 KiB。写入超限时保留原有数据，在插件详情提示错误。
 
 宿主检查字段、ID、默认值、版本、入口和封面，并拒绝越出包目录的文件。重启时重新检查安装快照，出现无效记录提示重新安装。测试集市 ZIP 包含包根的 `plugin.json`、`cover.png`、清单指定的入口和数据文件。声明 `status.canvas` 时，`--plugin-pack` 也会打包符合要求的 PNG 和 SVG，保留包内相对路径。普通 ZIP 上限为 832 KiB，画布版 ZIP 上限为 1376 KiB，画布图片仍须遵守 512 KiB 合计上限。宿主核对目录中的大小与 SHA-256，直接在内存中读取包内容。正式资源包和独立模块的字段见清单格式检查表。
 
@@ -746,7 +746,7 @@ Antigravity 快照可附带 `snapshot.groups`，共最多 32 个额度项。每�
 - **DeepSeek Harness**。通过本机通知来源接入，支持完成提醒、状态卡、审批和答题。[DeepSeek Harness 接入说明](deepseek-harness.md)
 - **图片拖放**。将 `fileDrop` 写为 `{mode:"image",extensions:["png","jpg","jpeg","webp"]}`。每项输入为 `{name,width,height,format}`。脚本可返回 `{files:[{source:0,format:"jpeg",maxSide:1600,quality:82}]}`，由岛仔等比缩小、转码并在用户确认后另存。可输出 `png`、`jpeg` 或无损 `webp`。`quality` 仅适用于 JPEG，范围 1 至 100，默认 82。输入支持最多 8 张静态图片，单张 8 MiB，最长边 8192 像素，每张最多 16,777,216 像素。单批输入和输出各最多 24 MiB。[图片压缩与转码样例](../../spike/examples/image-file-drop/plugin.json)
 
-声明 `notice` 后，三个脚本入口都可返回 `notice:{id, title, body?, icon?, openPage?}`。`icon` 使用画布内置图标名称，例如 `star`，省略时沿用来源名称生成的图标。ID 为 1 至 128 字，标题为 1 至 40 字，正文可省略，超过 120 字时按 Unicode 字符截取前 120 字，其余状态和存储照常更新。每个插件同一 ID 只显示一次，60 秒内最多发出一条。提醒显示和正文遵循岛仔现有的通知开关。
+声明 `notice` 后，三个脚本入口都可返回 `notice:{id, title, body?, icon?, openPage?}`。`icon` 使用画布内置图标名称，例如 `star`，省略时沿用来源名称生成的图标。ID 为 1 至 128 字，标题为 1 至 40 字，正文可省略，超过 120 字时按 Unicode 字符截取前 120 字，其余状态和存储照常更新。每个插件同一 ID 只显示一次，60 秒内最多发出一条。多条定时提醒可将条目标识和目标时间拼成 ID，避免同一天的提醒互相覆盖。提醒显示和正文遵循岛仔现有的通知开关。
 
 同时声明 `notice` 和 `status.page` 的插件可在 `input.supports_notice_open_page === true` 时给单条提醒添加 `openPage: true`。旧版宿主不认识 `openPage`，未检测到支持时请省略该字段，传 `false` 也会校验失败。
 

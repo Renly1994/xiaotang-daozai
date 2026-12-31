@@ -40,7 +40,10 @@ impl Binding {
                         )
                         .is_finite()
             }
-            Self::Countdown { countdown } => timestamp(countdown.target_at),
+            Self::Countdown { countdown } => {
+                timestamp(countdown.target_at)
+                    && countdown.done_label.as_deref().is_none_or(|label| crate::plugin_status::valid_text(label, 28))
+            }
             Self::Progress {
                 progress: [start, end],
             } => timestamp(*start) && timestamp(*end) && start < end,
@@ -76,6 +79,7 @@ impl Counter {
 pub(crate) struct Countdown {
     pub target_at: i64,
     pub format: CountdownFormat,
+    pub done_label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
