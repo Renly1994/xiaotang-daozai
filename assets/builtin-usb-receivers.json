@@ -51,6 +51,8 @@
   { "vid": "1532", "pid": "00B3", "name": "雷蛇 HyperPolling 鼠标接收器" },
   { "vid": "1532", "pid": "00C1", "name": "雷蛇 Viper V3 Pro 2.4G 接收器" },
   { "vid": "1532", "pid": "00B9", "name": "雷蛇 Basilisk V3 X HyperSpeed 2.4G 接收器" },
+  { "vid": "1532", "pid": "00B7", "name": "雷蛇 DeathAdder V3 Pro 2.4G 接收器", "battery_protocol": "razer-hyperspeed-mouse" },
+  { "vid": "1532", "pid": "02C2", "name": "雷蛇 HyperSpeed 2.4G 键盘接收器", "battery_protocol": "razer-hyperspeed-keyboard" },
   { "vid": "37D7", "pid": "2401", "name": "飞智黑武士系列 2.4G 接收器" },
   { "vid": "258A", "pid": "024F", "name": "VGN V98 Pro V3 2.4G 接收器", "battery_protocol": "compx-keyboard" },
   { "vid": "1A2C", "pid": "8FFF", "name": "黑爵 AK820 MAX PLUS 2.4G 接收器" },

@@ -91,6 +91,7 @@ pub(super) fn read_om6239(instance: &str) -> NativeRead {
     let device_name = query_om6239(&mut handle, OM6239_CMD_MOUSE_ID, deadline)
         .and_then(|reply| parse_om6239_mouse_fwid(&reply))
         .and_then(om6239_mouse_name);
+    let device_name = device_name.map(str::to_string);
     NativeRead {
         battery,
         device_name,

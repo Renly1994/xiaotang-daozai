@@ -12,7 +12,9 @@ mod feature_mice;
 mod hyperx;
 mod inphic;
 mod mchose;
+mod razer;
 mod steelseries;
+mod synapse_log;
 mod xm2we;
 
 use super::compat::BatteryProtocol;
@@ -32,11 +34,18 @@ static HIDPP_SOFTWARE_ID_SEQUENCE: AtomicU8 = AtomicU8::new(0);
 #[derive(Default)]
 pub(super) struct NativeRead {
     pub(super) battery: Option<(u8, Option<bool>)>,
-    pub(super) device_name: Option<&'static str>,
+    pub(super) device_name: Option<String>,
     pub(super) ambiguous: bool,
 }
 
 pub(super) fn read(instance: &str, protocol: BatteryProtocol, identify: bool) -> NativeRead {
+    if let Some(keyboard) = match protocol {
+        BatteryProtocol::RazerMouse => Some(false),
+        BatteryProtocol::RazerKeyboard => Some(true),
+        _ => None,
+    } {
+        return razer::read(instance, keyboard);
+    }
     if protocol == BatteryProtocol::InphicOm6239 {
         return inphic::read_om6239(instance);
     }
@@ -72,6 +81,8 @@ fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option
         BatteryProtocol::MchoseM7Ultra => mchose::read_m7_ultra(instance),
         BatteryProtocol::MchoseA5ProMax => mchose::read_a5_pro_max(instance),
         BatteryProtocol::AlienwareAw610m => aw610m::read(instance),
+        // 雷蛇协议在 read() 里分流，这里的签名要求返回电量读数。
+        BatteryProtocol::RazerMouse | BatteryProtocol::RazerKeyboard => None,
         BatteryProtocol::Haute4ds => {
             let mut handle = haute_4ds_collection(instance)?.open_read_only()?;
             let reply = handle.get_feature(0xf9, Instant::now() + Duration::from_millis(350))?;
@@ -372,6 +383,7 @@ fn read_hidpp(handle: &mut Handle, identify: bool) -> NativeRead {
     // 先完成电量采集，只用本轮剩余时间核对型号，不影响后续轮询。
     let device_name = if identify {
         hidpp_name(|feature, function, params| query_hidpp(handle, deadline, slot, feature, function, params))
+            .map(str::to_string)
     } else { None };
     NativeRead { battery: Some(battery), device_name, ..Default::default() }
 }

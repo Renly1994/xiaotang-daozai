@@ -44,6 +44,44 @@ impl Drop for Preparsed {
     }
 }
 
+// Only these two physical receivers expose the 91-byte Razer feature TLC.
+pub(super) fn razer_feature(instance: &str) -> Option<Handle> {
+    let id = instance.strip_prefix("usb:").unwrap_or(instance);
+    if !matches!(id.split('\\').nth(1)?, "VID_1532&PID_00B7" | "VID_1532&PID_02C2") {
+        return None;
+    }
+    let mut result = None;
+    visit_hid_nodes(id, |_, node, _| {
+        let Some(paths) = present_paths(node) else { return };
+        for path in paths.split_inclusive(|&n| n == 0) {
+            if result.is_some() || path.len() < 2 || path.last() != Some(&0) {
+                continue;
+            }
+            let Some(file) = open_path(path, 0) else { continue };
+            let mut prepared = PHIDP_PREPARSED_DATA::default();
+            if !unsafe { HidD_GetPreparsedData(*file, &mut prepared) }.as_bool() {
+                continue;
+            }
+            let data = Preparsed(prepared);
+            let mut caps = HIDP_CAPS::default();
+            if unsafe { HidP_GetCaps(data.0, &mut caps) } != HIDP_STATUS_SUCCESS
+                || (caps.UsagePage, caps.Usage, caps.FeatureReportByteLength) != (1, 2, 91)
+            {
+                continue;
+            }
+            let Ok(event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else { continue };
+            result = Some(Handle {
+                file: open_path(path, GENERIC_WRITE.0).unwrap_or(file),
+                event: unsafe { Owned::new(event) },
+                input_len: 0,
+                output_len: 0,
+                feature_len: 91,
+            });
+        }
+    });
+    result
+}
+
 pub(super) fn collections(instance: &str) -> Vec<Collection> {
     let mut collections = Vec::new();
     visit_hid_nodes(instance, |node, id, interface| {

@@ -22,7 +22,7 @@ type Read = fn(&str, BatteryProtocol, bool) -> usb_battery_protocols::NativeRead
 #[derive(Default)]
 struct TargetUpdate {
     reading: Option<BatteryReading>,
-    device_name: Option<&'static str>,
+    device_name: Option<String>,
     ambiguous: bool,
 }
 
@@ -64,10 +64,10 @@ impl Drop for ReadSlot {
 fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
     use BatteryProtocol::*;
     match protocol {
-        CompXKeyboard | VgnV98Pro => Some(DeviceKind::Keyboard),
+        CompXKeyboard | VgnV98Pro | RazerKeyboard => Some(DeviceKind::Keyboard),
         Haute4ds | BeitongKp40e => Some(DeviceKind::Gamepad),
         InphicIn10 | InphicOm6239 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax
-        | AlienwareAw610m => {
+        | AlienwareAw610m | RazerMouse => {
             Some(DeviceKind::Mouse)
         }
         HyperXCloudIiCore | HyperXCloudIiiS | HyperXCloudAlpha2 | SteelSeriesNova7 | SteelSeriesNovaElite => {
@@ -87,7 +87,7 @@ struct Target {
     match_started: Option<Instant>,
     task: Option<Receiver<TargetUpdate>>,
     reading: Option<BatteryReading>,
-    device_name: Option<&'static str>,
+    device_name: Option<String>,
     receiver_label: Option<(String, Option<DeviceKind>)>,
 }
 
@@ -240,7 +240,7 @@ impl Poller {
         for device in devices {
             if let Some(target) = self.targets.get_mut(&device.id) {
                 target.collect(now);
-                if let Some(name) = target.device_name {
+                if let Some(name) = target.device_name.as_deref() {
                     if device.name != name {
                         let previous = std::mem::replace(&mut device.name, name.into());
                         target.receiver_label.get_or_insert((previous, device.receiver_icon_kind));
@@ -363,7 +363,7 @@ mod tests {
         poller.targets.get_mut(id).unwrap().task = Some(rx);
         tx.send(TargetUpdate {
             reading: Some(BatteryReading::new(63, BatterySource::UsbReceiver, now, Some(false))),
-            device_name: Some("罗技 G PRO X SUPERLIGHT 2"),
+            device_name: Some("罗技 G PRO X SUPERLIGHT 2".into()),
             ..Default::default()
         }).unwrap();
         poller.poll(&mut devices, now, |_| true);
@@ -390,7 +390,7 @@ mod tests {
         poller.sync(&devices, None, now, false);
         let target = poller.targets.get_mut(id).unwrap();
         target.reading = Some(BatteryReading::new(79, BatterySource::UsbReceiver, now, None));
-        target.device_name = Some("罗技 G PRO X SUPERLIGHT 2");
+        target.device_name = Some("罗技 G PRO X SUPERLIGHT 2".into());
         poller.poll(&mut devices, now, |_| true);
         assert_eq!(devices[0].icon_kind(), DeviceKind::Mouse);
         let (tx, rx) = mpsc::channel();
@@ -682,7 +682,7 @@ mod tests {
                 now,
                 Some(false),
             )),
-            device_name: Some("英菲克 INX SE"),
+            device_name: Some("英菲克 INX SE".into()),
             ..Default::default()
         })
         .unwrap();
