@@ -2146,7 +2146,7 @@ fn mail_connection_choice(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, use_
     });
     *use_windows_proxy != before
 }
-fn setting_number<N:egui::emath::Numeric>(ui:&mut egui::Ui,title:&str,value:&mut N,min:N,max:N,suffix:&str,speed:f64)->bool{
+pub(crate) fn setting_number<N:egui::emath::Numeric>(ui:&mut egui::Ui,title:&str,value:&mut N,min:N,max:N,suffix:&str,speed:f64)->bool{
     let mut changed=false;
     settings_control_row(ui,title,80.0,|ui|{
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
@@ -2397,7 +2397,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::PerformanceView, ("展开页", "Expanded page"), ("性能展开页", "Performance expanded page")),
         ],
         SETTINGS_TAB_WIRELESS => &[
-            (Target::WirelessBattery, ("无线设备电量", "Wireless Battery Levels"), ("蓝牙|蓝牙电量", "Bluetooth|Bluetooth battery")),
+            (Target::WirelessBattery, ("无线设备电量", "Wireless Battery Levels"), ("蓝牙|蓝牙电量|低电量|常驻阈值|电量阈值", "Bluetooth|Bluetooth battery|Low battery|Battery threshold")),
             (Target::IslandAlerts, ("岛上提示", "Island Alerts"), ("电量提醒", "Battery Alerts")),
         ],
         SETTINGS_TAB_TIME_ISLAND => &[(Target::TimeIsleShortcut, TIME_ISLE_SHORTCUT_LABEL, NO_SEARCH_ALIAS)],
@@ -3561,8 +3561,8 @@ impl App {
                             settings_label(ui,crate::tr!("岛上常驻", "Always on the Island"));
                             settings_card(ui,|ui|{
                                 settings_search_focus::row(ui, Target::WirelessBattery, |ui| resident_setting_row(ui,crate::tr!("无线设备电量", "Wireless Battery Levels"),
-                                    crate::tr!("收起时显示耳机、鼠标等设备的电量，最多两台。台式机也可用",
-                                        "When collapsed, show battery levels for up to two devices, such as headphones or a mouse. Works on desktops."),
+                                    crate::tr!("自动常驻最多两台，自定义横排最多三台。台式机也可用",
+                                        "Show up to two devices automatically or three in a custom row. Works on desktops."),
                                     on,&mut self.settings.show_bluetooth));
                                 if self.settings.show_bluetooth {
                                     settings_separator(ui);
@@ -3658,8 +3658,8 @@ impl App {
                                 self.module_on(crate::app::WEATHER_PAGE),&mut self.settings.show_weather);
                             ui.separator();
                             resident_setting_row(ui,crate::tr!("无线设备电量", "Wireless Battery Levels"),
-                                crate::tr!("收起时显示耳机、鼠标等设备的电量，最多两台。台式机也可用",
-                                    "When collapsed, show battery levels for up to two devices, such as headphones or a mouse. Works on desktops."),
+                                crate::tr!("自动常驻最多两台，自定义横排最多三台。台式机也可用",
+                                    "Show up to two devices automatically or three in a custom row. Works on desktops."),
                                 self.module_on(crate::app::BLUETOOTH_PAGE),&mut self.settings.show_bluetooth);
                             ui.separator();
                             ui.add_enabled_ui(self.module_on(crate::app::PERFORMANCE_PAGE),|ui|setting_row(ui,crate::tr!("系统性能", "Performance"),crate::tr!("点击常驻指标打开性能页", "Click a metric to open Performance"),&mut self.settings.show_performance));

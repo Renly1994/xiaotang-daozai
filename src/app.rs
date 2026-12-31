@@ -1253,6 +1253,7 @@ pub struct App {
     pub(crate) wireless_focus: Option<String>,
     /// 展开电量页的时刻，用于入场动效；离开页面或收起后清空。
     pub(crate) wireless_enter_at: Option<f64>,
+    pub(crate) wireless_low_limit_applied: Option<u8>,
     pub(crate) wireless_fx: std::collections::HashMap<String,crate::bluetooth_ui::WirelessFx>,
     pub(crate) wireless_alerted: std::collections::HashMap<(String,&'static str),f64>,
     /// 每台已连接设备第一次出现的时刻；用来区分“正在读取电量”和“设备不提供电量”。
@@ -1508,7 +1509,7 @@ impl App {
             music_seek_ui: None,
             music_seek_quiet_until: 0.0,
             music_restart_at: None,
-            bt_shown: Vec::new(), wireless_devices:Vec::new(),wireless_offset:0,wireless_focus:None,wireless_enter_at:None,wireless_fx:Default::default(),wireless_alerted:Default::default(),wireless_seen_at:Default::default(),
+            bt_shown: Vec::new(), wireless_devices:Vec::new(),wireless_offset:0,wireless_focus:None,wireless_enter_at:None,wireless_low_limit_applied:None,wireless_fx:Default::default(),wireless_alerted:Default::default(),wireless_seen_at:Default::default(),
             bt_initialized: false,
             mail: MailState { accounts: mail::load_accounts(), ..Default::default() },
             mail_lines_cache: Vec::new(),
@@ -2200,7 +2201,8 @@ impl App {
         #[cfg(not(all(windows,feature="sdk-js")))]
         let plugins=false;
         // 插件读数按时间合并。纯系统列表只在扫描结果变化时重建，过期仍在绘制时判断。
-        if plugins||self.wireless_devices.iter().ne(native.clone()) {
+        let changed=plugins||self.wireless_devices.iter().ne(native.clone());
+        if changed {
             let mut devices:Vec<_>=native.cloned().collect();
             #[cfg(all(windows,feature="sdk-js"))]
             if plugins {
@@ -2211,6 +2213,7 @@ impl App {
             self.track_wireless_changes(&devices);
             self.wireless_devices=devices;
         }
+        self.sync_wireless_low_pins(changed);
         if self.wireless_focus.as_ref().is_some_and(|id|!self.wireless_devices.iter().any(|d|&d.id==id)) {
             self.wireless_focus=None;
         }
