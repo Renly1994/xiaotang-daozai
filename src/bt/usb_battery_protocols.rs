@@ -12,6 +12,7 @@ mod feature_mice;
 mod hyperx;
 mod inphic;
 mod mchose;
+mod receiver_status;
 mod steelseries;
 mod xm2we;
 
@@ -32,6 +33,7 @@ static HIDPP_SOFTWARE_ID_SEQUENCE: AtomicU8 = AtomicU8::new(0);
 #[derive(Default)]
 pub(super) struct NativeRead {
     pub(super) battery: Option<(u8, Option<bool>)>,
+    pub(super) approximate: bool,
     pub(super) device_name: Option<&'static str>,
     pub(super) ambiguous: bool,
 }
@@ -41,8 +43,9 @@ pub(super) fn read(instance: &str, protocol: BatteryProtocol, identify: bool) ->
         return inphic::read_om6239(instance);
     }
     if protocol == BatteryProtocol::LogitechHidpp20 {
+        let voltage = instance.starts_with(r"usb:USB\VID_046D&PID_C539\");
         return read_vendor_collection(instance, 0xff00, HIDPP_REPORT_LEN, |handle| {
-            Some(read_hidpp(handle, identify))
+            Some(read_hidpp(handle, identify, voltage))
         }).unwrap_or_default();
     }
     NativeRead {
@@ -59,6 +62,9 @@ fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option
         BatteryProtocol::CompXKeyboard => compx_keyboard::read(instance),
         BatteryProtocol::VgnV98Pro => read_v98_pro(instance),
         BatteryProtocol::BeitongKp40e => read_kp40e(instance),
+        BatteryProtocol::RapooVt9MaxV2 | BatteryProtocol::AulaSc580 | BatteryProtocol::AulaL9
+        | BatteryProtocol::MachenikeM721 | BatteryProtocol::IkfV11
+        | BatteryProtocol::ZhuAudioZg4 | BatteryProtocol::MchoseK87V3 => receiver_status::read(instance, protocol),
         BatteryProtocol::InphicIn10 => inphic::read_in10(instance),
         BatteryProtocol::InphicOm6239 | BatteryProtocol::LogitechHidpp20 => None,
         BatteryProtocol::EndgameXm2we => xm2we::read(instance),
@@ -222,6 +228,17 @@ fn read_vendor_collection<T>(
     if candidates.next().is_some() {
         return None;
     }
+    // 共用 ID 的接收器只允许使用已核实的双向报告，不向相似接口试发。
+    if instance.starts_with(r"usb:USB\VID_046D&PID_C53F\")
+        && (collection.interface != Some(2) || collection.input_len != 20 || collection.output_len != 20
+            || !collection.supports_report(0x11, false) || !collection.supports_report(0x11, true)) {
+        return None;
+    }
+    if instance.starts_with(r"usb:USB\VID_373B&PID_1067\")
+        && (collection.interface != Some(1) || collection.input_len != 17 || collection.output_len != 17
+            || !collection.supports_report(8, false) || !collection.supports_report(8, true)) {
+        return None;
+    }
     read(&mut collection.open()?)
 }
 
@@ -328,17 +345,45 @@ fn parse_hidpp_battery(capabilities: &[u8; 16], status: &[u8; 16]) -> Option<(u8
     Some((status[0], charging))
 }
 
-fn read_hidpp_slot(handle: &mut Handle, deadline: Instant, slot: u8) -> Option<(u8, Option<bool>)> {
-    let feature = query_hidpp(handle, deadline, slot, 0, 0, &HIDPP_UNIFIED_BATTERY)?[0];
-    if feature == 0 || feature == 0xff {
-        return None;
+// 仅 C539 的锂电鼠标使用电压回退。沿用增强组件 logitech.py 的放电曲线，充电电压不能代表余量。
+// https://openlogi.org/hidpp/features/x1001-battery-voltage
+fn hidpp_discharge_percent(status: &[u8; 16]) -> Option<u8> {
+    let mv = u32::from(u16::from_be_bytes([status[0], status[1]]));
+    if status[2] & 0x80 != 0 || !(3500..=4250).contains(&mv) { return None; }
+    let curve = [(3500, 0), (3579, 2), (3646, 5), (3671, 10), (3717, 20), (3751, 30),
+        (3778, 40), (3811, 50), (3859, 60), (3922, 70), (3989, 80), (4067, 90), (4186, 100)];
+    for &[(lo, a), (hi, b)] in curve.array_windows() {
+        if mv <= hi {
+            return Some((a + ((mv - lo) * (b - a) + (hi - lo) / 2) / (hi - lo)) as u8);
+        }
     }
-    let capabilities = query_hidpp(handle, deadline, slot, feature, 0, &[])?;
-    if capabilities[1] & 0x02 == 0 {
-        return None;
+    Some(100)
+}
+
+// 优先采用 1004 的百分比，其次查询旧鼠标的 1000 电量状态。
+// https://openlogi.org/hidpp/features/x1000-battery-status
+fn hidpp_battery(voltage: bool, mut query: impl FnMut(u8, u8, &[u8]) -> Option<[u8; 16]>) -> Option<NativeRead> {
+    let exact = |battery| NativeRead { battery: Some(battery), ..Default::default() };
+    let feature = query(0, 0, &HIDPP_UNIFIED_BATTERY)?[0];
+    if feature == 0xff { return None; }
+    if feature != 0 {
+        let capabilities = query(feature, 0, &[])?;
+        if capabilities[1] & 0x02 != 0 {
+            return parse_hidpp_battery(&capabilities, &query(feature, 1, &[])?).map(exact);
+        }
     }
-    let status = query_hidpp(handle, deadline, slot, feature, 1, &[])?;
-    parse_hidpp_battery(&capabilities, &status)
+    let legacy = query(0, 0, &[0x10, 0])?[0];
+    if legacy == 0xff { return None; }
+    if legacy != 0 {
+        let status = query(legacy, 0, &[])?;
+        if !(1..=100).contains(&status[0]) || status[2] > 4 { return None; }
+        return Some(exact((status[0], Some(matches!(status[2], 1 | 2 | 4)))));
+    }
+    if !voltage { return None; }
+    let index = query(0, 0, &[0x10, 1])?[0];
+    if matches!(index, 0 | 0xff) { return None; }
+    let percent = hidpp_discharge_percent(&query(index, 0, &[])?)?;
+    Some(NativeRead { approximate: true, ..exact((percent, Some(false))) })
 }
 
 // HID++ 0x0005 只读设备名。最多两个分片，名称不完整或型号未知时沿用接收器名称。
@@ -352,28 +397,29 @@ fn hidpp_name(mut query: impl FnMut(u8, u8, &[u8]) -> Option<[u8; 16]>) -> Optio
         let reply = query(feature, 1, &[(index * 16) as u8])?;
         chunk.copy_from_slice(&reply[..chunk.len()]);
     }
-    super::receivers::superlight_name(std::str::from_utf8(&bytes[..length]).ok()?)
+    super::receivers::lightspeed_name(std::str::from_utf8(&bytes[..length]).ok()?)
 }
 
-fn read_hidpp(handle: &mut Handle, identify: bool) -> NativeRead {
+fn read_hidpp(handle: &mut Handle, identify: bool, voltage: bool) -> NativeRead {
     let deadline = Instant::now() + Duration::from_millis(1_200);
     let mut reading = None;
     for slot in 1..=6 {
         if Instant::now() >= deadline {
             break;
         }
-        if let Some(current) = read_hidpp_slot(handle, deadline, slot) {
+        if let Some(current) = hidpp_battery(voltage, |feature, function, params|
+            query_hidpp(handle, deadline, slot, feature, function, params)) {
             if reading.replace((slot, current)).is_some() {
                 return NativeRead { ambiguous: true, ..Default::default() };
             }
         }
     }
-    let Some((slot, battery)) = reading else { return NativeRead::default() };
+    let Some((slot, reading)) = reading else { return NativeRead::default() };
     // 先完成电量采集，只用本轮剩余时间核对型号，不影响后续轮询。
     let device_name = if identify {
         hidpp_name(|feature, function, params| query_hidpp(handle, deadline, slot, feature, function, params))
     } else { None };
-    NativeRead { battery: Some(battery), device_name, ..Default::default() }
+    NativeRead { device_name, ..reading }
 }
 
 #[cfg(test)]
@@ -459,6 +505,53 @@ mod tests {
     }
 
     #[test]
+    fn hidpp_c539_without_percent_uses_discharge_voltage_only() {
+        let read = |mv: u16, flags: u8| hidpp_battery(true, |feature, function, params| {
+            let mut reply = [0; 16];
+            match (feature, function, params) {
+                (0, 0, [0x10, 4 | 0]) => {},
+                (0, 0, [0x10, 1]) => reply[0] = 6,
+                (6, 0, []) => { reply[..2].copy_from_slice(&mv.to_be_bytes()); reply[2] = flags; }
+                _ => panic!("意外的电量请求"),
+            }
+            Some(reply)
+        });
+        let sample = read(3835, 0).unwrap();
+        assert_eq!(sample.battery, Some((55, Some(false))));
+        assert!(sample.approximate);
+        assert_eq!(read(4186, 0).unwrap().battery, Some((100, Some(false))));
+        for (mv, flags) in [(0, 0), (0xffff, 0), (1500, 0), (4200, 0x80), (4186, 0x82)] {
+            assert!(read(mv, flags).is_none());
+        }
+    }
+
+    #[test]
+    fn hidpp_legacy_percentage_is_only_used_for_a_supported_battery_feature() {
+        let read = |unified: u8, legacy: u8, percent: u8, state: u8| {
+            hidpp_battery(false, |feature, function, params| {
+                let mut reply = [0; 16];
+                match (feature, function, params) {
+                    (0, 0, [0x10, 4]) => reply[0] = unified,
+                    (0, 0, [0x10, 0]) => reply[0] = legacy,
+                    (7, 0, []) => reply[1] = 2,
+                    (7, 1, []) => reply[0] = 65,
+                    (8, 0, []) => { reply[0] = percent; reply[2] = state; }
+                    _ => panic!("意外的电量请求"),
+                }
+                Some(reply)
+            }).and_then(|reading| { assert!(!reading.approximate); reading.battery })
+        };
+        assert_eq!(read(7, 8, 30, 0), Some((65, Some(false))));
+        assert_eq!(read(0, 8, 30, 0), Some((30, Some(false))));
+        assert_eq!(read(0, 8, 75, 1), Some((75, Some(true))));
+        assert_eq!(read(0, 8, 0, 1), None);
+        assert_eq!(read(0, 8, 101, 0), None);
+        assert_eq!(read(0, 8, 50, 6), None);
+        assert_eq!(read(0, 0, 0, 0), None);
+        assert_eq!(read(0xff, 0, 0, 0), None);
+    }
+
+    #[test]
     fn hidpp_model_requires_complete_known_pairing_name() {
         let model = |name: &[u8], missing_tail: bool| {
             hidpp_name(|feature, function, params| {
@@ -478,6 +571,9 @@ mod tests {
             })
         };
         assert_eq!(model(b"PRO X SUPERLIGHT 2", false), Some("罗技 G PRO X SUPERLIGHT 2"));
+        assert_eq!(model(b"G304 LIGHTSPEED", false), Some("罗技 G304"));
+        assert_eq!(model(b"G703 LIGHTSPEED", false), Some("罗技 G703"));
+        assert_eq!(model(b"G304 Clone", false), None);
         assert_eq!(model(b"G PRO X SUPERLIGHT 2 DEX", false), Some("罗技 G PRO X SUPERLIGHT 2 DEX"));
         assert_eq!(model(b"G PRO X SUPERLIGHT 2 DEX", true), None);
         assert_eq!(model(b"LIGHTSPEED Receiver", false), None);

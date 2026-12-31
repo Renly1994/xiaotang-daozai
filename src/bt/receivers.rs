@@ -28,8 +28,15 @@ const GANSS_GS3104T_PRO_RECEIVER: &str = "GANSS GS3104T Pro 2.4G 接收器";
 const GANSS_ES101T_RECEIVER: &str = "GANSS ES101T 2.4G 接收器";
 const SONIX_024F_RECEIVER: &str = "Sonix 2.4G 键盘接收器";
 const NUT108_RECEIVER: &str = "维咖 NUT108 2.4G 接收器";
+pub(super) const ZG4_RECEIVER: &str = "竹林鸟 烛龙 ZG4 2.4G 耳机接收器";
+pub(super) const K87_RECEIVER: &str = "迈从 K87 V3 2.4G 接收器";
+pub(super) const M721_RECEIVER: &str = "机械师 M721 2.4G 鼠标接收器";
 pub(super) const V98_PRO_RECEIVER: &str = "VGN V98 Pro 2.4G 接收器";
 pub(super) const V98_PRO_PRODUCT: &str = "VGN V98 PRO 2.4G Dongle";
+
+pub(super) fn m721_product(product: &str) -> bool {
+    matches!(product.trim_end_matches(" 2.4g"), "machenike m721" | "机械师m721" | "机械师 m721" | "m721")
+}
 
 fn shared_receiver_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -44,8 +51,11 @@ fn shared_receiver_name(name: &str) -> bool {
 }
 
 // LIGHTSPEED 的硬件 ID 可复用，只接受接收器或配对设备明确报告的型号。
-pub(super) fn superlight_name(product: &str) -> Option<&'static str> {
+pub(super) fn lightspeed_name(product: &str) -> Option<&'static str> {
     match product.trim().to_ascii_lowercase().as_str() {
+        "g304" | "g304 lightspeed" | "g304 wireless gaming mouse" => Some("罗技 G304"),
+        "g305" | "g305 lightspeed" | "g305 wireless gaming mouse" => Some("罗技 G305"),
+        "g703" | "g703 lightspeed" | "g703 wireless gaming mouse" => Some("罗技 G703"),
         "pro x superlight 2" | "g pro x superlight 2" => Some("罗技 G PRO X SUPERLIGHT 2"),
         "pro x superlight 2 dex" | "g pro x superlight 2 dex" => Some("罗技 G PRO X SUPERLIGHT 2 DEX"),
         _ => None,
@@ -53,7 +63,7 @@ pub(super) fn superlight_name(product: &str) -> Option<&'static str> {
 }
 
 pub(super) fn named_device_kind(name: &str) -> Option<DeviceKind> {
-    if matches!(name, "罗技 G PRO X SUPERLIGHT 2" | "罗技 G PRO X SUPERLIGHT 2 DEX" | "前行者 X23 Pro 无线接收器") {
+    if matches!(name, "罗技 G304" | "罗技 G305" | "罗技 G703" | "罗技 G PRO X SUPERLIGHT 2" | "罗技 G PRO X SUPERLIGHT 2 DEX" | "前行者 X23 Pro 无线接收器") {
         return Some(DeviceKind::Mouse);
     }
     if shared_receiver_name(name) {
@@ -140,6 +150,13 @@ fn receiver_snapshot_with_metadata(
                         .to_ascii_lowercase()
                 };
                 match hardware {
+                    "VID_1A2C&PID_8FFF" => match read_product().trim_end_matches(" 2.4g") {
+                        product if m721_product(product) => M721_RECEIVER,
+                        "ajazz ak820 max plus" | "ak820 max plus" => "黑爵 AK820 MAX PLUS 2.4G 键盘接收器",
+                        _ => listed,
+                    },
+                    "VID_3654&PID_5055" if read_product() == "zhuaudio zg4" => ZG4_RECEIVER,
+                    "VID_089D&PID_062F" if matches!(read_product().as_str(), "aula sc580" | "sc580") => "狼蛛 SC580 2.4G 鼠标接收器",
                     "VID_320F&PID_5088" if read_product().eq_ignore_ascii_case(V98_PRO_PRODUCT) => V98_PRO_RECEIVER,
                     "VID_0C45&PID_FEF9" if read_product() == "x87 v2" => {
                         "前行者 X87 V2 2.4G 接收器"
@@ -165,7 +182,7 @@ fn receiver_snapshot_with_metadata(
                     "VID_3837&PID_1015" => {
                         let product = read_product();
                         match product.trim_end_matches(" 2.4g") {
-                            "mchose k87 v3" => "迈从 K87 V3 2.4G 接收器",
+                            "mchose k87 v3" => K87_RECEIVER,
                             "mchose g87 v3" => "迈从 G87 V3 2.4G 接收器",
                             "mchose g98 v3" => "迈从 G98 V3 2.4G 接收器",
                             _ => "迈从 2.4G 键盘接收器",
@@ -192,9 +209,9 @@ fn receiver_snapshot_with_metadata(
                     },
                     "VID_046D&PID_C53F" => match read_product().as_str() {
                         "hw098sc-2" | "bow hw098sc-2" | "航世 hw098sc-2" => "航世 HW098SC-2 2.4G 接收器",
-                        _ => listed,
+                        product => lightspeed_name(product).unwrap_or(listed),
                     },
-                    "VID_046D&PID_C54D" => superlight_name(&read_product()).unwrap_or(listed),
+                    "VID_046D&PID_C54D" | "VID_046D&PID_C539" => lightspeed_name(&read_product()).unwrap_or(listed),
                     _ => listed,
                 }
             };
@@ -495,7 +512,8 @@ fn worker_receiver(id: &str) -> Option<halo_worker::Receiver> {
 }
 
 fn enhancement_receiver(device: &Device) -> Option<halo_worker::Receiver> {
-    if super::xbox::adapter(&device.id) {
+    // 旧版增强组件只认识同 ID 的黑爵键盘，不能用它覆盖已确认的 M721。
+    if super::xbox::adapter(&device.id) || device.name == M721_RECEIVER {
         return None;
     }
     let target = worker_receiver(&device.id)?;
@@ -783,6 +801,74 @@ mod tests {
         product_name: impl Fn(&str) -> Option<String>,
     ) -> Vec<Device> {
         receiver_snapshot_with_metadata(pack, instances, product_name, |_| None)
+    }
+
+    #[test]
+    fn shared_8fff_receiver_never_assumes_the_keyboard_from_an_old_pack() {
+        let old = Package::parse(r#"{
+            "id":"daozai.wireless-receivers","api_version":2,"version":"1.5.46",
+            "receivers":[{"vid":"1A2C","pid":"8FFF","name":"黑爵 AK820 MAX PLUS 2.4G 接收器"}]
+        }"#.as_bytes()).unwrap();
+        for (product, expected, icon) in [
+            ("MACHENIKE M721", "机械师 M721 2.4G 鼠标接收器", Some(DeviceKind::Mouse)),
+            ("AJAZZ AK820 MAX PLUS", "黑爵 AK820 MAX PLUS 2.4G 键盘接收器", Some(DeviceKind::Keyboard)),
+            ("2.4G Receiver", "1A2C:8FFF 共用 2.4G 接收器", None),
+            ("M721 Pro", "1A2C:8FFF 共用 2.4G 接收器", None),
+        ] {
+            let devices = receiver_snapshot_with_product(Some(&old), [r"USB\VID_1A2C&PID_8FFF\TEST"], |_| Some(product.into()));
+            assert_eq!(devices[0].name, expected);
+            assert_eq!(devices[0].receiver_icon_kind, icon);
+            assert!(devices[0].reading.is_none());
+            assert_eq!(enhancement_receiver(&devices[0]).is_some(), icon != Some(DeviceKind::Mouse));
+            let mut poller = usb_battery::Poller::new();
+            poller.sync(&devices, Some(&old), Instant::now(), true);
+            assert_eq!(poller.protocol(&devices[0].id).is_some(), icon == Some(DeviceKind::Mouse));
+        }
+    }
+
+    #[test]
+    fn shared_product_ids_only_select_the_matching_native_reader() {
+        use super::super::compat::BatteryProtocol::{MchoseK87V3, ZhuAudioZg4};
+        for (hardware, product, expected) in [
+            ("3837&PID_1015", "MCHOSE K87 V3 2.4G", Some(MchoseK87V3)),
+            ("3837&PID_1015", "MCHOSE G87 V3 2.4G", None),
+            ("3837&PID_1015", "MCHOSE G98 V3 2.4G", None),
+            ("3654&PID_5055", "ZhuAudio ZG4", Some(ZhuAudioZg4)),
+            ("3654&PID_5055", "USB Audio", None),
+            ("046D&PID_C53F", "BOW HW098SC-2", None),
+        ] {
+            let id = format!(r"USB\VID_{hardware}\TEST");
+            let devices = receiver_snapshot_with_product(None, [id.as_str()], |_| Some(product.into()));
+            let mut poller = usb_battery::Poller::new();
+            poller.sync(&devices, None, Instant::now(), true);
+            assert_eq!(poller.protocol(&devices[0].id), expected, "{product}");
+        }
+    }
+
+    #[test]
+    fn feedback_receivers_are_available_without_a_pack_and_ignore_wired_ids() {
+        let devices = receiver_snapshot_with_product(None, [
+            r"USB\VID_38A6&PID_28FD\L9", r"USB\VID_373B&PID_1067\NK",
+            r"USB\VID_24AE&PID_1473\VT9", r"USB\VID_3654&PID_5055\ZG4",
+            r"USB\VID_38B1&PID_3419\IKF", r"USB\VID_089D&PID_062F\SC580",
+            r"USB\VID_088D&PID_062E\CABLE", r"USB\VID_3554&PID_F515\CABLE",
+        ], |id| {
+            if id.ends_with("ZG4") { Some("ZhuAudio ZG4".into()) }
+            else if id.ends_with("L9") { Some("AULA Receiver".into()) }
+            else { None }
+        });
+        assert_eq!(devices.len(), 6);
+        for device in &devices {
+            let headset = device.id.ends_with("ZG4") || device.id.ends_with("IKF");
+            assert_eq!(device.receiver_icon_kind, Some(if headset {DeviceKind::Headphones} else {DeviceKind::Mouse}), "{}", device.name);
+            assert!(device.reading.is_none());
+        }
+        let mut battery = usb_battery::Poller::new();
+        battery.sync(&devices, None, Instant::now(), false);
+        for device in devices {
+            let identified_only = device.id.ends_with("SC580");
+            assert_eq!(battery.protocol(&device.id).is_some(), !identified_only, "{}", device.id);
+        }
     }
 
     #[test]

@@ -64,21 +64,31 @@ impl Drop for ReadSlot {
 fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
     use BatteryProtocol::*;
     match protocol {
-        CompXKeyboard | VgnV98Pro => Some(DeviceKind::Keyboard),
+        CompXKeyboard | VgnV98Pro | MchoseK87V3 => Some(DeviceKind::Keyboard),
         Haute4ds | BeitongKp40e => Some(DeviceKind::Gamepad),
         InphicIn10 | InphicOm6239 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax
-        | AlienwareAw610m => {
+        | AlienwareAw610m | RapooVt9MaxV2 | AulaSc580 | AulaL9 | MachenikeM721 => {
             Some(DeviceKind::Mouse)
         }
-        HyperXCloudIiCore | HyperXCloudIiiS | HyperXCloudAlpha2 | SteelSeriesNova7 | SteelSeriesNovaElite => {
+        HyperXCloudIiCore | HyperXCloudIiiS | HyperXCloudAlpha2 | SteelSeriesNova7 | SteelSeriesNovaElite | IkfV11 | ZhuAudioZg4 => {
             Some(DeviceKind::Headphones)
         }
         CompX => match id.strip_prefix("usb:USB\\")?.split_once('\\')?.0 {
-            "VID_373B&PID_11D9" | "VID_373B&PID_1278" => Some(DeviceKind::Mouse),
+            "VID_373B&PID_11D9" | "VID_373B&PID_1278" | "VID_373B&PID_1067" => Some(DeviceKind::Mouse),
             _ => None,
         },
         LogitechHidpp20 => None,
     }
+}
+
+// C53F 也被航世键盘使用。罗技的完整厂商接口组合来自 #267 的 G304 反馈。
+fn lightspeed_c53f(name: &str, usages: &[(Option<u8>, u16, u16)]) -> bool {
+    !name.contains("HW098SC-2") && usages.contains(&(Some(1), 0xffbc, 0x88))
+        && [1, 2, 4].iter().all(|&u| usages.contains(&(Some(2), 0xff00, u)))
+}
+
+fn sc580_interface(usages: &[(Option<u8>, u16, u16)]) -> bool {
+    usages.contains(&(Some(2), 0xff02, 0)) && !usages.iter().any(|&(_, p, u)| (p, u) == (0xff01, 0x10))
 }
 
 struct Target {
@@ -113,7 +123,7 @@ impl Target {
     }
 
     fn defer_idle_keyboard(&mut self, now: Instant, idle_seconds: fn() -> f64) -> bool {
-        if self.protocol != BatteryProtocol::CompXKeyboard || self.match_started.is_some() || idle_seconds() < 30.0 {
+        if !matches!(self.protocol, BatteryProtocol::CompXKeyboard | BatteryProtocol::MchoseK87V3) || self.match_started.is_some() || idle_seconds() < 30.0 {
             return false;
         }
         self.next_read = now + RETRY_INTERVAL;
@@ -133,7 +143,7 @@ impl Target {
         });
         if fresh {
             self.match_started = None;
-            self.next_read = now + if self.protocol == BatteryProtocol::CompXKeyboard {
+            self.next_read = now + if matches!(self.protocol, BatteryProtocol::CompXKeyboard | BatteryProtocol::MchoseK87V3) {
                 COMPX_KEYBOARD_INTERVAL
             } else {
                 POLL_INTERVAL
@@ -186,6 +196,22 @@ impl Poller {
                 Some(BatteryProtocol::Haute4ds)
             } else if hardware == "VID_20BC&PID_5195" {
                 Some(BatteryProtocol::BeitongKp40e)
+            } else if hardware == "VID_24AE&PID_1473" {
+                Some(BatteryProtocol::RapooVt9MaxV2)
+            } else if hardware == "VID_38A6&PID_28FD" {
+                Some(BatteryProtocol::AulaL9)
+            } else if hardware == "VID_1A2C&PID_8FFF" {
+                (device.name == super::receivers::M721_RECEIVER).then_some(BatteryProtocol::MachenikeM721)
+            } else if hardware == "VID_38B1&PID_3419" {
+                Some(BatteryProtocol::IkfV11)
+            } else if hardware == "VID_3654&PID_5055" {
+                (device.name == super::receivers::ZG4_RECEIVER).then_some(BatteryProtocol::ZhuAudioZg4)
+            } else if hardware == "VID_3837&PID_1015" {
+                (device.name == super::receivers::K87_RECEIVER).then_some(BatteryProtocol::MchoseK87V3)
+            } else if hardware == "VID_089D&PID_062F" {
+                sc580_interface(&super::usb_hid::interface_usages(&device.id)).then_some(BatteryProtocol::AulaSc580)
+            } else if hardware == "VID_046D&PID_C53F" {
+                lightspeed_c53f(&device.name, &super::usb_hid::interface_usages(&device.id)).then_some(BatteryProtocol::LogitechHidpp20)
             } else if hardware == "VID_320F&PID_5088" && device.name == super::receivers::V98_PRO_RECEIVER {
                 Some(BatteryProtocol::VgnV98Pro)
             } else {
@@ -268,7 +294,8 @@ impl Poller {
                     };
                     let (tx, rx) = mpsc::channel();
                     let (protocol, read) = (target.protocol, self.read);
-                    let identify = device.reading.is_none() && device.id.starts_with(r"usb:USB\VID_046D&PID_C54D\");
+                    let identify = device.reading.is_none() && protocol == BatteryProtocol::LogitechHidpp20
+                        && matches!(device.id.split('\\').nth(1), Some("VID_046D&PID_C54D" | "VID_046D&PID_C539" | "VID_046D&PID_C53F"));
                     let worker = thread::Builder::new()
                         .name("daozai-usb-battery".into())
                         .spawn(move || {
@@ -277,12 +304,14 @@ impl Poller {
                                 .battery
                                 .filter(|(percent, _)| *percent <= 100)
                                 .map(|(percent, charging)| {
-                                    BatteryReading::new(
+                                    let mut sample = BatteryReading::new(
                                         percent,
                                         BatterySource::UsbReceiver,
                                         Instant::now(),
                                         charging,
-                                    )
+                                    );
+                                    sample.approximate = result.approximate;
+                                    sample
                                 });
                             let _ = tx.send(TargetUpdate {
                                 reading,
@@ -349,6 +378,18 @@ mod tests {
         for device in &devices[6..] {
             assert_eq!(poller.protocol(&device.id), None, "{}", device.id);
         }
+    }
+
+    #[test]
+    fn c53f_and_sc580_require_their_own_vendor_collections() {
+        let signature = [(Some(1), 0xffbc, 0x88), (Some(2), 0xff00, 1),
+            (Some(2), 0xff00, 2), (Some(2), 0xff00, 4)];
+        assert!(lightspeed_c53f("USB Receiver", &signature));
+        assert!(!lightspeed_c53f("航世 HW098SC-2 2.4G 接收器", &signature));
+        assert!(!lightspeed_c53f("USB Receiver", &signature[1..]));
+        assert!(!lightspeed_c53f("USB Receiver", &[(Some(0), 1, 6)]));
+        assert!(sc580_interface(&[(Some(2), 0xff02, 0)]));
+        assert!(!sc580_interface(&[(Some(1), 0xff01, 0x10)]));
     }
 
     #[test]
@@ -469,7 +510,8 @@ mod tests {
         for protocol in [CompX, CompXKeyboard, VgnV98Pro, InphicIn10, InphicOm6239,
             LogitechHidpp20, EndgameXm2we, HyperXCloudIiCore, HyperXCloudIiiS,
             HyperXCloudAlpha2, SteelSeriesNova7, SteelSeriesNovaElite, MouseFeature83,
-            Vaxee4k, MchoseM7Ultra, MchoseA5ProMax, Haute4ds, BeitongKp40e, AlienwareAw610m] {
+            Vaxee4k, MchoseM7Ultra, MchoseA5ProMax, Haute4ds, BeitongKp40e, AlienwareAw610m,
+            RapooVt9MaxV2, AulaSc580, AulaL9, MachenikeM721, IkfV11, ZhuAudioZg4, MchoseK87V3] {
             poller.targets.insert(format!("{protocol:?}"), Target::new(protocol, start));
         }
         let complete = |target: &mut Target, now, reading| {
@@ -487,8 +529,13 @@ mod tests {
             assert!(target.next_read < end);
             let fresh = BatteryReading::new(0, BatterySource::UsbReceiver, retry, None);
             complete(target, retry, Some(fresh));
-            let interval = if target.protocol == CompXKeyboard { COMPX_KEYBOARD_INTERVAL } else { POLL_INTERVAL };
+            let interval = if matches!(target.protocol, CompXKeyboard | MchoseK87V3) { COMPX_KEYBOARD_INTERVAL } else { POLL_INTERVAL };
             assert_eq!(target.next_read, retry + interval);
+            if target.protocol == MchoseK87V3 {
+                assert!(target.defer_idle_keyboard(retry + interval, || 30.0));
+                target.match_started = Some(retry + interval);
+                assert!(!target.defer_idle_keyboard(retry + interval, || 30.0));
+            }
         }
         poller.refresh(retry);
         poller.invalidate("CompXKeyboard");
