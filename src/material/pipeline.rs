@@ -50,6 +50,7 @@ pub(super) struct Pipeline {
     sampler: wgpu::Sampler,
     pub(super) needs_backdrop: bool,
     pub(super) animated_overlay: bool,
+    pub(super) upload_time: std::time::Duration,
     backdrop: Option<BackdropTexture>,
 }
 
@@ -161,6 +162,7 @@ impl Pipeline {
                 sampler,
                 needs_backdrop,
                 animated_overlay,
+                upload_time: std::time::Duration::ZERO,
                 backdrop: None,
             }
         })
@@ -216,8 +218,10 @@ impl Pipeline {
         let [w, h] = [width as f32, height as f32];
         frame.tex = [w, h, w, h];
         frame.count[1] = dock_code(dock);
+        self.upload_time = std::time::Duration::ZERO;
         with_error_scopes(&self.device, || {
             if backdrop.revision != Some(revision) {
+                let start = std::time::Instant::now();
                 self.queue.write_texture(
                     backdrop.texture.as_image_copy(),
                     pixels,
@@ -228,6 +232,7 @@ impl Pipeline {
                     },
                     size,
                 );
+                self.upload_time = start.elapsed();
             }
             self.queue
                 .write_buffer(&self.uniform, 0, frame.uniform_bytes());

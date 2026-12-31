@@ -980,6 +980,8 @@ pub struct App {
     pub material_capture_forced: bool,
     #[cfg(all(windows, feature = "sdk-material"))]
     pub material_active_id: Option<String>,
+    #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
+    pub material_recovery: crate::material::Recovery,
     #[cfg(all(windows, feature = "sdk-material"))]
     material_appearance: crate::material::Appearance,
     /// 本次运行实际使用兼容渲染（Direct3D 12）；设置里的开关与它不同时提示重启。
@@ -1343,6 +1345,8 @@ impl App {
             material_capture_forced: false,
             #[cfg(all(windows, feature = "sdk-material"))]
             material_active_id: None,
+            #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
+            material_recovery: Default::default(),
             #[cfg(all(windows, feature = "sdk-material"))]
             material_appearance: Default::default(),
             todos: model::TodoList::load(),
@@ -1548,6 +1552,19 @@ impl App {
 
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
     pub fn material_preview_active(&self) -> bool { self.plugins.previewing_material() }
+
+    #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
+    pub fn pause_material(&mut self, now: std::time::Instant, error: &str) {
+        let delay = self.material_recovery.pause(now);
+        if let Some(delay) = delay {
+            crate::material::log(&format!("材质已暂停，{} 秒后重试：{error}", delay.as_secs()));
+            self.say(crate::tr!("材质绘制超时，{} 秒后重试", "Material paused. Retrying in {}s."; delay.as_secs()));
+        } else {
+            crate::material::log(&format!("材质已暂停，已停止自动重试：{error}"));
+            self.alert(crate::tr!("材质已暂停", "Material paused"),
+                crate::tr!("材质多次绘制超时，已保留选择。可在外观设置中手动恢复。", "Rendering timed out repeatedly. Your selection is saved. Resume it in Appearance."), 0, false);
+        }
+    }
 
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
     pub fn deactivate_material(&mut self) -> Result<(), String> {

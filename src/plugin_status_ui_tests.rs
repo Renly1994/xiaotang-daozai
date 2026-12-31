@@ -7,6 +7,49 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "sdk-material")]
+#[test]
+fn material_timeout_keeps_the_saved_choice_and_permission_until_explicit_disable() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/liquid-glass/plugin.json");
+    let id = "cayww.liquid-glass";
+    h.app.plugins.install(&path).unwrap();
+    h.app.plugins.activate_material(Some(id), true).unwrap();
+    let profile = crate::model::config_dir().join("local-plugins");
+    let file = profile.join("active-material.json");
+    let original = std::fs::read(&file).unwrap();
+    let now = std::time::Instant::now();
+    for secs in [0, 10, 70] {
+        h.app.pause_material(now + Duration::from_secs(secs), "材质通道连续 120 帧超过 4 ms");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(h.app.material_spec().unwrap().id, id);
+    }
+    let restored = crate::sdk_spike::LocalPlugins::open(profile);
+    assert_eq!(restored.selected_material_id(), Some(id));
+    h.app.settings.render_compat = true;
+    h.app.open_settings();
+    h.app.settings_tab = crate::extras::SETTINGS_TAB_APPEARANCE;
+    let size = egui::vec2(740., 660.);
+    for _ in 0..3 { render_settings(&mut h, size, vec![]); }
+    let output = render_settings(&mut h, size, vec![]);
+    let pos = output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "恢复材质" && s.clip_rect.contains_rect(t.visual_bounding_rect()) =>
+            Some(t.visual_bounding_rect().center()),
+        _ => None,
+    }).expect("暂停后应可从外观页手动恢复");
+    for pressed in [true, false] {
+        render_settings(&mut h, size, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default()
+        }]);
+    }
+    assert!(!h.app.material_recovery.paused(now));
+    assert_eq!(h.app.material_spec().unwrap().id, id);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    h.app.deactivate_material().unwrap();
+    assert!(h.app.material_spec().is_none());
+}
+
 fn install(h: &mut H, profile: &Path, id: &str, name: &str, data: &Value) {
     let source = profile.join(id).join("status.json");
     fs::create_dir_all(source.parent().unwrap()).unwrap();

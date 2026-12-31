@@ -239,10 +239,22 @@ impl Shell {
         let spec = self.app.material_spec();
         let id = spec.as_ref().map(|spec| spec.id);
         let changed = id != self.material_requested_id.as_deref();
-        if changed {
+        let spec = if changed {
             self.material_requested_id = id.map(str::to_owned);
             self.material_failed = false;
-        }
+            self.app.material_recovery.reset();
+            self.app.material_spec()
+        } else {
+            let now = Instant::now();
+            if self.app.material_recovery.paused(now) {
+                // 立即重绘会覆盖先前的定时请求，空闲帧也须保留下一次重试。
+                if let Some(at) = self.app.material_recovery.retry_at() {
+                    schedule_repaint(ctx, at.saturating_duration_since(now));
+                }
+                return;
+            }
+            spec
+        };
         // 通用设置的兼容渲染开关在重启时切换后端，期间沿用当前已加载的材质。
         let Some(spec) = spec.filter(|spec| spec.id == daozai::material::GLASS_LENS_ID
             || self.app.settings.render_compat || self.app.material_active_id.as_deref() == Some(spec.id)) else {
@@ -1367,9 +1379,13 @@ impl eframe::App for Shell {
             match material.finish(ctx, window, &mut out, env.t, env.desktop_cursor, env.interaction_interval) {
                 Ok(delay) => {
                     self.app.material_capture_forced |= material.capture_ready();
+                    #[cfg(feature = "sdk-js")]
+                    if material.budget_recovered() { self.app.material_recovery.reset(); }
                     if let Some(delay) = delay { schedule_repaint(ctx, delay); }
                 }
                 Err(error) => {
+                    #[cfg(feature = "sdk-js")]
+                    let over_budget = material.over_budget();
                     self.material = None;
                     let active = self.app.material_active_id.take();
                     #[cfg(feature = "sdk-js")]
@@ -1377,12 +1393,24 @@ impl eframe::App for Shell {
                     #[cfg(not(feature = "sdk-js"))]
                     let installed = active.is_some();
                     #[cfg(feature = "sdk-js")]
+                    let pause = installed && over_budget && !self.app.material_preview_active();
+                    #[cfg(not(feature = "sdk-js"))]
+                    let pause = false;
+                    #[cfg(feature = "sdk-js")]
                     if active.is_some() {
                         self.material_source = None;
-                        self.material_failed = true;
+                        self.material_failed = !pause;
                     }
                     Self::restore_capture_preference(&mut self.app, self.native.as_mut());
-                    disable_material(&mut self.app, ctx, error, installed);
+                    if pause {
+                        #[cfg(feature = "sdk-js")]
+                        {
+                            ctx.request_repaint();
+                            self.app.pause_material(Instant::now(), &error);
+                        }
+                    } else {
+                        disable_material(&mut self.app, ctx, error, installed);
+                    }
                 }
             }
         }

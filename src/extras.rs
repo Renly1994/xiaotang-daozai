@@ -4128,6 +4128,14 @@ impl App {
                                     self.pending.push(Cmd::RestartApp);
                                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 }
+                                if self.material_recovery.paused(std::time::Instant::now()) && self.settings.render_compat
+                                    && self.plugins.selected_material_id().is_some() && !skin.is_lens() {
+                                    settings_hint(ui,crate::tr!("材质绘制超时，已暂时使用普通外观。", "Rendering timed out. The material is paused."));
+                                    if ui.button(crate::tr!("恢复材质", "Resume material")).clicked() {
+                                        self.material_recovery.reset();
+                                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                    }
+                                }
                             }
                             #[cfg(feature="sdk-js")]
                             self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Icon,None);

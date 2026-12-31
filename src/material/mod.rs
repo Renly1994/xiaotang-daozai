@@ -75,7 +75,7 @@ pub fn report_run_failure(result: &eframe::Result<()>) -> bool {
     }
 }
 
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     crate::resources::append_log(
         &crate::model::config_dir().join("diagnostics"),
         "material",
@@ -218,18 +218,54 @@ impl Cadence {
     }
 }
 
+/// 只限制本次选择的自动恢复次数，不改动已保存的材质和授权。
 #[derive(Default)]
-struct Budget(u32);
+pub struct Recovery {
+    timeouts: u8,
+    retry_at: Option<Instant>,
+}
+
+impl Recovery {
+    pub fn pause(&mut self, now: Instant) -> Option<Duration> {
+        let delay = match self.timeouts {
+            0 => Some(Duration::from_secs(10)),
+            1 => Some(Duration::from_secs(60)),
+            _ => None,
+        };
+        self.timeouts = self.timeouts.saturating_add(1);
+        self.retry_at = delay.map(|delay| now + delay);
+        delay
+    }
+
+    pub fn paused(&self, now: Instant) -> bool {
+        self.timeouts > 0 && self.retry_at.is_none_or(|at| now < at)
+    }
+
+    pub fn retry_at(&self) -> Option<Instant> { self.retry_at }
+
+    pub fn reset(&mut self) { *self = Self::default(); }
+}
+
+#[derive(Default)]
+struct Budget {
+    slow: u32,
+    healthy: u32,
+}
 
 impl Budget {
     fn exceeded(&mut self, elapsed: Duration) -> bool {
         if elapsed > Duration::from_millis(4) {
-            self.0 += 1;
+            self.slow += 1;
+            self.healthy = 0;
         } else {
-            self.0 = 0;
+            self.slow = 0;
+            self.healthy = self.healthy.saturating_add(1);
         }
-        self.0 >= 120
+        self.tripped()
     }
+
+    fn tripped(&self) -> bool { self.slow >= 120 }
+    fn recovered(&self) -> bool { self.healthy == 120 }
 }
 
 struct Motion {
@@ -460,6 +496,7 @@ impl Runtime {
             Some(at) => started >= at,
             None => self.screen != Some(geometry.screen) || self.cadence.remaining(started, interval).is_zero(),
         };
+        let capture_start = Instant::now();
         let plate = if !needs_backdrop {
             self.cadence.last_sample = Some(started);
             None
@@ -470,6 +507,7 @@ impl Runtime {
         } else {
             backdrop.current(geometry)
         };
+        let capture_time = capture_start.elapsed();
 
         let mut light_changing = false;
         let has_plate = plate.is_some();
@@ -517,16 +555,21 @@ impl Runtime {
             if self.options.builtin_lens && !has_plate {
                 frame.params[0][1] = 1.0;
             }
-            Some(self.pipeline.callback(viewport, frame, plate, layer.dock)?)
+            let submit_start = Instant::now();
+            let shape = self.pipeline.callback(viewport, frame, plate, layer.dock)?;
+            Some((shape, submit_start.elapsed()))
         } else {
             self.pipeline.clear_backdrop();
             None
         };
 
         self.ready = !needs_backdrop || has_plate;
-        if let Some(shape) = shape {
-            if self.budget.exceeded(started.elapsed()) {
-                return Err("材质通道连续 120 帧超过 4 ms".into());
+        if let Some((shape, submit_time)) = shape {
+            let elapsed = started.elapsed();
+            if self.budget.exceeded(elapsed) {
+                let upload = self.pipeline.upload_time;
+                let submit = submit_time.saturating_sub(upload);
+                return Err(format!("材质通道连续 120 帧超过 4 ms，末帧 CPU 总计 {elapsed:.2?}，底片采集 {capture_time:.2?}，纹理上传 {upload:.2?}，绘制回调准备 {submit:.2?}"));
             }
             // 有底片时，透镜接管旧底色的位置，让边缘透明处直接接到桌面。
             let slot = if self.options.builtin_lens && has_plate {
@@ -560,6 +603,10 @@ impl Runtime {
             delay
         }))
     }
+
+    pub fn over_budget(&self) -> bool { self.budget.tripped() }
+
+    pub fn budget_recovered(&self) -> bool { self.budget.recovered() }
 
     pub fn report_failure(error: &str) {
         log(&format!("材质已停用，退回普通绘制：{error}"));
@@ -641,6 +688,39 @@ mod tests {
             assert!(!budget.exceeded(slow));
         }
         assert!(budget.exceeded(slow));
+    }
+
+    #[test]
+    fn material_timeouts_back_off_stop_and_allow_manual_recovery() {
+        let mut recovery = Recovery::default();
+        let now = Instant::now();
+        assert!(!recovery.paused(now));
+        assert_eq!(recovery.pause(now), Some(Duration::from_secs(10)));
+        assert!(recovery.paused(now + Duration::from_secs(9)));
+        let next = now + Duration::from_secs(10);
+        assert_eq!(recovery.retry_at(), Some(next));
+        assert!(!recovery.paused(next));
+        assert_eq!(recovery.pause(next), Some(Duration::from_secs(60)));
+        let last = next + Duration::from_secs(60);
+        assert!(!recovery.paused(last));
+        assert_eq!(recovery.pause(last), None);
+        assert_eq!(recovery.retry_at(), None);
+        assert!(recovery.paused(last + Duration::from_secs(86_400)));
+        recovery.reset();
+        assert!(!recovery.paused(last));
+    }
+
+    #[test]
+    fn material_retry_requires_a_sustained_healthy_run_to_reset() {
+        let mut budget = Budget::default();
+        let fast = Duration::from_millis(4);
+        for _ in 0..119 { budget.exceeded(fast); }
+        assert!(!budget.recovered());
+        budget.exceeded(Duration::from_millis(5));
+        for _ in 0..119 { budget.exceeded(fast); }
+        assert!(!budget.recovered());
+        budget.exceeded(fast);
+        assert!(budget.recovered());
     }
 
     #[test]
