@@ -332,8 +332,7 @@ impl Reading {
 pub(crate) enum GpuPowerKind { Board, Package, Core }
 
 impl Reading {
-    pub(crate) fn available_resident_metrics(&self, mut mask: u16) -> u16 {
-        if self.gpu_watts.is_none() { mask &= !Metric::GpuPower.bit(); }
+    pub(crate) fn available_resident_metrics(&self, mask: u16) -> u16 {
         mask
     }
 }
@@ -604,15 +603,17 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn resident_power_metrics_keep_cpu_slot_and_hide_absent_gpu() {
+fn resident_power_metrics_keep_cpu_and_gpu_slots() {
     let mask = Metric::Cpu.bit() | Metric::CpuPower.bit() | Metric::GpuPower.bit();
     let order = [Metric::GpuPower, Metric::CpuPower, Metric::Cpu];
-    assert_eq!(Reading::default().available_resident_metrics(mask), Metric::Cpu.bit() | Metric::CpuPower.bit());
+    let absent = Reading::default().available_resident_metrics(mask);
+    assert_eq!(absent, mask);
     let reading = Reading { gpu_watts: Some(60.), ..Default::default() };
     let shown = reading.available_resident_metrics(mask);
     assert_eq!(shown, mask);
-    assert_eq!(BarStyle::custom_columns(shown, &order).map(|c| c.0).collect::<Vec<_>>(),
+    assert_eq!(BarStyle::custom_columns(absent, &order).map(|c| c.0).collect::<Vec<_>>(),
         [Metric::GpuPower, Metric::CpuPower, Metric::Cpu]);
+    assert_eq!(BarStyle::Custom.side_height(absent, &order), 69.);
     assert_eq!(BarStyle::Custom.side_height(shown, &order), 69.);
 }
 
