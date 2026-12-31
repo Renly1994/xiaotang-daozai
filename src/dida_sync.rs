@@ -1148,6 +1148,8 @@ fn fetch_remote(api: &mut dyn DidaApi, state: &mut SyncStateFile, cfg: &SyncConf
         }
         Ok(())
     };
+    let mut fetched_inbox = false;
+    let mut fetched_projects = HashSet::new();
     let inbox_id = state.inbox_project_id.as_deref();
     let skip_inbox = cfg.is_project_excluded(inbox_id.unwrap_or("inbox"), inbox_id);
     // An older state can contain a concrete Inbox ID without the alias cache.
@@ -1165,7 +1167,12 @@ fn fetch_remote(api: &mut dyn DidaApi, state: &mut SyncStateFile, cfg: &SyncConf
         }
         let inbox_id = state.inbox_project_id.as_deref();
         let project = inbox_id.unwrap_or("inbox");
-        if !cfg.is_project_excluded(project, inbox_id) { collect(inbox, project)?; }
+        if !cfg.is_project_excluded(project, inbox_id) {
+            collect(inbox, project)?;
+            fetched_inbox = true;
+            fetched_projects.insert("inbox".to_owned());
+            if let Some(id) = inbox_id { fetched_projects.insert(id.to_owned()); }
+        }
     }
     let inbox_id = state.inbox_project_id.as_deref();
     for project in state.projects.iter().filter(|p| !p.closed && p.kind != "NOTE"
@@ -1173,9 +1180,21 @@ fn fetch_remote(api: &mut dyn DidaApi, state: &mut SyncStateFile, cfg: &SyncConf
         && !cfg.is_project_excluded(&p.id, inbox_id)).take(20)
     {
         collect(api.get_project_data(&project.id)?, &project.id)?;
+        fetched_projects.insert(project.id.clone());
     }
+    let is_inbox = |pid: &str| {
+        pid == "inbox"
+            || Some(pid) == inbox_id
+            || (inbox_id.is_none() && pid.starts_with("inbox")
+                && !state.projects.iter().any(|p| p.id == pid))
+    };
     // Absence from /data alone is never proof of deletion. Completed tasks
     // disappear from it, and tasks may have moved to a different list.
+    // However, Dida365 Open API v1 returns HTTP 200 with status == 0 and no
+    // deleted flag when GET /project/{pid}/task/{tid} queries a task in Trash.
+    // If we just fetched that task's own project /data and it was absent, a
+    // status == 0 response still pointing at the same fetched project means
+    // the task was trashed.
     for m in &state.mappings {
         if m.tombstone || cfg.is_project_excluded(&m.project_id, inbox_id) { continue; }
         // With exclusions, a missing row could have moved into a disabled
@@ -1186,6 +1205,11 @@ fn fetch_remote(api: &mut dyn DidaApi, state: &mut SyncStateFile, cfg: &SyncConf
         if let Some(mut task) = api.get_task(&m.project_id, id)? {
             if task.id != *id { return Err(ApiError::invalid_response()); }
             if task.project_id.is_empty() { task.project_id.clone_from(&m.project_id); }
+            let same_project = task.project_id == m.project_id
+                || (is_inbox(&task.project_id) && is_inbox(&m.project_id));
+            let project_fetched = fetched_projects.contains(&task.project_id)
+                || (fetched_inbox && is_inbox(&task.project_id));
+            if task.status == 0 && same_project && project_fetched { continue; }
             remote.insert(id.clone(), task);
         }
     }
@@ -1656,6 +1680,8 @@ mod tests {
     #[derive(Default)]
     struct MockDidaApi {
         tasks: HashMap<String, DidaTask>,
+        trashed: HashSet<String>,
+        empty_inbox_project: bool,
         offline: bool,
         empty_create: bool,
         fail_read_once: bool,
@@ -1696,11 +1722,18 @@ mod tests {
                 WORK => (WORK, "Work"),
                 _ => panic!("unexpected project read: {id}"),
             };
-            Ok(DidaProjectData {
-                project: Some(DidaProject {
+            let project = if id == "inbox" && self.empty_inbox_project {
+                None
+            } else {
+                Some(DidaProject {
                     id: project_id.into(), name: name.into(), closed: false, kind: "TASK".into(),
-                }),
-                tasks: self.tasks.values().filter(|t| t.status == 0 && t.project_id == project_id).cloned().collect(),
+                })
+            };
+            Ok(DidaProjectData {
+                project,
+                tasks: self.tasks.values()
+                    .filter(|t| t.status == 0 && t.project_id == project_id && !self.trashed.contains(&t.id))
+                    .cloned().collect(),
             })
         }
 
@@ -1977,6 +2010,57 @@ mod tests {
         api.tasks.insert("a".into(), task("a")); // stale listing after deletion
         assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
         assert_eq!(api.creates, 0);
+        assert!(api.deletes.is_empty());
+    }
+
+    #[test]
+    fn trashed_tasks_omitted_from_project_data_are_deleted_locally() {
+        let store = Store::new();
+        let ev = DidaTask {
+            project_id: WORK.into(),
+            start_date: Some(DATE.into()),
+            due_date: Some("2026-12-30T10:30:00+0800".into()),
+            is_all_day: Some(false),
+            ..task("ev_trash")
+        };
+        let inbox_todo = task("inbox_trash");
+        let edit_vs_trash = task("edit_trash");
+        let closed_keep = task("closed_keep");
+        let mut api = MockDidaApi::with(vec![ev, inbox_todo, edit_vs_trash, closed_keep]);
+        let mut local = import(&store, &mut api);
+        assert_eq!((local.events.len(), local.todos.len()), (1, 3));
+
+        // Simulate Dida365 Open API v1 Trash behavior: tasks disappear from
+        // /project/{pid}/data, while GET /project/{pid}/task/{tid} still
+        // returns HTTP 200 with status == 0 and the same projectId.
+        api.trashed.insert("ev_trash".into());
+        api.trashed.insert("inbox_trash".into());
+        api.trashed.insert("edit_trash".into());
+        api.empty_inbox_project = true;
+        // Move closed_keep into an unfetched closed project: must NOT be deleted.
+        api.tasks.get_mut("closed_keep").unwrap().project_id = "closed".into();
+        // Edit edit_trash locally concurrently: local edit must survive as a new task.
+        let edit_idx = local.todos.iter().position(|t| t.text == "Task edit_trash").unwrap();
+        let trash_id = local.todos.iter().find(|t| t.text == "Task inbox_trash").unwrap().sync_id.clone().unwrap();
+        local.todos[edit_idx].text = "survive trash".into();
+
+        let delta = store.sync(&mut api, &local).unwrap().delta;
+        assert_eq!(delta.event_deletes, vec!["dida-ev_trash".to_owned()]);
+        assert_eq!(delta.todo_deletes, vec![trash_id]);
+        assert!(delta.event_upserts.is_empty());
+        assert_eq!(api.creates, 1);
+        assert_eq!(api.tasks["new1"].title, "survive trash");
+
+        let state = store.state();
+        let ev_m = state.mappings.iter().find(|m| m.local_id == "dida-ev_trash").unwrap();
+        assert!(ev_m.tombstone);
+        let closed_m = state.mappings.iter().find(|m| m.dida_task_id.as_deref() == Some("closed_keep")).unwrap();
+        assert!(!closed_m.tombstone && closed_m.project_id == "closed");
+
+        // Next sync must stay quiet and never re-import the trashed event.
+        local.events.clear();
+        local.todos.retain(|t| t.text != "Task inbox_trash");
+        assert!(store.sync(&mut api, &local).unwrap().delta.is_empty());
         assert!(api.deletes.is_empty());
     }
 
