@@ -3544,7 +3544,7 @@ impl App {
         self.performance.tick_requested(self.module_on(PERFORMANCE_PAGE),performance_visible,performance_detail,self.settings.performance_temperature,resident_power,&ctx);
         // 鼠标移开收起再移回来，接着看刚才的详情；切到别的页面才回到设置里的起始页。
         if self.page!=PERFORMANCE_PAGE {self.performance.view=None;}
-        if self.performance_on_bar() {layout.add_performance(self.settings.performance_bar.width(self.live_performance_metrics(),&self.settings.performance_metric_order));}
+        if self.performance_on_bar() {layout.add_performance(self.settings.performance_bar.width(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order));}
         for (position,extra) in self.quota_balance_layout(&ctx){layout.balance_tail(position,extra);}
         let resident_day=if self.settings.resident_date==model::ResidentDate::Off {None}else{
             chrono::NaiveDate::parse_from_str(shown_time(env).1,"%Y-%m-%d").ok()

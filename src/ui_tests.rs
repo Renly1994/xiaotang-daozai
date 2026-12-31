@@ -15664,28 +15664,37 @@ fn resident_power_is_optional_sorted_and_persisted() {
     h.app.settings.performance_metrics = mask;
     h.app.settings.performance_metric_order = vec![Metric::GpuPower, Metric::CpuPower];
     assert!(h.app.performance_on_bar());
-    assert_eq!(h.app.live_performance_metrics(), Metric::CpuPower.bit());
     h.app.performance.latest.cpu_watts = Some(13.2);
     h.app.performance.latest.gpu_watts = Some(54.3);
     h.app.performance.latest.gpu_power_kind = Some(GpuPowerKind::Board);
     assert!(h.app.performance_on_bar());
-    let raw = egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(440.,80.))),..Default::default()};
-    let out = h.ctx.run(raw, |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let origin = egui::pos2(30., 20.);
-            let clip = Rect::from_min_size(origin, egui::vec2(380., 30.));
-            h.app.paint_performance_bar(&crate::paint::Card::new(ui, origin, clip), 190.);
+    let positions = |h: &mut H, gpu: &str| {
+        let raw = egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(440.,80.))),..Default::default()};
+        let out = h.ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let origin = egui::pos2(30., 20.);
+                let clip = Rect::from_min_size(origin, egui::vec2(380., 30.));
+                h.app.paint_performance_bar(&crate::paint::Card::new(ui, origin, clip), 190.);
+            });
         });
-    });
-    let x = |value: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(t) if t.galley.text() == value => Some(t.pos.x),
-        _ => None,
-    }).expect(value);
-    assert!(x("54.3 W") < x("13.2 W"));
+        let x = |value: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == value => Some(t.pos.x),
+            _ => None,
+        }).expect(value);
+        (x(gpu), x("13.2 W"))
+    };
+    let (gpu_x, cpu_x) = positions(&mut h, "54.3 W");
+    assert!(gpu_x < cpu_x);
     h.app.performance.latest.gpu_watts = None;
+    h.app.performance.latest.gpu_power_kind = None;
+    let (placeholder, idle_cpu_x) = positions(&mut h, "—");
+    assert!(placeholder < idle_cpu_x);
+    assert_eq!(idle_cpu_x, cpu_x);
     h.app.performance.latest.cpu_watts = None;
-    assert_eq!(h.app.live_performance_metrics(), Metric::CpuPower.bit());
     assert!(h.app.performance_on_bar());
+    h.app.settings.performance_metrics = Metric::GpuPower.bit();
+    assert!(h.app.performance_on_bar());
+    h.app.settings.performance_metrics = mask;
     h.app.settings.save();
     let loaded = crate::model::Settings::load();
     assert_eq!(loaded.performance_metrics, mask);

@@ -573,12 +573,9 @@ impl App {
     pub(crate) fn performance_bar_enabled(&self) -> bool {
         self.module_on(PERFORMANCE_PAGE) && self.settings.show_performance && !self.effective_minimal()
     }
-    pub(crate) fn live_performance_metrics(&self) -> u16 {
-        self.performance.latest.available_resident_metrics(self.settings.performance_visible_metrics())
-    }
     pub(crate) fn performance_on_bar(&self) -> bool {
         self.performance_bar_enabled()
-            && (self.settings.performance_bar != BarStyle::Custom || self.live_performance_metrics() != 0)
+            && (self.settings.performance_bar != BarStyle::Custom || self.settings.performance_visible_metrics() != 0)
     }
     /// 岛内当前显示的页面：先看岛内的临时选择，没有就用设置里的。
     fn performance_view(&self) -> View {
@@ -764,7 +761,8 @@ impl App {
         let r = &self.performance.latest;
         match style {
             BarStyle::Custom => {
-                let mask = if c.live { self.live_performance_metrics() } else { self.settings.performance_visible_metrics() };
+                // 常驻位置由用户选择决定，独显休眠时原位显示「—」。
+                let mask = self.settings.performance_visible_metrics();
                 let mut left = x - style.width(mask, order) / 2.;
                 for column in BarStyle::custom_columns(mask, order) {
                     let width = column.width();
@@ -843,7 +841,7 @@ impl App {
     }
     pub(crate) fn performance_bar(&mut self, c: &Card, x: f32) {
         self.paint_performance_bar(c, x);
-        let width = self.settings.performance_bar.width(self.live_performance_metrics(), &self.settings.performance_metric_order);
+        let width = self.settings.performance_bar.width(self.settings.performance_visible_metrics(), &self.settings.performance_metric_order);
         let hit=c.hit(x-width/2.,0.,width,30.,"performance-open");
         self.register_resident_hover_page(c,hit.interact_rect,crate::hover_navigation::HoverTarget::Page(PERFORMANCE_PAGE));
         if crate::quota_ui::bar_tooltip(hit, crate::tr!("打开系统性能", "Open Performance").into())
@@ -884,7 +882,7 @@ impl App {
         };
         match self.settings.performance_bar {
             BarStyle::Custom => {
-                let mask = self.live_performance_metrics();
+                let mask = self.settings.performance_visible_metrics();
                 let mut top = top;
                 for CustomColumn(first, second) in BarStyle::custom_side_rows(mask, &self.settings.performance_metric_order) {
                     if let Some(second) = second {
