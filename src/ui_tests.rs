@@ -5062,6 +5062,43 @@ fn wheel_overflowing_todos_stay_at_both_edges(){
 }
 
 #[test]
+fn clipboard_copy_tip_only_confirms_new_text_without_showing_it() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    for _ in 0..30 {h.frame(vec![]);}
+    assert!(h.app.clipboard.record("默认不提示"));
+    h.frame(vec![]);
+    assert!(h.app.toast.is_none());
+    let path=crate::model::config_dir().join("settings.txt");
+    std::fs::write(path,"clipboard_copy_tip=1\n").unwrap();
+    crate::model::Settings::load().save();
+    h.app.settings=crate::model::Settings::load();
+    h.frame(vec![]);
+    assert!(h.app.toast.is_none(),"不应补发旧提示");
+    assert!(h.app.clipboard.record("不显示剪贴板正文"));
+    h.frame(vec![]);
+    assert!(h.app.toast_below);
+    assert_eq!(h.app.toast.as_ref().map(|(text,_)|text.as_str()),Some("已复制"));
+    h.app.toast=None;
+    assert!(!h.app.clipboard.record("不显示剪贴板正文"));
+    assert!(!h.app.clipboard.record("  "));
+    h.frame(vec![]);
+    assert!(h.app.toast.is_none());
+    h.screen_locked=true;
+    assert!(h.app.clipboard.record("锁屏不提示"));
+    h.frame(vec![]);
+    h.screen_locked=false;
+    h.frame(vec![]);
+    assert!(h.app.toast.is_none());
+    h.app.say("保留原有操作反馈");
+    assert!(h.app.clipboard.record("不覆盖其他消息"));
+    h.frame(vec![]);
+    assert_eq!(h.app.toast.as_ref().map(|(text,_)|text.as_str()),Some("保留原有操作反馈"));
+    h.app.set_page_visible(crate::app::SHELF_PAGE,false);
+    assert!(!h.app.clipboard.record("已停用"));
+}
+
+#[test]
 fn clipboard_top_actions_through_shelf_tab() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let mut h = H::new();

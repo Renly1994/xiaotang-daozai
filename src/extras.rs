@@ -2338,6 +2338,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
         ],
         5 => &[
             (Target::ClipboardHistory, ("记录剪贴板", "Clipboard History"), ("剪贴板历史|粘贴板|粘贴板历史", "")),
+            (Target::ClipboardTip, ("复制文字提示", "Copy confirmation"), ("复制成功|已复制|Ctrl+C", "Copied|Ctrl+C")),
             (Target::OpenClipboard, ("打开剪贴板", "Open Clipboard"), NO_SEARCH_ALIAS),
             #[cfg(windows)]
             (Target::ShelfApiUrl, SHELF_API_URL_LABEL, ("翻译|润色|自备 API|翻译与润色|翻译与润色 · 自备 API",
@@ -4434,6 +4435,11 @@ impl App {
                                 ui.separator();
                                 settings_search_focus::row(ui, Target::ClipboardHistory, |ui| setting_row(ui,crate::tr!("记录剪贴板", "Clipboard History"),crate::tr!("在置物架的「剪贴板」里查看最近复制的文字，点一下再次复制", "View and re-copy recent text in the Shelf's Clipboard tab"),&mut self.settings.clipboard_history));
                                 settings_hint(ui,&crate::tr!("本机保存最近 {} 条；密码管理器标记为敏感的内容不会记录。", "Keep the last {} entries on this PC. Items marked as sensitive by password managers are skipped.";crate::clipboard::MAX_RECENT));
+                                settings_search_focus::row(ui, Target::ClipboardTip, |ui|ui.add_enabled_ui(self.settings.clipboard_history,|ui|{
+                                    setting_row(ui,crate::tr!("复制文字提示","Copy confirmation"),
+                                        crate::tr!("剪贴板新增文字记录时提示「已复制」，不显示内容","Show “Copied” for new text entries without displaying their contents"),
+                                        &mut self.settings.clipboard_copy_tip);
+                                }));
                                 if settings_search_focus::row(ui, Target::OpenClipboard, |ui| ui.button(crate::tr!("打开剪贴板", "Open Clipboard"))).clicked(){self.settings_open=false;self.shelf_tab=1;self.show_page(3);}
                             });
                             #[cfg(windows)]

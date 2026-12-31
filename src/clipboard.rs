@@ -145,11 +145,12 @@ impl History {
 pub struct Shared {
     pub history: Arc<Mutex<History>>,
     pub enabled: Arc<AtomicBool>,
+    new_entry: Arc<AtomicBool>,
 }
 
 impl Shared {
     pub fn new(enabled: bool) -> Self {
-        Self { history: Arc::new(Mutex::new(History::load())), enabled: Arc::new(AtomicBool::new(enabled)) }
+        Self { history: Arc::new(Mutex::new(History::load())), enabled: Arc::new(AtomicBool::new(enabled)), new_entry: Default::default() }
     }
     pub fn set_enabled(&self, on: bool) { self.enabled.store(on, Ordering::Relaxed); }
     pub fn is_enabled(&self) -> bool { self.enabled.load(Ordering::Relaxed) }
@@ -162,7 +163,12 @@ impl Shared {
     pub fn record(&self, text: &str) -> bool {
         if !self.is_enabled() { return false; }
         let at = chrono::Local::now().format("%H:%M").to_string();
-        self.lock().push(text, &at)
+        let changed = self.lock().push(text, &at);
+        if changed { self.new_entry.store(true, Ordering::Relaxed); }
+        changed
+    }
+    pub(crate) fn take_new_entry(&self) -> bool {
+        self.new_entry.load(Ordering::Relaxed) && self.new_entry.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -344,7 +350,7 @@ mod tests {
         // 先停后启和启动后再停两种顺序都必须让线程退出，不能留下常驻的监听窗口。
         for stop_first in [true,false] {
             let stop=Arc::new(win::Stop::default());let thread_stop=stop.clone();
-            let shared=Shared{history:Default::default(),enabled:Arc::new(AtomicBool::new(false))};
+            let shared=Shared{history:Default::default(),enabled:Arc::new(AtomicBool::new(false)),new_entry:Default::default()};
             if stop_first {stop.request();}
             let (done,finished)=std::sync::mpsc::channel();
             std::thread::spawn(move||{let _=win::run(shared,Box::new(||{}),&thread_stop);let _=done.send(());});
@@ -366,12 +372,14 @@ mod tests {
 
     #[test]
     fn history_copy_preserves_order_but_external_copy_promotes() {
-        let shared = Shared { history: Default::default(), enabled: Arc::new(AtomicBool::new(true)) };
+        let shared = Shared { history: Default::default(), enabled: Arc::new(AtomicBool::new(true)), new_entry: Default::default() };
         shared.lock().items.clear();
         shared.record("较早的一条");
         shared.record("最近的一条");
         let before = shared.lock().items.clone();
+        assert!(shared.take_new_entry());
         assert!(!shared.record_update("较早的一条", true));
+        assert!(!shared.take_new_entry());
         assert_eq!(shared.lock().items, before);
         assert!(shared.record_update("较早的一条", false));
         assert_eq!(shared.lock().items[0].text, "较早的一条");

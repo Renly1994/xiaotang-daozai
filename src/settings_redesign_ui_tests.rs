@@ -695,6 +695,12 @@ fn settings_feedback_links_and_optional_alerts_fit_in_both_languages() {
                 assert!(ui.text("GitHub", false).is_some());
             }
         }
+        ui.type_query("Ctrl+C");
+        let copy = crate::tr!("复制文字提示", "Copy confirmation");
+        ui.click_result(copy);
+        for _ in 0..4 { ui.frame(vec![]); }
+        ui.capture(&format!("feedback-{code}-copy.png"));
+        assert!(ui.text(copy, false).is_some());
         let only = crate::tr!("仅常驻", "Bar only");
         ui.type_query(only);
         ui.click_result(only);

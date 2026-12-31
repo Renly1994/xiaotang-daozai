@@ -6563,6 +6563,12 @@ impl App {
     fn tick(&mut self, env: &Env, dt: f32, elapsed: f32) {
         self.tick_office(env);
         if self.toast.as_ref().is_some_and(|(_,at)|self.t-at>2.4){self.toast=None;}
+        if self.clipboard.take_new_entry() && self.settings.clipboard_copy_tip && self.clipboard_active()
+            && self.settings.notifications && !env.screen_locked && !env.fullscreen_hidden && !env.recording
+            && self.toast.is_none() && self.notice.is_none() {
+            self.say(crate::tr!("已复制","Copied"));
+            self.toast_below=true;
+        }
         // 跳转后先用本地目标位置显示；播放器回报追上了、换歌了或超时就交还真实位置。
         let seek_done=self.music_seek_ui.as_ref().is_some_and(|(target,title)|{
             (self.media.duration>0.0 && (self.media.position-*target).abs()<1.5)

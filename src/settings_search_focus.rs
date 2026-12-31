@@ -9,7 +9,7 @@ pub(crate) enum Target {
     #[cfg(feature="sdk-js")] ExpandedLyricStyle,
     FocusTime, BreakTime, Hydration, WaterInterval, WaterBanner, ServingSize, WaterGoal, StandUp,
     SittingLimit, AlertHours, PauseAtLunch, LunchTime, SyncTasks, AutoSyncTasks,
-    ClipboardHistory, OpenClipboard, TimeIsleShortcut,
+    ClipboardHistory, ClipboardTip, OpenClipboard, TimeIsleShortcut,
     #[cfg(windows)] ShelfApiUrl,
     #[cfg(windows)] ShelfApiModel,
     #[cfg(windows)] ShelfApiKey,
