@@ -307,9 +307,10 @@ impl Layered {
         Ok(Some(true))
     }
 
-    /// 背景画布加宽时，旧画面留在原位置，等新尺寸的帧接管。
-    pub(crate) fn keep_frame_position_after_widening(&mut self, owner_shift_x: i32) {
-        self.origin[0] -= owner_shift_x;
+    /// 背景画布缩放或移动时，旧画面留在原位置，等新尺寸的帧接管。
+    pub(crate) fn keep_frame_position(&mut self, dx: i32, dy: i32) {
+        self.origin[0] -= dx;
+        self.origin[1] -= dy;
     }
 
     /// 每帧跟随岛仔窗口：可见性、位置，以及紧贴在它正上方的层级。
@@ -591,7 +592,7 @@ mod tests {
             GetWindowRect(layered.display(), &mut d).unwrap();
             assert_eq!((d.left, d.top), (-9000, -9000), "窗口移动后显示窗口跟随");
             SetWindowPos(owner, None, -9002, -9000, 8, 2, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
-            layered.keep_frame_position_after_widening(-2);
+            layered.keep_frame_position(-2, 0);
             layered.sync(owner, false);
             GetWindowRect(layered.display(), &mut d).unwrap();
             assert_eq!(d.left, -9000, "加宽画布时旧画面留在原位");
