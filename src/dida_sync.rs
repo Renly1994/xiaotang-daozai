@@ -392,11 +392,15 @@ impl HttpDidaApi {
             401 | 403 => Err(ApiError::Auth(crate::tr!("滴答清单密钥无效，请重新连接", "Dida365 rejected the token. Please reconnect").into())),
             429 => Err(ApiError::RateLimited),
             code => {
-                if code == 500 {
+                if matches!(code, 400 | 500) {
                     let mut bytes = Vec::new();
                     response.into_reader().take(65536).read_to_end(&mut bytes).map_err(|_| ApiError::offline())?;
-                    if String::from_utf8_lossy(&bytes).contains("exceed_query_limit") {
+                    let body = String::from_utf8_lossy(&bytes);
+                    if code == 500 && body.contains("exceed_query_limit") {
                         return Err(ApiError::RateLimited);
+                    }
+                    if allow_missing && is_missing_error(&body) {
+                        return Ok(None);
                     }
                 }
                 Err(ApiError::Other(crate::tr!("滴答清单请求失败（{code}）", "Dida365 request failed ({code})";)))
@@ -411,6 +415,15 @@ impl HttpDidaApi {
             })
         }).transpose()
     }
+}
+
+fn is_missing_error(body: &str) -> bool {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(code) = value.get("errorCode").and_then(|v| v.as_str()) {
+            return matches!(code, "resource_not_found" | "task_not_found");
+        }
+    }
+    body.contains("resource_not_found") || body.contains("task_not_found")
 }
 
 fn segment(id: &str) -> Result<&str, ApiError> {
@@ -2528,6 +2541,11 @@ mod tests {
         }
         http("DELETE", "/project/p/task/t", 404, "").delete_task("p", "t").unwrap();
         assert!(http("GET", "/project/p/task/t", 404, "").get_task("p", "t").unwrap().is_none());
+        let missing = r#"{"errorCode":"resource_not_found","errorMessage":"task not found"}"#;
+        http("DELETE", "/project/p/task/t", 500, missing).delete_task("p", "t").unwrap();
+        assert!(http("GET", "/project/p/task/t", 500, missing).get_task("p", "t").unwrap().is_none());
+        assert!(matches!(http("GET", "/project/p/task/t", 500, r#"{"errorCode":"internal_error"}"#).get_task("p", "t"), Err(ApiError::Other(_))));
+        assert_eq!(http("GET", "/project/p/task/t", 500, "exceed_query_limit").get_task("p", "t"), Err(ApiError::RateLimited));
         assert!(http("POST", "/task", 201, "").create_task(&task("t")).unwrap().is_none());
         let body = r#"{"id":"t","title":"title","projectId":"inbox12345","sortOrder":-5000000001}"#;
         let created = http("POST", "/task", 200, body).create_task(&task("t")).unwrap().unwrap();
