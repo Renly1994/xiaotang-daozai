@@ -416,6 +416,7 @@
       },
       "maxItems": 32
     },
+    "setup": {"$ref": "#/$defs/setup"},
     "settingsInfo": {
       "type": "array",
       "minItems": 1,
@@ -537,6 +538,42 @@
           "additionalProperties": false
         }
       ]
+    },
+    "setup": {
+      "description": "首次设置。字段必须引用已声明的设置，必填项须在首屏。字段类型、预设值和跨字段引用由宿主核对。",
+      "type": "object", "required": ["fields"], "additionalProperties": false,
+      "$defs": {
+        "keys": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/setting/properties/key"}},
+        "label": {"type": "string", "maxLength": 24, "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F-\\x9F]+$"}
+      },
+      "properties": {
+        "fields": {"$ref": "#/$defs/setup/$defs/keys", "minItems": 1, "maxItems": 6},
+        "required": {"$ref": "#/$defs/setup/$defs/keys", "maxItems": 6},
+        "advanced": {"$ref": "#/$defs/setup/$defs/keys"},
+        "automatic": {"type": "boolean"},
+        "hint": {"type": "string", "maxLength": 100, "not": {"pattern": "[\\x00-\\x1F\\x7F-\\x9F]"}},
+        "presets": {
+          "type": "array", "maxItems": 4,
+          "items": {
+            "type": "object", "required": ["label", "values"], "additionalProperties": false,
+            "properties": {
+              "label": {"$ref": "#/$defs/setup/$defs/label"},
+              "values": {"type": "object", "minProperties": 1, "maxProperties": 6,
+                "propertyNames": {"$ref": "#/$defs/setting/properties/key"}, "additionalProperties": {"type": "string"}}
+            }
+          }
+        },
+        "formats": {"type": "object", "propertyNames": {"$ref": "#/$defs/setting/properties/key"},
+          "additionalProperties": {"enum": ["tracking", "stock", "stockList", "websiteList", "host", "positive", "date"]}},
+        "initial": {"type": "object", "propertyNames": {"$ref": "#/$defs/setting/properties/key"},
+          "additionalProperties": {"enum": ["today", "utcToday", "utcWeekStart", "tomorrow", "weekStart", "monthStart", "monthEnd"]}},
+        "suggestions": {"type": "object", "propertyNames": {"$ref": "#/$defs/setting/properties/key"},
+          "additionalProperties": {"type": "array", "minItems": 1, "maxItems": 40,
+            "items": {"type": "string", "minLength": 1, "not": {"pattern": "[\\x00-\\x1F\\x7F-\\x9F]"}}}},
+        "suggestionLabels": {"type": "object", "additionalProperties": {"$ref": "#/$defs/setup/$defs/label"}}
+      },
+      "if": {"required": ["automatic"], "properties": {"automatic": {"const": true}}},
+      "then": {"properties": {"required": {"maxItems": 0}}}
     },
     "settingsInfoText": {
       "type": "string",
@@ -1201,6 +1238,25 @@
       "then": {"properties": {"runtime": {"const": "js"}}}
     },
     {
+      "if": {"properties": {"id": {"const": "daozai.christmas-desktop"}}},
+      "then": {"properties": {
+        "runtime": {"const": "js"}, "owner": {"const": "status"}, "permissions": {"maxProperties": 0},
+        "capabilities": {"contains": {"const": "appearance.christmas"}}
+      }},
+      "else": {"properties": {"capabilities": {"not": {"contains": {"const": "appearance.christmas"}}}}}
+    },
+    {
+      "if": {"required": ["setup"]},
+      "then": {
+        "required": ["settings"],
+        "properties": {
+          "runtime": {"const": "js"},
+          "settings": {"minItems": 1},
+          "capabilities": {"contains": {"const": "settings"}}
+        }
+      }
+    },
+    {
       "if": {"required": ["settingsInfo"]},
       "then": {
         "properties": {"api": {"const": 2}},
@@ -1527,7 +1583,7 @@
           "dataVersion": {"const": 1},
           "entry": {"pattern": "^(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\\.js$"},
           "capabilities": {
-            "items": {"enum": ["status.page", "status.canvas", "card", "calendar.marker", "quota.source", "quota.read", "settings", "timer", "storage", "action", "apps.launch", "browser.open", "event", "notice", "island.pinned", "file.drop", "navigation.goto", "selection.read", "codex.tasks", "input.state"]},
+            "items": {"enum": ["status.page", "status.canvas", "card", "calendar.marker", "quota.source", "quota.read", "settings", "timer", "storage", "action", "apps.launch", "browser.open", "event", "notice", "island.pinned", "file.drop", "navigation.goto", "selection.read", "codex.tasks", "input.state", "appearance.christmas"]},
             "contains": {"const": "status.page"}
           },
           "permissions": {
