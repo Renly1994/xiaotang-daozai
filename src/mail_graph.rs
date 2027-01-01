@@ -73,12 +73,11 @@ fn page(api: &mut Api, folder: Folder, query: &str, limit: usize) -> Result<Vec<
     let root = format!("/v1.0/me/mailFolders/{}/messages", folder_name(folder));
     let mut next = format!("{root}?{query}");
     let mut rows = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     loop {
         let mut data = api("GET", &next, "")?;
         let values = data["value"].as_array_mut().ok_or(INVALID)?;
-        if values.is_empty() {
-            break;
-        }
+        // 过滤后的空页也可能带有下一页，须以服务端的分页链接为准。
         rows.append(values);
         if rows.len() >= limit {
             rows.truncate(limit);
@@ -88,7 +87,8 @@ fn page(api: &mut Api, folder: Folder, query: &str, limit: usize) -> Result<Vec<
             break;
         };
         let dest = link.strip_prefix("https://graph.microsoft.com").ok_or(INVALID)?;
-        if dest == next || !dest.starts_with(&format!("{root}?")) {
+        visited.insert(next);
+        if visited.contains(dest) || !dest.starts_with(&format!("{root}?")) {
             return Err(INVALID.into());
         }
         next = dest.into();
@@ -325,6 +325,28 @@ mod tests {
         .unwrap();
         assert_eq!(snapshot.items[0].uid, uid);
         assert_eq!(snapshot.graph_ids.get(&uid).unwrap(), "old");
+    }
+    #[test]
+    fn graph_paging_continues_after_an_empty_page_and_rejects_cycles() {
+        let root = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages";
+        let rows = page(&mut |_, url, _| {
+            if url.ends_with("?first") {
+                Ok(json!({"value":[], "@odata.nextLink": format!("{root}?second")}))
+            } else {
+                assert!(url.ends_with("?second"));
+                Ok(json!({"value":[{"id":"last"}]}))
+            }
+        }, Folder::Inbox, "first", 20).unwrap();
+        assert_eq!(rows, [json!({"id":"last"})]);
+
+        let mut calls = 0;
+        let result = page(&mut |_, _, _| {
+            calls += 1;
+            let next = if calls == 1 { "second" } else { "first" };
+            Ok(json!({"value":[{"id":calls}], "@odata.nextLink": format!("{root}?{next}")}))
+        }, Folder::Inbox, "first", 3);
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
     }
     #[test]
     fn graph_read_all_checks_each_batch_result() {

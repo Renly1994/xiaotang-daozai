@@ -533,7 +533,10 @@ enum Lookup {Default,AfterNetease,AfterQqMusic,Spotify}
 
 /// 第二个返回值：是否有来源失败（结果可能不完整，调用方不应据此缓存「没有歌词」）。
 fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,lookup:Lookup)->(Result<Lyrics,FetchError>,bool) {
-    if track.trim().is_empty() || artist.trim().is_empty(){return (Err(FetchError::IncompleteMetadata),true);}
+    if track.trim().is_empty() || artist.trim().is_empty() && (lookup!=Lookup::Spotify
+        || !(3.0..=86400.0).contains(&duration_secs) || split_title_artist(track).is_none()) {
+        return (Err(FetchError::IncompleteMetadata),true);
+    }
     let common=cache_path(track,artist,duration_secs);
     // Spotify 复用已有同步歌词。新结果单独保存，避免共用未命中记录或改变其他播放器的来源优先级。
     let spotify=lookup==Lookup::Spotify;
@@ -640,13 +643,12 @@ fn fetch_with_sources(netease:Option<&str>,qq:Option<&str>,lrclib:Option<&str>,t
 
 /// 电台、DJ、部分网页播放器把「歌名 - 歌手」整个放进标题、歌手栏留空：拆成两半，只拆唯一的一个分隔符。
 pub(crate) fn split_title_artist(title:&str)->Option<(String,String)> {
-    for separator in [" - "," – "," — "] {
-        if title.matches(separator).count()!=1 {continue;}
-        let (left,right)=title.split_once(separator)?;
-        let (left,right)=(left.trim(),right.trim());
-        if !left.is_empty() && !right.is_empty() {return Some((left.to_owned(),right.to_owned()));}
-    }
-    None
+    let mut parts=[" - "," – "," — "].into_iter().flat_map(|sep|title.match_indices(sep));
+    let (i,sep)=parts.next()?;
+    if parts.next().is_some(){return None;}
+    let (left,right)=(title[..i].trim(),title[i+sep.len()..].trim());
+    (left.chars().any(char::is_alphanumeric) && right.chars().any(char::is_alphanumeric))
+        .then(||(left.to_owned(),right.to_owned()))
 }
 
 /// 去掉开头的节目标注（【电台】、[DJ]）和结尾的版本标注（(DJ版)、（伴奏）、【现场】），只留歌名本体。
@@ -667,12 +669,16 @@ pub(crate) fn bare_title(title:&str)->String {
 /// 歌手为空时从标题里拆出歌手（两种顺序），以及去掉节目 / 版本标注（只在有时长时，靠时长校验避免套错版本）。
 /// 有来源断网或限流时不再追加尝试，免得一首歌放大成多倍请求。
 fn fetch_with_sources_detail(netease:Option<&str>,qq:Option<&str>,lrclib:Option<&str>,track:&str,artist:&str,duration:f64,spotify:bool)->(Result<Lyrics,FetchError>,bool) {
-    let mut attempts=vec![(track.to_owned(),artist.to_owned())];
+    let mut attempts=Vec::new();
     if artist.trim().is_empty() {
-        if let Some((left,right))=split_title_artist(track) {attempts.push((left.clone(),right.clone()));attempts.push((right,left));}
+        let Some((left,right))=split_title_artist(track) else{return (Err(FetchError::IncompleteMetadata),true);};
+        attempts.push((left.clone(),right.clone()));
+        attempts.push((right,left));
+    } else {
+        attempts.push((track.to_owned(),artist.to_owned()));
+        let bare=bare_title(track);
+        if duration>0.0 && bare!=track.trim() {attempts.push((bare,artist.to_owned()));}
     }
-    let bare=bare_title(track);
-    if duration>0.0 && bare!=track.trim() {attempts.push((bare,artist.to_owned()));}
     let mut best:Option<Result<Lyrics,FetchError>>=None;
     for (index,(title,singer)) in attempts.into_iter().enumerate() {
         if index>0 {trace(||format!("兜底:{title} - {}",if singer.is_empty(){"（无歌手）"}else{&singer}));}
@@ -1029,6 +1035,22 @@ mod tests {
         assert_eq!(spotify_query_artist("Lead, Guest"),"Lead");
         assert_eq!(spotify_query_artist("Lead; Guest"),"Lead");
         assert_eq!(spotify_query_artist("A & B"),"A & B");
+    }
+
+    #[test]
+    fn spotify_uses_combined_title_only_with_a_clear_credit_and_duration(){
+        for (title,duration) in [("Track",120.0),("Track - Artist – Live",120.0),("Track - Artist",0.0)]{
+            assert_eq!(fetch_for_source("Spotify.exe",title,"",duration,None).unwrap_err(),FetchError::IncompleteMetadata);
+        }
+        let row=serde_json::json!([{"trackName":"Track","artistName":"Artist","duration":120,"syncedLyrics":"[00:01]测试行"}]);
+        for (title,mut replies) in [("Track - Artist",vec![]),("Artist – Track",vec![("200 OK","[]".into())])]{
+            replies.push(("200 OK",row.to_string()));
+            let (base,worker)=serve(replies);
+            let (result,failed)=fetch_with_sources_detail(None,None,Some(&base),title,"",120.0,true);
+            worker.join().unwrap();
+            assert!(!failed,"不应在拆分前用空歌手搜索");
+            assert_eq!(result.unwrap().lines[0].text,"测试行");
+        }
     }
 
     #[test]
