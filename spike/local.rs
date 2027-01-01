@@ -1566,6 +1566,7 @@ impl Package {
         }
         if self.manifest.has_capability("island.pinned") && self.manifest.is_status_page() {
             input["supports_pinned_primary"] = Value::Bool(true);
+            input["supports_pinned_inline_actions"] = Value::Bool(true);
             if let Some(entry) = pinned_entry {
                 input["pinnedEntry"] = serde_json::to_value(entry)?;
             }

@@ -16,6 +16,7 @@ mod payroll;
 
 const ORDER_LIMIT: u64 = 64 * 1024;
 const ROTATION: Duration = Duration::from_secs(8);
+const ACTION_GAP: f32 = 6.0;
 const MASKED_VALUE: &str = "••••";
 // Avoid reducing an ordinary 12–14 point label below about 8–9 points.
 const MIN_LEGACY_SIDE_SCALE: f32 = 2.0 / 3.0;
@@ -31,6 +32,8 @@ pub(super) struct Pinned {
     icon: Option<PinnedIcon>,
     #[serde(default)]
     sensitive: bool,
+    #[serde(default)]
+    inline_actions: bool,
     primary: Option<PinnedPrimary>,
     canvas: Option<Slides>,
     side_canvas: Option<Slide>,
@@ -151,7 +154,7 @@ impl Pinned {
             return !slides.all().is_empty() && self.text.is_none()
                 && self.value.is_none() && self.icon.is_none();
         }
-        self.side_canvas.is_none() && self.text.as_deref().is_some_and(|text| valid_text(text, 12))
+        !self.inline_actions && self.side_canvas.is_none() && self.text.as_deref().is_some_and(|text| valid_text(text, 12))
             && self.value.as_ref().is_none_or(|value| match value {
                 PinnedValue::Text(text) => valid_text(text, 24),
                 PinnedValue::Number(number) => number.is_finite(),
@@ -190,7 +193,24 @@ impl Pinned {
         Ok(())
     }
 
+    // 同一个常驻位内并排显示，保留原轮播帧供侧边或空间不足时使用。
+    fn action_row_width(&self) -> Option<f32> {
+        if !self.inline_actions || self.masked() { return None; }
+        let slides = self.canvas.as_ref()?.all();
+        if !(2..=3).contains(&slides.len()) { return None; }
+        for (i, slide) in slides.iter().enumerate() {
+            let Some(PinnedPrimary::Action { action, .. }) = &slide.primary else { return None; };
+            if slides[..i].iter().any(|other| matches!(&other.primary,
+                Some(PinnedPrimary::Action { action: id, .. }) if id == action)) {
+                return None;
+            }
+        }
+        let width = slides.iter().map(|s| s.width).sum::<f32>() + ACTION_GAP * (slides.len() - 1) as f32;
+        (width <= 156.0).then_some(width)
+    }
+
     fn reserve_width(&self, ui: &eframe::egui::Ui) -> f32 {
+        if let Some(width) = self.action_row_width() { return width; }
         if let Some(slides) = &self.canvas {
             let slides = slides.all();
             let declared = slides.iter().map(|slide| slide.width).fold(0.0, f32::max);
@@ -232,6 +252,25 @@ impl Pinned {
         self.display_slide(now, 0)
     }
 
+    fn display_for(&self, id: &str, now: chrono::DateTime<chrono::Utc>, index: usize, elapsed: Duration)
+        -> (PinnedDisplay, Option<Duration>)
+    {
+        let (mut display, update) = self.display_slide(now, index);
+        display.plugin = id.into();
+        if let Some(width) = self.action_row_width() {
+            let buttons = (0..self.page_count()).map(|i| {
+                let (mut button, _) = self.display_slide(now, i);
+                button.plugin = id.into();
+                button.badge_slot = Some(i);
+                button.slide_width = button.slide.as_ref().map(|slide| slide.width);
+                button.elapsed = elapsed;
+                button
+            }).collect();
+            display.row = Some(ActionRow { width, buttons });
+        }
+        (display, update)
+    }
+
     fn display_slide(&self, now: chrono::DateTime<chrono::Utc>, index: usize) -> (PinnedDisplay, Option<Duration>) {
         let second = now.timestamp();
         let title = self.text.clone().unwrap_or_default();
@@ -262,6 +301,8 @@ impl Pinned {
             value,
             icon: self.icon,
             plugin: String::new(),
+            row: None,
+            badge_slot: None,
             primary: self.primary.as_ref().filter(|_| !hide).cloned(),
             masked: hide,
             images: None,
@@ -287,6 +328,8 @@ pub(crate) struct PinnedDisplay {
     pub value: Option<String>,
     pub icon: Option<PinnedIcon>,
     pub(crate) plugin: String,
+    row: Option<ActionRow>,
+    badge_slot: Option<usize>,
     primary: Option<PinnedPrimary>,
     masked: bool,
     images: Option<Arc<super::canvas_images::CanvasImages>>,
@@ -295,6 +338,11 @@ pub(crate) struct PinnedDisplay {
     slide_width: Option<f32>,
     elapsed: Duration,
     preview: bool,
+}
+
+struct ActionRow {
+    width: f32,
+    buttons: Vec<PinnedDisplay>,
 }
 
 #[derive(Clone)]
@@ -323,11 +371,18 @@ impl PinnedDisplay {
     }
 
     pub(crate) fn width(&self, available: f32) -> f32 {
+        if let Some(row) = &self.row {
+            if row.width <= available { return row.width; }
+        }
+        self.single_width(available)
+    }
+
+    fn single_width(&self, available: f32) -> f32 {
         self.slide_width.map_or(available, |width| width.min(available))
     }
 
     pub(crate) fn side_width(&self, available: f32) -> f32 {
-        self.side_slide.as_ref().map_or_else(|| self.width(available), |slide| slide.width.min(available))
+        self.side_slide.as_ref().map_or_else(|| self.single_width(available), |slide| slide.width.min(available))
     }
 
     fn canvas_for_dock(&self, vertical: bool) -> Option<&Slide> {
@@ -343,8 +398,12 @@ impl PinnedDisplay {
             .or(self.primary.as_ref()).unwrap_or(&PinnedPrimary::Page)
     }
 
+    fn slot_id(&self, id: eframe::egui::Id) -> eframe::egui::Id {
+        self.badge_slot.map_or(id, |slot| id.with(slot))
+    }
+
     fn press_id(&self) -> eframe::egui::Id {
-        eframe::egui::Id::new(("pinned-primary-press", &self.plugin))
+        self.slot_id(eframe::egui::Id::new(("pinned-primary-press", &self.plugin)))
     }
 
     fn active_press(&self, ctx: &eframe::egui::Context) -> Option<PinnedPress> {
@@ -358,6 +417,9 @@ impl PinnedDisplay {
     }
 
     pub(crate) fn content_height(&self, vertical: bool) -> f32 {
+        if let Some(row) = self.row.as_ref().filter(|_| !vertical) {
+            return row.buttons.iter().map(|b| b.content_height(false)).fold(0.0, f32::max);
+        }
         self.canvas_for_dock(vertical).map_or(crate::plugin_canvas::PINNED_DEFAULT_HEIGHT, |slide| slide.canvas.height)
     }
 
@@ -397,7 +459,8 @@ impl PinnedDisplay {
         let rect = press.as_ref().map(|press| press.rect).unwrap_or_else(|| {
             card.rect(x - width / 2.0, y - height / 2.0, width, height)
         }).intersect(card.painter.clip_rect());
-        let response = card.ui.interact(rect, Id::new(("card", true, ("plugin-pinned", &self.plugin))), Sense::click());
+        let id = self.slot_id(Id::new(("card", true, ("plugin-pinned", &self.plugin))));
+        let response = card.ui.interact(rect, id, Sense::click());
         let (pressed, release, down, pos) = ctx.input(|i| (
             i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.interact_pos()
         ));
@@ -470,6 +533,22 @@ impl PinnedDisplay {
         vertical: bool,
         theme: CanvasTheme,
     ) -> (Option<PinnedPrimary>, Option<Duration>, bool) {
+        if let Some(row) = self.row.as_ref().filter(|row| !vertical && row.width <= width) {
+            let mut left = x - row.width / 2.0;
+            let mut click = None;
+            let mut repaint = None;
+            let mut animating = false;
+            let now = chrono::Utc::now();
+            for button in &row.buttons {
+                let w = button.width(width);
+                let (hit, next, active) = button.draw_at(card, left + w / 2.0, y, w, false, theme, now);
+                click = click.or(hit);
+                repaint = repaint.into_iter().chain(next).min();
+                animating |= active;
+                left += w + ACTION_GAP;
+            }
+            return (click, repaint, animating);
+        }
         self.draw_at(card, x, y, width, vertical, theme, chrono::Utc::now())
     }
 
@@ -572,7 +651,11 @@ impl PinnedDisplay {
             let height = slide.canvas.height;
             let area = card.rect(x - canvas_width / 2.0, y - height / 2.0, canvas_width, height);
             let surface = if self.preview { "pinned-preview" } else { "pinned" };
-            return plugin_canvas_ui::draw_pinned(&card, &format!("{}:{surface}", self.plugin), &slide.canvas, area, theme, self.elapsed, |name, pixels, fit| {
+            let key = match self.badge_slot {
+                Some(index) => format!("{}:{surface}:{index}", self.plugin),
+                None => format!("{}:{surface}", self.plugin),
+            };
+            return plugin_canvas_ui::draw_pinned(&card, &key, &slide.canvas, area, theme, self.elapsed, |name, pixels, fit| {
                     self.images.as_ref()?.get(name)?.texture(card.ui.ctx(), name, pixels, fit)
                 });
         }
@@ -763,8 +846,7 @@ impl PinnedState {
             let elapsed = instant.saturating_duration_since(*self.started.entry(id.clone()).or_insert(instant));
             let turn = (elapsed.as_secs() / ROTATION.as_secs()) as usize;
             let count = output.page_count();
-            let (mut display, update) = output.display_slide(now, turn % count);
-            display.plugin.clone_from(id);
+            let (mut display, update) = output.display_for(id, now, turn % count, elapsed);
             let turn_elapsed = Duration::from_millis((elapsed.as_millis() % ROTATION.as_millis()) as u64);
             display.elapsed = ROTATION.mul_f64((turn / count) as f64) + turn_elapsed;
             let rotate = (count > 1).then(|| ROTATION - turn_elapsed);
@@ -797,6 +879,12 @@ impl LocalPlugins {
             };
             // 一帧内只共享当前版本的图片索引，更新后旧画面仍使用原来的资源。
             display.images = Some(Arc::clone(&package.canvas_images));
+            if let Some(row) = &mut display.row {
+                for button in &mut row.buttons {
+                    button.images.clone_from(&display.images);
+                    button.preview = display.preview;
+                }
+            }
         }
         true
     }
@@ -804,8 +892,7 @@ impl LocalPlugins {
     pub(crate) fn pinned_preview(&self, id: &str, ui: &eframe::egui::Ui) -> Option<PinnedDisplay> {
         let now = chrono::Utc::now();
         let output = self.pinned.output.get(id).filter(|pin| pin.fresh_at(now.timestamp()))?;
-        let (mut display, _) = output.display_slide(now, 0);
-        display.plugin = id.into();
+        let (mut display, _) = output.display_for(id, now, 0, Duration::ZERO);
         display.preview = true;
         if !self.attach_pinned_images(&mut display) { return None; }
         display.measure_width(ui);
@@ -1154,6 +1241,77 @@ mod tests {
         assert_eq!(second.elapsed, Duration::ZERO);
         let first_again = state.displays(false, instant + ROTATION * 2, now).0.remove(0);
         assert_eq!(first_again.elapsed, ROTATION);
+    }
+
+    #[test]
+    fn inline_actions_keep_independent_clicks_and_fall_back_to_rotation() {
+        let pin: Pinned = serde_json::from_value(json!({"inline_actions":true,"canvas":[
+            {"width":24,"nodes":[],"primary":{"action":"drink","label":"喝水"}},
+            {"width":28,"nodes":[],"primary":{"action":"move","label":"活动"}}
+        ]})).unwrap();
+        let mut state = PinnedState::default();
+        state.order.push("test.actions".into());
+        state.set_output("test.actions", Some(&pin));
+        let start = Instant::now();
+        let now = chrono::Utc::now();
+        let first = state.displays(false, start, now).0.remove(0);
+        let second = state.displays(false, start + ROTATION, now).0.remove(0);
+        assert_eq!(first.width(156.0), 58.0);
+        assert_eq!(first.side_width(60.0), 28.0);
+        let ctx = egui::Context::default();
+        crate::theme::load_fonts(&ctx);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(160.0, 80.0));
+        let mut frame = |display: &PinnedDisplay, width, events| {
+            let mut hit = None;
+            let _ = ctx.run(egui::RawInput { screen_rect:Some(bounds), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(state.reserved_width(ui), 70.0);
+                    let card = crate::paint::Card::new(ui, egui::Pos2::ZERO, bounds);
+                    let theme = CanvasTheme { palette:None, accent:None, background:egui::Color32::BLACK };
+                    hit = display.draw(&card, 80.0, 40.0, width, false, theme).0;
+                });
+            });
+            hit
+        };
+        let mut click = |display: &PinnedDisplay, width, x| {
+            let pos = egui::pos2(x, 40.0);
+            let button = |pressed| vec![egui::Event::PointerButton {
+                pos, button:egui::PointerButton::Primary, pressed, modifiers:egui::Modifiers::NONE,
+            }];
+            frame(display, width, vec![]);
+            frame(display, width, vec![egui::Event::PointerMoved(pos)]);
+            frame(display, width, button(true));
+            frame(display, width, button(false)).map(|hit| match hit {
+                PinnedPrimary::Action { action, .. } => action,
+                _ => panic!("expected an action"),
+            })
+        };
+        for display in [&first, &second] {
+            assert_eq!(click(display, 58.0, 63.0).as_deref(), Some("drink"));
+            assert_eq!(click(display, 58.0, 96.0).as_deref(), Some("move"));
+            assert_eq!(click(display, 58.0, 78.0), None);
+        }
+        assert_eq!(click(&first, 28.0, 80.0).as_deref(), Some("drink"));
+        assert_eq!(click(&second, 28.0, 80.0).as_deref(), Some("move"));
+    }
+
+    #[test]
+    fn inline_actions_require_opt_in_and_distinct_unmasked_actions() {
+        let slide = |id: &str| json!({"width":26,"nodes":[],"primary":{"action":id,"label":id}});
+        let mut pin: Pinned = serde_json::from_value(json!({"canvas":[slide("a"),slide("b"),slide("c")]})).unwrap();
+        assert_eq!(pin.action_row_width(), None);
+        pin.inline_actions = true;
+        assert_eq!(pin.action_row_width(), Some(90.0));
+        pin.sensitive = true;
+        assert_eq!(pin.action_row_width(), None);
+        for slides in [
+            json!([slide("a")]), json!([slide("a"),slide("a")]),
+            json!([slide("a"),{"width":24,"nodes":[],"primary":{"view":"today"}}]),
+            json!([slide("a"),{"width":140,"nodes":[],"primary":{"action":"b","label":"b"}}]),
+        ] {
+            let pin: Pinned = serde_json::from_value(json!({"inline_actions":true,"canvas":slides})).unwrap();
+            assert_eq!(pin.action_row_width(), None);
+        }
     }
 
     #[test]

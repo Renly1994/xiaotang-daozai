@@ -213,6 +213,32 @@ function action(input) {
 }
 
 #[test]
+fn pinned_inline_actions_leave_the_other_reminder_available() -> Result<()> {
+    use PinnedActionResult::*;
+    let fixture = Fixture::new()?;
+    let mut host = fixture.pinned_host(r#"
+function refresh({storage, supports_pinned_inline_actions}) {
+    const actions = [{id:"drink",label:"喝水"}, {id:"move",label:"活动"}].filter(a => !storage?.[a.id]);
+    const canvas = actions.map(({id,label}) => ({width:26, nodes:[], primary:{action:id,label}}));
+    const pinned = canvas.length ? {canvas, inline_actions:supports_pinned_inline_actions} : undefined;
+    return {status:{state:"idle",label:"提醒",actions}, pinned, storage};
+}
+function action(input) {
+    return refresh({...input,storage:{...input.storage,[input.action.id]:true}});
+}"#)?;
+    let ctx = egui::Context::default();
+    assert_eq!(host.pinned_displays(false).0[0].width(156.0), 58.0);
+    assert_eq!(host.submit_pinned_action(&ctx, ID, "move", "活动"), Queued);
+    settle(&mut host);
+    assert_eq!(host.pinned_displays(false).0[0].width(156.0), 26.0);
+    assert_eq!(host.submit_pinned_action(&ctx, ID, "move", "活动"), Unavailable);
+    assert_eq!(host.submit_pinned_action(&ctx, ID, "drink", "喝水"), Queued);
+    settle(&mut host);
+    assert!(host.pinned_displays(false).0.is_empty());
+    Ok(())
+}
+
+#[test]
 fn pinned_shortcuts_match_the_current_button_and_report_only_its_own_result() -> Result<()> {
     use PinnedActionResult::*;
     let fixture = Fixture::new()?;
