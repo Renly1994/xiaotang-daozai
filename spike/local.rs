@@ -3311,6 +3311,9 @@ impl LocalPlugins {
                             Err(error) => {
                                 offline_hint = Some(if plugin_id==companion::CONTROL_ID {
                                     companion::Service::Process.problem(&error)
+                                } else if url == companion::Service::Mijia.url()
+                                    && r.package.as_ref().and_then(|p| companion::Service::download_for(&p.manifest)) == Some(companion::Service::Mijia) {
+                                    companion::Service::Mijia.problem(&error)
                                 }else{source_read::failure_hint(SourceKind::Loopback, &error)});
                                 SourceInput::Offline
                             }

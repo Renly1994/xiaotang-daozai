@@ -1854,6 +1854,55 @@ fn invalid_settings_show_where_the_problem_is() -> Result<()> {
 
 #[cfg(windows)]
 #[test]
+fn first_use_mijia_explains_pairing_before_authorization() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("daozai-mijia-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+    fs::create_dir_all(&root)?;
+    let id = "isle.mijia";
+    let m = companion::mijia_test_manifest();
+    let path = root.join("plugin.json");
+    fs::write(&path, serde_json::to_vec(&m)?)?;
+    fs::write(root.join("main.js"), include_bytes!("examples/canvas-demo/main.js"))?;
+    fs::write(root.join("cover.png"), include_bytes!("examples/canvas-demo/cover.png"))?;
+    let mut host = LocalPlugins::open(root.join("installed"));
+    host.install(&path)?;
+    let ctx = egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    host.request_start(id);
+    let mut draw = |ui: &mut egui::Ui| {
+        host.manage(ui, true, true, true, #[cfg(feature="sdk-material")] None);
+    };
+    for _ in 0..3 { frame(&ctx, vec![], &mut draw); }
+    let out = frame(&ctx, vec![], &mut draw);
+    let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
+    }).collect::<Vec<_>>().join(" ");
+    for expected in ["下载并校验米家桥接", "MijiaBridge.exe", "复制配对码", "扫码登录", "127.0.0.1:39861", "/status", "/control"] {
+        assert!(texts.contains(expected), "未显示 {expected}，实际内容 {texts}");
+    }
+    assert!(texts.find("扫码登录") < texts.find("复制配对码"));
+    assert!(!texts.contains("结束进程"));
+    click(&ctx, "授权并连接米家", &mut draw);
+    click(&ctx, "粘贴米家桥接配对码", &mut draw);
+    let code = "mijia-test-only";
+    frame(&ctx, vec![egui::Event::Paste(code.into())], &mut draw);
+    let filled = frame(&ctx, vec![], &mut draw);
+    assert!(!has_text(&filled, code) && !has_text(&filled, "粘贴米家桥接配对码"));
+    click(&ctx, "高级设置", &mut draw);
+    click(&ctx, "http://127.0.0.1:39861/status", &mut draw);
+    frame(&ctx, vec![egui::Event::Text("x".into())], &mut draw);
+    let custom = frame(&ctx, vec![], &mut draw);
+    assert!(has_text(&custom, "配对凭据") && !has_text(&custom, "下载并校验米家桥接"));
+    click(&ctx, "取消", &mut draw);
+    assert!(host.source_grant(id).is_none() && !host.records[id].enabled);
+    assert!(host.first_use.is_none());
+    drop(host);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
 fn first_use_form_keeps_draft_and_consent_opens_the_page_only_after_grant()->Result<()> {
     let root=std::env::temp_dir().join(format!("daozai-form-{}-{}",std::process::id(),chrono::Utc::now().timestamp_micros()));
     fs::create_dir_all(&root)?;

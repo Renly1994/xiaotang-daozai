@@ -792,6 +792,10 @@ impl LocalPlugins {
                     Some(crate::tr!("检查文件路径和 UTF-8 文本格式", "Check the file path and UTF-8 encoding")),
                 (StatusHealth::Offline, Some(SourceKind::Loopback)) =>
                     Some(crate::tr!("检查本机采集程序和授权地址", "Check the local service and address")),
+                #[cfg(windows)]
+                (StatusHealth::Unconfigured, Some(SourceKind::Loopback)) if record.package.as_ref()
+                    .and_then(|p| companion::Service::download_for(&p.manifest)) == Some(companion::Service::Mijia) =>
+                    Some(crate::tr!("点「连接设置」下载米家桥接并配对", "Open Connection to get the bridge and pair")),
                 (StatusHealth::Unconfigured, Some(SourceKind::Loopback)) =>
                     Some(crate::tr!("启动采集程序，在插件设置中授权地址", "Start the local service and allow its URL")),
                 (StatusHealth::Unconfigured, _) =>

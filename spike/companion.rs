@@ -10,10 +10,13 @@ pub(super) enum Service {
     Server,
     Magpie,
     Process,
+    Mijia,
 }
 
 pub(super) const CONTROL_ID: &str = "houdezaiwu.process-manager-control";
 const CONTROL_URL: &str = "http://127.0.0.1:39778/procs";
+pub(super) const MIJIA_ID: &str = "isle.mijia";
+pub(super) const MIJIA_SITE: &str = "https://github.com/ZoneSUN/isle-mijia-bridge";
 
 fn process_pairing_text(bytes: &[u8]) -> Option<String> {
     let token = std::str::from_utf8(bytes).ok()?.trim();
@@ -77,15 +80,18 @@ struct Installer {
 
 impl Service {
     pub(super) fn download_for(m: &Manifest) -> Option<Self> {
-        if m.id == CONTROL_ID
-            && m.loopback_bearer
+        if m.loopback_bearer
             && m.source_kind() == Some(SourceKind::Loopback)
-            && m.loopback_default_url.as_deref() == Some(CONTROL_URL)
+            && m.permissions.len() == 2
             && m.write_sources.len() == 1
-            && m.write_sources[0].key == "kill"
-            && m.write_sources[0].path == "/kill"
         {
-            return Some(Self::Process);
+            let write = &m.write_sources[0];
+            let service = match (m.id.as_str(), write.key.as_str(), write.path.as_str()) {
+                (CONTROL_ID, "kill", "/kill") => Self::Process,
+                (MIJIA_ID, "control", "/control") => Self::Mijia,
+                _ => return None,
+            };
+            return (m.loopback_default_url.as_deref() == Some(service.url())).then_some(service);
         }
         Self::for_manifest(m)
     }
@@ -118,6 +124,7 @@ impl Service {
             Self::Server => SERVER,
             Self::Magpie => MAGPIE,
             Self::Process => CONTROL_URL,
+            Self::Mijia => "http://127.0.0.1:39861/status",
         }
     }
     pub(super) fn name(self) -> &'static str {
@@ -126,10 +133,12 @@ impl Service {
             Self::Server => crate::tr!("服务器连接助手", "Server monitor"),
             Self::Magpie => "magpie",
             Self::Process => crate::tr!("进程控制助手 2.1.1", "Process bridge 2.1.1"),
+            Self::Mijia => crate::tr!("米家桥接 1.5.3 · Windows x64 · 中国大陆账号", "Mi Home bridge 1.5.3 · Windows x64 · Mainland China"),
         }
     }
     fn help(self) -> &'static str {
         match self{
+            Self::Mijia=>crate::tr!("1. 解压运行 Mijia\\MijiaBridge.exe，已启动可跳过。","1. Extract and run Mijia\\MijiaBridge.exe unless already running."),
             Self::Bambu=>crate::tr!("在拓竹打印监控里连接打印机。岛仔根据运行信息识别 39778–39786 端口，只读打印状态和任务文件名。","Connect a printer in BambuMonitor. Detect its port (39778–39786) and read print status and job names."),
             Self::Server=>crate::tr!("在连接助手里添加主机并测试登录。岛仔只读取本机 17863 端口的状态和进程排行，不接收 SSH 密码。","Add a host in Server Monitor and test sign-in. Daozai reads metrics and process names on port 17863, never SSH passwords."),
             Self::Process=>crate::tr!("只查看用量可直接装「进程管理器」只读版。需要结束进程时，解压后运行 quick-start.cmd，确认 Node.js 安装提示，再选择同目录的 token.txt。结束进程可能丢失未保存的内容。","Use the read-only plugin for monitoring. For process control, extract and run quick-start.cmd, review the Node.js prompt and select token.txt. Unsaved work can be lost."),
@@ -138,6 +147,7 @@ impl Service {
     }
     fn site(self) -> &'static str {
         match self{
+            Self::Mijia=>MIJIA_SITE,
             Self::Bambu=>"https://github.com/ou0826/bambu-monitor/releases/tag/v1.0.1",
             Self::Server=>"https://github.com/zhongzhuojun/xiaotang-daozai-plugins/releases/tag/server-monitor-v1.4.4",
             Self::Magpie=>"https://github.com/yetone/magpie/releases",
@@ -146,6 +156,11 @@ impl Service {
     }
     fn installer(self) -> Option<Installer> {
         match self{
+            Self::Mijia=>Some(Installer{
+                name:"Mijia-Daozai-1.5.4-win-x64.zip",bytes:24476337,
+                url:"https://raw.githubusercontent.com/ZoneSUN/isle-mijia-bridge/73debae153d27db1b481e119d52121173b42d084/Mijia-Daozai-1.5.4-win-x64.zip",
+                sha256:"f405683aca53945fdedb3cc10ebb743a998f8191cd57596517218c35f447e802",
+            }),
             Self::Bambu=>Some(Installer{
                 name:"BambuMonitor-v1.0.1.zip",bytes:20998491,
                 url:"https://github.com/ou0826/bambu-monitor/releases/download/v1.0.1/BambuMonitor-v1.0.1.zip",
@@ -189,7 +204,7 @@ impl Service {
         port: Option<u16>,
         mut get: impl FnMut(&str) -> io::Result<String>,
     ) -> io::Result<String> {
-        if self == Self::Process {
+        if matches!(self, Self::Process | Self::Mijia) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let address = match (self, port) {
@@ -210,7 +225,7 @@ impl Service {
                 doc["version"] == 1 && (doc["devices"].is_array() || doc["issue"].is_string())
             }
             Self::Magpie => doc["data"].is_array(),
-            Self::Process => false,
+            Self::Process | Self::Mijia => false,
         };
         if valid {
             Ok(raw)
@@ -220,6 +235,12 @@ impl Service {
     }
     pub(super) fn problem(self, error: &io::Error) -> String {
         match error.kind() {
+            io::ErrorKind::PermissionDenied if self == Self::Mijia => {
+                crate::tr!("请在桥接复制新配对码，回「连接设置」重新授权", "Copy a new pairing code and reconnect").into()
+            }
+            io::ErrorKind::Other | io::ErrorKind::ConnectionRefused if self == Self::Mijia => {
+                crate::tr!("请启动 MijiaBridge.exe，保持桥接在托盘运行", "Start MijiaBridge.exe and keep it running").into()
+            }
             io::ErrorKind::Other | io::ErrorKind::ConnectionRefused => {
                 crate::tr!("请启动 {}，岛仔将自动重试","Start {}. Daozai will retry.";self.name())
             }
@@ -452,19 +473,29 @@ impl Downloads {
                         .clicked();
                 }
                 _ if service.installer().is_some() => {
-                    start = ui
-                        .button(crate::tr!("获取并校验安装包", "Download and verify"))
-                        .clicked();
+                    let label = if service == Service::Mijia {
+                        crate::tr!("下载并校验米家桥接", "Download and verify Mi Home bridge")
+                    } else {
+                        crate::tr!("获取并校验安装包", "Download and verify")
+                    };
+                    start = ui.button(label).clicked();
                 }
                 _ => {}
             }
-            ui.hyperlink_to(crate::tr!("作者发布页", "Author release"), service.site());
+            let site = if service == Service::Mijia {
+                crate::tr!("作者安装说明", "Author’s setup guide")
+            } else {
+                crate::tr!("作者发布页", "Author release")
+            };
+            ui.hyperlink_to(site, service.site());
         });
         if let Some(Stage::Failed(error)) = self.0.get(&service) {
             ui.label(error);
         }
         if let Some(file) = service.installer() {
-            let instruction = if file.name.ends_with(".exe") {
+            let instruction = if service == Service::Mijia {
+                crate::tr!("第三方未签名程序，无需重装插件", "Unsigned third-party app. No plugin reinstall needed.")
+            } else if file.name.ends_with(".exe") {
                 crate::tr!(
                     "请自行运行，岛仔不会自动启动",
                     "Open manually. Daozai never launches this installer."
@@ -474,7 +505,7 @@ impl Downloads {
             };
             ui.small(format!(
                 "{} · {} · {}",
-                file.name,
+                if service == Service::Mijia { crate::tr!("1.5.4 完整包", "1.5.4 bundle") } else { file.name },
                 file.size_label(),
                 instruction
             ));
@@ -548,6 +579,51 @@ fn first_use_companion_only_reads_known_cache_paths_and_verifies_schema() {
         .installer()
         .unwrap()
         .check(b"PK\x03\x04tampered"));
+}
+
+#[cfg(test)]
+pub(super) fn mijia_test_manifest() -> Value {
+    let mut plugin: Value =
+        serde_json::from_str(include_str!("examples/canvas-demo/plugin.json")).unwrap();
+    plugin.as_object_mut().unwrap().remove("titleAccent");
+    plugin["id"] = serde_json::json!("isle.mijia");
+    plugin["name"] = serde_json::json!("米家岛仔插件");
+    plugin["capabilities"] = serde_json::json!(["status.page", "status.canvas", "action"]);
+    plugin["permissions"] = serde_json::json!({"source.read":"loopback","source.write":"loopback"});
+    plugin["loopbackBearer"] = serde_json::json!(true);
+    plugin["loopbackDefaultUrl"] = serde_json::json!("http://127.0.0.1:39861/status");
+    plugin["writeSources"] = serde_json::json!([{"key":"control","path":"/control"}]);
+    plugin
+}
+
+#[test]
+fn first_use_mijia_offers_the_bridge_only_for_the_expected_pairing_contract() {
+    let plugin = mijia_test_manifest();
+    let m: Manifest = serde_json::from_value(plugin.clone()).unwrap();
+    m.validate().unwrap();
+    assert!(Service::for_manifest(&m).is_none());
+    for (key, value) in [
+        ("id", serde_json::json!("another.mijia")),
+        ("loopbackBearer", serde_json::json!(false)),
+        ("permissions", serde_json::json!({"source.read":"loopback"})),
+        ("loopbackDefaultUrl", serde_json::json!("http://127.0.0.1:39862/status")),
+        ("writeSources", serde_json::json!([{"key":"control","path":"/other"}])),
+        ("writeSources", serde_json::json!([{"key":"other","path":"/control"}])),
+        ("writeSources", serde_json::json!([{"key":"control","path":"/control"},{"key":"extra","path":"/extra"}])),
+    ] {
+        let mut other = plugin.clone();
+        other[key] = value;
+        assert!(Service::download_for(&serde_json::from_value(other).unwrap()).is_none(), "{key}");
+    }
+    let service = Service::download_for(&m).expect("首次连接米家时应能获取配套桥接");
+    assert!(service.query(None, |_| panic!()).is_err());
+    assert!(service.problem(&io::ErrorKind::PermissionDenied.into()).contains("配对码"));
+    assert!(service.problem(&io::ErrorKind::ConnectionRefused.into()).contains("MijiaBridge.exe"));
+    assert_eq!(service.site(), "https://github.com/ZoneSUN/isle-mijia-bridge");
+    let file = service.installer().unwrap();
+    assert!(file.url.starts_with("https://raw.githubusercontent.com/ZoneSUN/isle-mijia-bridge/"));
+    assert_eq!(file.name, "Mijia-Daozai-1.5.4-win-x64.zip");
+    assert!(!file.check(b"PK\x03\x04broken"));
 }
 
 #[test]

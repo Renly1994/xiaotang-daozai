@@ -2000,6 +2000,8 @@ impl LocalPlugins {
         let manifest = &self.records[id].package.as_ref().unwrap().manifest;
         let preset = source_preset(manifest);
         let companion = companion::Service::for_manifest(manifest);
+        let download = companion::Service::download_for(manifest);
+        let mijia = download == Some(companion::Service::Mijia) && dialog.url == preset;
         let name = &manifest.name;
         let grant = self.records[id].source_grant();
         let network = self.records[id].network().cloned();
@@ -2029,14 +2031,16 @@ impl LocalPlugins {
             .show(&ctx, |ui| {
                 ui.set_width(395.0);
                 settings_apply_style(ui);
-                let mut close = settings_modal_title(ui, if network.as_ref().is_some_and(|network| network.user_post) {
+                let mut close = settings_modal_title(ui, if mijia {
+                    crate::tr!("连接米家", "Connect Mi Home")
+                } else if network.as_ref().is_some_and(|network| network.user_post) {
                     if dialog.model.is_some() {crate::tr!("连接翻译服务", "Connect translation service")} else {crate::tr!("授权发送内容", "Authorize submissions")}
                 } else if kind == SourceKind::Native {
                     crate::tr!("允许访问", "Allow access")
                 } else if dialog.loopback_paths.is_empty() {
                     crate::tr!("连接只读数据", "Connect read-only data")
                 } else { crate::tr!("本机数据与操作", "Local data and actions") });
-                ui.add(egui::Label::new(name).truncate());
+                if !mijia { ui.add(egui::Label::new(name).truncate()); }
                 if !network.as_ref().is_some_and(|n|n.user_post) {
                     settings_hint(ui, crate::tr!("仅在插件和所属页面均开启时刷新。", "Refreshes while the plugin and its page are enabled."));
                 }
@@ -2096,7 +2100,6 @@ impl LocalPlugins {
                         settings_hint(ui, crate::tr!("只读一个本地 UTF-8 文本文件（最多 128 KiB）。截图和 PDF 需先转换。", "Reads one local UTF-8 text file up to 128 KiB. Convert images or PDFs first."));
                     }
                     SourceKind::Loopback => {
-                        let download=companion::Service::download_for(manifest);
                         if let Some(service)=download.filter(|_|dialog.url==preset){
                             self.native.downloads.draw(service,ui,&self.dir);
                         }
@@ -2104,21 +2107,23 @@ impl LocalPlugins {
                         let known=default_endpoint && (companion.is_some() || download.is_some());
                         if default_endpoint && !known {ui.label(visible_endpoint(&preset));}
                         let before=dialog.url.clone();
-                        let mut edit_url = |ui: &mut egui::Ui| {
-                            let masked = dialog.url.contains('?');
-                            ui.add(egui::TextEdit::singleline(&mut dialog.url).password(masked)
+                        let edit_url = |ui: &mut egui::Ui, url: &mut String| {
+                            let masked = url.contains('?');
+                            ui.add(egui::TextEdit::singleline(url).password(masked)
                                 .char_limit(2048).desired_width(385.0)
                                 .hint_text("http://127.0.0.1:8080/status"));
                         };
                         if manifest.supports_codex_reader() {
                             settings_hint(ui,crate::tr!("选用 CodexBridge 后关闭任务订阅，读取会话标识、项目、用量和额度。","Enabling CodexBridge disables task subscription and shares session IDs, projects, usage and quota."));
                         } else if !default_endpoint {
-                            edit_url(ui);
-                        } else {
-                            ui.collapsing(crate::tr!("高级设置", "Advanced"), edit_url);
+                            edit_url(ui, &mut dialog.url);
+                        } else if !mijia {
+                            ui.collapsing(crate::tr!("高级设置", "Advanced"), |ui| edit_url(ui, &mut dialog.url));
                         }
-                        if before!=dialog.url {dialog.loopback_token.clear();}
-                        if known && !dialog.loopback_paths.is_empty() {
+                        if mijia {
+                            ui.label(crate::tr!("2. 点「扫码登录」用米家 App 扫码，或点「体验演示」。\n3. 在桥接点「复制配对码」，粘贴到下方并授权。", "2. Choose QR sign-in and scan with Mi Home, or try the demo.\n3. Click Copy pairing code in the bridge and paste it below."));
+                            settings_hint(ui,crate::tr!("本机 127.0.0.1:39861 · /status 读取状态 · /control 控制设备和场景", "Local 127.0.0.1:39861 · /status reads device data · /control operates devices and runs scenes"));
+                        } else if known && !dialog.loopback_paths.is_empty() {
                             settings_hint(ui,crate::tr!("允许查看进程。每次结束进程都需要你再次确认。","Allow process monitoring. Ending a process requires separate confirmation."));
                         } else if known || manifest.supports_codex_reader() {
                             // 预设连接的读取范围已在上方列明。
@@ -2148,19 +2153,28 @@ impl LocalPlugins {
                             }
                             let mut edit_token=|ui:&mut egui::Ui|{
                                 ui.add(egui::TextEdit::singleline(&mut dialog.loopback_token).password(true).char_limit(256).desired_width(365.0)
-                                    .hint_text(crate::tr!("配对凭据", "Pairing token")));
+                                    .hint_text(if mijia { crate::tr!("粘贴米家桥接配对码", "Paste the bridge pairing code") }
+                                        else { crate::tr!("配对凭据", "Pairing token") }));
                             };
                             if download==Some(companion::Service::Process) && default_endpoint {
                                 ui.collapsing(crate::tr!("手动输入配对凭据","Enter pairing token manually"),edit_token);
                             }else{edit_token(ui);}
                         }
                         let label = if grant.is_some() { crate::tr!("更新授权", "Update access") }
+                            else if mijia { crate::tr!("授权并连接米家", "Allow and connect Mi Home") }
                             else if known && dialog.loopback_paths.is_empty() {crate::tr!("允许并连接","Allow and connect")}
                             else if dialog.loopback_paths.is_empty() { crate::tr!("授权读取此地址", "Grant access to this address") }
                             else { crate::tr!("授权读取和本机动作", "Authorize reads and local actions") };
                         approve = ui.add_enabled(!dialog.url.trim().is_empty()
                             && (!dialog.loopback_bearer || source_write::valid_token(dialog.loopback_token.trim())),
                             egui::Button::new(label)).clicked();
+                        if mijia {
+                            ui.collapsing(crate::tr!("高级设置", "Advanced"), |ui| edit_url(ui, &mut dialog.url));
+                        }
+                        if before != dialog.url {
+                            dialog.loopback_token.clear();
+                            approve = false;
+                        }
                     }
                     SourceKind::Https => {
                         let network = network.as_ref().unwrap();

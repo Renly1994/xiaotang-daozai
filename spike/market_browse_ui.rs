@@ -1233,6 +1233,11 @@ impl LocalPlugins {
         } else {
             entry_description(entry)
         });
+        if catalog.is_official() && entry.id == companion::MIJIA_ID
+            && entry.presentation.as_ref().and_then(|p| p.maintainer.as_deref()) == Some("ZoneSUN")
+        {
+            ui.hyperlink_to(egui::RichText::new(crate::tr!("米家桥接下载与使用说明", "Mi Home bridge download and setup")).underline(), companion::MIJIA_SITE);
+        }
         let pending = crate::tr!("正在核验清单", "Checking manifest");
         let permissions = profile.as_ref().map(Profile::permissions).unwrap_or_else(|| pending.into());
         let page = profile.as_ref().map_or(pending, |p| if p.page {
