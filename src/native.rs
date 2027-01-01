@@ -1254,8 +1254,8 @@ impl Window {
         // 本机验证用：DAOZAI_OUTLINE_TEST=alpha 按 AMD 等路径处理；=opaque 再假装读回的画面没有透明通道。
         let opaque_surface=!direct_composition && (surface_needs_outline_clip(backend,&vendor,&renderer) || outline_test().is_some());
         if opaque_surface{glass_diagnostic(&format!("渲染兼容：{vendor} {renderer} {backend:?}，不直接信任系统透明合成，首帧前先按轮廓裁剪"));}
-        // 收紧外框只走 OpenGL 前缓冲读回；GPU 材质的透明交换链不收紧。
-        let crop=Crop{supported:cc.gl.is_some() && !opaque_surface && !direct_composition,gl:cc.gl.clone(),..Default::default()};
+        // OpenGL 用前缓冲或已有的分层窗口过渡；GPU 材质的透明交换链不收紧。
+        let crop=Crop{supported:cc.gl.is_some() && !direct_composition,gl:cc.gl.clone(),..Default::default()};
         watch_drag(hwnd,cc.egui_ctx.clone(),Arc::clone(&crop.drag_wake));
         // 排障用：DAOZAI_LAYERED=0 不读回画面，直接走轮廓裁剪，用来区分内存问题出在读回还是图形后端本身。
         let layering=if direct_composition || layering_disabled() {Layering::Unavailable}
@@ -1304,7 +1304,7 @@ impl Window {
                     && w > old_size.0 && h == old_size.1 && current.top == y
                     && ((current.left - x) - (w - old_size.0) / 2).abs() <= 1 {
                     if let Layering::Active(layered) = &mut self.layering {
-                        layered.keep_frame_position_after_widening(x - current.left);
+                        layered.keep_frame_position(x - current.left, 0);
                     }
                 }
             }
@@ -1345,7 +1345,12 @@ impl Window {
         self.crop.requested=bounds.filter(|_|self.crop.supported).map(|bounds|(bounds,transitioning));
     }
 
-    pub fn supports_compact_bounds(&self)->bool {self.crop.supported && self.crop.full.is_some()}
+    pub fn supports_compact_bounds(&self) -> bool {
+        // A real-alpha display layer can keep the last frame visible during
+        // a GL resize. The outline fallback needs the full canvas for its mask.
+        self.crop.supported && self.crop.full.is_some()
+            && (!self.opaque_surface || matches!(self.layering, Layering::Active(_)) && !self.outline.active)
+    }
 
     fn crop_region(&self, surface:[u32;2])->Option<eframe::egui_wgpu::capture::ReadbackRegion> {
         let (left,top,right,bottom)=self.region;
@@ -1434,6 +1439,17 @@ impl Window {
     }
 
     fn resize_crop(&mut self, canvas:RECT, current:RECT, target:RECT, frame:RECT, timings:&mut WindowUpdateTimings)->bool {
+        if self.opaque_surface {
+            // The display layer already owns the visible pixels. No front
+            // buffer copy or temporary bridge is needed to cover the resize.
+            if !self.move_crop_window(canvas, target) { return false; }
+            if let Layering::Active(layer) = &mut self.layering {
+                layer.keep_frame_position(target.left - current.left, target.top - current.top);
+            }
+            self.region = (i32::MIN, 0, 0, 0);
+            self.glass = None;
+            return true;
+        }
         if preserve_overlap(current,target)==Some(current) {
             use windows::Win32::Graphics::Gdi::{GetWindowRgn,OffsetRgn,RGN_AND};
             unsafe {
@@ -1498,11 +1514,11 @@ impl Window {
             if result.is_err() {return false;}
             self.crop.applied=(Some(target)!=self.crop.full).then_some(target);
             self.crop.managed_surface=true;
-            if !preserved {
+            if !preserved && !self.opaque_surface {
                 // 合成器未接受同屏幕坐标保留，后续沿用原固定外框。
                 self.crop.supported=false;
                 self.crop.requested=None;
-            } else if self.crop.applied.is_some() {
+            } else if self.crop.applied.is_some() && !self.opaque_surface {
                 self.crop.retry=CropRetry::Available;
             }
             true
@@ -1514,6 +1530,9 @@ impl Window {
         // 前缓冲不可用时直接恢复外框，旧剪区和输入坐标在本帧重算。
         if unsafe {SetWindowPos(self.hwnd,None,canvas.left,canvas.top,canvas.right-canvas.left,canvas.bottom-canvas.top,
             SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOCOPYBITS)}.is_err() {return false;}
+        if let (Some(current), Layering::Active(layer)) = (self.crop.applied, &mut self.layering) {
+            layer.keep_frame_position(-current.left, -current.top);
+        }
         self.crop.applied=None;
         self.crop.canvas_changed=false;
         self.region=(i32::MIN,0,0,0);
@@ -1566,10 +1585,21 @@ impl Window {
             }
         }
         let real = region.is_some() || crate::layered::has_real_alpha(size, rgba) && outline_test() != Some(true);
+        let mut origin = region.map_or([0, 0], |r| r.origin);
+        if let Some(crop) = self.crop.applied {
+            // Ignore pre-resize screenshots. The pill is in full-canvas coordinates.
+            if size != [(crop.right - crop.left) as usize, (crop.bottom - crop.top) as usize] { return None; }
+            if !real || !matches!(self.layering, Layering::Active(_)) {
+                self.crop.lost_frame();
+                return None;
+            }
+            origin = [crop.left as u32, crop.top as u32];
+        }
         if real {
-            if !self.outline.covers_resident_pill(size, rgba, region.map_or([0, 0], |r| r.origin))
+            if !self.outline.covers_resident_pill(size, rgba, origin)
                 || self.outline.resident_pill.is_none() && !rgba.chunks_exact(4).any(|pixel| pixel[3] != 0)
             {
+                if self.crop.applied.is_some() { self.crop.lost_frame(); }
                 return None;
             }
         } else if self.outline.polygons.is_empty() {
@@ -2182,6 +2212,66 @@ mod tests {
             }
             *hit().lock().unwrap_or_else(|e|e.into_inner())=saved;
             let _=DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn layered_gl_crop_keeps_last_frame_in_place_and_validates_local_pixels() {
+        use eframe::egui::{pos2, Rect};
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, windows::core::w!("STATIC"),
+                windows::core::w!(""), WS_POPUP | WS_VISIBLE, -10000, -10000, 320, 160, None, None, None, None).unwrap();
+            {
+                let mut native = Window {
+                    hwnd, taskbar_owned: Vec::new(), capture_exclusion: Default::default(),
+                    crop: Crop::default(), layering: Layering::Starting(None), region: (i32::MIN, 0, 0, 0),
+                    expanded: false, hook: HWINEVENTHOOK::default(), page_wheel_hook: None,
+                    browser_state: (None, PollClock::now()), drag_capture: DragCapture::default(),
+                    glass: None, backdrop: None, blur: false, blur_unavailable: true,
+                    opaque_surface: true, outline: ShapeAlpha::default(),
+                };
+                let full = RECT { left: 0, top: 0, right: 320, bottom: 160 };
+                let tight = RECT { left: 80, top: 100, right: 240, bottom: 160 };
+                let canvas = RECT { left: -10000, top: -10000, right: -9680, bottom: -9840 };
+                native.crop.full = Some(full);
+                native.crop.supported = true;
+                assert!(!native.supports_compact_bounds(), "wait for the first valid frame");
+                let mut frame = vec![0; 320 * 160 * 4];
+                frame[(120 * 320 + 120) * 4 + 3] = 255;
+                assert!(native.present_frame([320, 160], &frame));
+                assert!(native.supports_compact_bounds());
+                native.outline.active = true;
+                assert!(!native.supports_compact_bounds());
+                native.outline.active = false;
+                let mut timings = WindowUpdateTimings::default();
+                assert!(native.resize_crop(canvas, full, tight, tight, &mut timings));
+                assert_eq!(native.paint_offset(), Some([80, 100]));
+                assert!(native.crop.bridge.is_none());
+                let display_position = |native: &mut Window| {
+                    let Layering::Active(layer) = &mut native.layering else { panic!("lost display layer") };
+                    layer.sync(hwnd, false);
+                    let mut rect = RECT::default();
+                    GetWindowRect(layer.display(), &mut rect).unwrap();
+                    (rect.left, rect.top)
+                };
+                assert_eq!(display_position(&mut native), (-10000, -10000));
+                assert_eq!(native.present_readback([320, 160], &frame, None), None);
+                native.outline.resident_pill = Some(Rect::from_min_max(pos2(90.0, 110.0), pos2(230.0, 150.0)));
+                let mut pixels = vec![255; 160 * 60 * 4];
+                pixels[..4].fill(0);
+                assert!(native.present_frame([160, 60], &pixels));
+                assert_eq!(display_position(&mut native), (-9920, -9900));
+                assert!(native.resize_crop(canvas, tight, full, full, &mut timings));
+                assert_eq!(display_position(&mut native), (-9920, -9900));
+                assert_eq!(native.paint_offset(), Some([0, 0]));
+                assert!(native.resize_crop(canvas, full, tight, tight, &mut timings));
+                pixels[..4].fill(255);
+                assert_eq!(native.present_readback([160, 60], &pixels, None), None);
+                assert!(!native.supports_compact_bounds(), "recover on the full canvas after alpha loss");
+                assert!(native.restore_full_canvas(canvas));
+                assert_eq!(display_position(&mut native), (-9920, -9900));
+            }
+            let _ = DestroyWindow(hwnd);
         }
     }
 
