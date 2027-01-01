@@ -343,6 +343,25 @@ impl PinnedDisplay {
             .or(self.primary.as_ref()).unwrap_or(&PinnedPrimary::Page)
     }
 
+    // Small graphic buttons keep their glyph on hover. Use the declared width
+    // so squeezing a longer pin into a narrow taskbar cannot change its behavior.
+    fn hover_label<'a>(&self, target: &'a PinnedPrimary, vertical: bool) -> Option<&'a str> {
+        use crate::plugin_canvas::{Kind, Node, PINNED_MAX_HEIGHT};
+        fn has_text(nodes: &[Node]) -> bool {
+            nodes.iter().any(|node| match &node.kind {
+                Kind::Text { .. } => true,
+                Kind::Group { group, .. } => has_text(group),
+                _ => false,
+            })
+        }
+        let PinnedPrimary::Action { label, .. } = target else { return None };
+        let icon_only = self.canvas_for_dock(vertical).is_some_and(|slide| {
+            slide.width <= PINNED_MAX_HEIGHT as f32 && !slide.canvas.nodes.is_empty()
+                && !has_text(&slide.canvas.nodes)
+        });
+        (!icon_only).then_some(label.as_str())
+    }
+
     fn press_id(&self) -> eframe::egui::Id {
         eframe::egui::Id::new(("pinned-primary-press", &self.plugin))
     }
@@ -413,7 +432,7 @@ impl PinnedDisplay {
         }
         if let Some(target) = &hover {
             let response = response.on_hover_cursor(CursorIcon::PointingHand);
-            if let PinnedPrimary::Action { label, .. } = target {
+            if let Some(label) = self.hover_label(target, vertical) {
                 response.on_hover_text(label);
             }
         }
@@ -427,7 +446,7 @@ impl PinnedDisplay {
         let h = if vertical { crate::side_dock::PINNED_HEIGHT } else { self.content_height(false) };
         let left = x - width / 2.0;
         let top = y - h / 2.0;
-        if let PinnedPrimary::Action { label, .. } = target {
+        if let Some(label) = self.hover_label(target, vertical) {
             card.fill(left, top, width, h, 6.0, Color32::from_gray(38));
             let card = card.clipped(left, top, width, h);
             let label = card.fit(label, 10.5, W::Semibold, (width - 3.0).max(0.0));
@@ -915,6 +934,63 @@ mod tests {
         assert_eq!(target(&output, 0, false)?, PinnedPrimary::Page);
         assert_eq!(target(&output, 1, true)?, PinnedPrimary::Page);
         assert_eq!(target(&json!({"text":"旧插件"}), 0, false)?, PinnedPrimary::Page);
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_icon_actions_keep_the_glyph_and_click_on_hover() -> Result<()> {
+        let pin: Pinned = serde_json::from_value(json!({"canvas":[
+            {"width":24,"nodes":[{"line":[12,2,12,10]}],"primary":{"action":"off","label":"Off"}},
+            {"width":26,"nodes":[{"circle":[12,11,5]}],"primary":{"action":"move","label":"Move"}}
+        ]}))?;
+        for i in 0..2 {
+            let display = pin.display_slide(chrono::Utc::now(), i).0;
+            let ctx = egui::Context::default();
+            crate::theme::load_fonts(&ctx);
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(160.0, 100.0));
+            let pos = bounds.center();
+            let mut click = None;
+            for frame in 0..=12 {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if frame >= 11 {
+                    events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: frame == 11, modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let out = ctx.run(egui::RawInput {
+                    screen_rect: Some(bounds), time: Some(frame as f64 / 10.0), events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                        let card = crate::paint::Card::new(ui, egui::Pos2::ZERO, bounds);
+                        let theme = CanvasTheme { palette: None, accent: None, background: egui::Color32::BLACK };
+                        click = display.draw(&card, pos.x, pos.y, display.width(156.0), false, theme).0;
+                    });
+                });
+                if frame == 10 {
+                    assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+                    assert!(!out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Text(_))));
+                }
+            }
+            assert_eq!(click.as_ref(), Some(display.target(false)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_action_labels_follow_the_current_canvas() -> Result<()> {
+        let pin: Pinned = serde_json::from_value(json!({
+            "primary":{"action":"open","label":"Open"},
+            "canvas":[
+                {"width":24,"nodes":[{"group":[{"text":"A","at":[1,12],"size":11}]}]},
+                {"width":96,"nodes":[{"circle":[12,11,5]}]}
+            ],
+            "side_canvas":{"width":24,"nodes":[{"circle":[12,11,5]}]}
+        }))?;
+        for i in 0..2 {
+            let display = pin.display_slide(chrono::Utc::now(), i).0;
+            assert_eq!(display.hover_label(display.target(false), false), Some("Open"));
+            assert_eq!(display.hover_label(display.target(true), true), None);
+        }
         Ok(())
     }
 
