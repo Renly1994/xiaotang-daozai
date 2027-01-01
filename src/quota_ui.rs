@@ -146,9 +146,15 @@ fn color_picker(ui:&mut egui::Ui,provider:Provider,value:&mut Accent){
         ui.label(egui::RichText::new(value.label()).size(12.0).color(theme::GRAY));
     });
 }
+pub(crate) fn suppress_bar_tooltips(ctx:&egui::Context){
+    let pass=ctx.cumulative_pass_nr();
+    ctx.data_mut(|d|d.insert_temp(egui::Id::new("suppress-bar-tooltips"),pass));
+}
 pub(crate) fn bar_tooltip(response:egui::Response,text:String)->egui::Response{
     let ctx=&response.ctx;let id=response.id.with("bar-tooltip");
-    if response.hovered()&&!ctx.input(|i|i.pointer.any_down()){
+    if response.hovered()&&!ctx.input(|i|i.pointer.any_down())
+        && ctx.data(|d|d.get_temp::<u64>(egui::Id::new("suppress-bar-tooltips")))!=Some(ctx.cumulative_pass_nr())
+    {
         let now=ctx.input(|i|i.time);
         let since=ctx.data_mut(|data|*data.get_temp_mut_or_insert_with(id,||now));
         if now-since>=0.5{

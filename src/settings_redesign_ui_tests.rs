@@ -1504,6 +1504,8 @@ fn office_settings_expand_only_when_enabled() {
         let mut ui = SettingsSearchUi::at_size(language, theme, [690, 1500]);
         ui.h.app.settings_tab = 0;
         for _ in 0..3 { ui.frame(vec![]); }
+        let progress = crate::tr!("日程进度条", "Event progress bar");
+        assert!(ui.text(progress, false).is_none());
         let wrap = crate::tr!("下班前提醒收尾", "Remind me to wrap up");
         assert!(ui.text(wrap, false).is_none());
         ui.h.app.settings.visible_pages[crate::app::OFFICE_PAGE] = true;
@@ -1512,10 +1514,25 @@ fn office_settings_expand_only_when_enabled() {
         for _ in 0..60 { ui.frame(vec![]); }
         for _ in 0..3 { ui.frame(vec![]); }
         assert!(ui.text(wrap, false).is_some());
+        let row_y = ui.text(progress, false).expect("日程进度条开关应可见").y;
         ui.capture(name);
+        let switch = ui.h.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r) if (r.rect.size() - Vec2::new(34.0, 20.0)).length() < 0.1
+                && shape.clip_rect.contains_rect(r.rect) && r.rect.center().x > 400.0
+                && (-4.0..40.0).contains(&(r.rect.center().y - row_y)) => Some(r.rect.center()),
+            _ => None,
+        }).unwrap();
+        assert!(!ui.h.app.settings.office_event_progress);
+        for enabled in [true, false] {
+            ui.click_at(switch);
+            assert_eq!(ui.h.app.settings.office_event_progress, enabled);
+            assert_eq!(crate::model::Settings::load().office_event_progress, enabled);
+        }
         // 关着的时候，搜索里面的功能也能找到总开关。
         ui.h.app.settings.visible_pages[crate::app::OFFICE_PAGE] = false;
         ui.type_query(crate::tr!("演示保护", "Presentation guard"));
+        assert!(ui.result(crate::tr!("工作台", "Workbench")).is_some());
+        ui.type_query(progress);
         ui.click_result(crate::tr!("工作台", "Workbench"));
         for _ in 0..3 { ui.frame(vec![]); }
         assert_eq!(ui.h.app.settings_tab, 0);

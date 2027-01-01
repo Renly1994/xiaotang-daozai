@@ -90,8 +90,9 @@ pub(crate) struct State {
     was_protecting: bool,
     pub missed: Vec<Missed>,
     pub capture_applied: bool,
-    /// 正在进行的会议的起止时间，用于收起时的细进度线。
-    pub meeting: Option<(i64, i64)>,
+    /// 进度和提醒使用同一场最早结束的日程。
+    pub meeting: Option<(i64, i64, String)>,
+    pub progress_hit: Option<(crate::model::Dock, Rect)>,
     ending: std::collections::HashSet<String>,
     checked: Option<f64>,
     /// 已交给系统注册的快捷键，变化时才重新注册。
@@ -287,10 +288,9 @@ impl App {
         self.office.meeting = None;
         let mut nudge = None;
         if self.module_on(CALENDAR_PAGE) {
-            let events: Vec<_> = self.calendar_entries(today).into_iter().filter(|entry| !entry.event.all_day).map(|entry| entry.event.clone()).collect();
+            let events: Vec<_> = self.calendar_entries(today).into_iter().filter(|entry| !entry.event.all_day).map(|entry| entry.event).collect();
             let running = events.iter().filter_map(|event| Some((event, event.end.filter(|end| event.start <= now && now < *end)?))).min_by_key(|(_, end)| *end);
             if let Some((event, end)) = running {
-                self.office.meeting = Some((event.start, end));
                 let key = format!("{}|{end}", crate::calendar::dedupe_key(event));
                 if end - now <= 300 && end - event.start > 600 && !self.office.ending.contains(&key) {
                     let next = events.iter().filter(|next| next.start >= end - 60 && next.start <= end + 600).min_by_key(|next| next.start);
@@ -299,6 +299,7 @@ impl App {
                         || crate::tr!("还有 {left} 分钟", "{left} min left"; left = left),
                         |next| crate::tr!("还有 {left} 分钟，接着是 {title}", "{left} min left, then {title}"; left = left, title = next.title))));
                 }
+                self.office.meeting = Some((event.start, end, event.title.clone()));
             }
         }
         if let Some((key, body)) = nudge {
@@ -360,8 +361,10 @@ impl App {
 
     // ---------- 绘制 ----------
     /// 收起时贴着岛体下沿的会议进度。
-    pub(crate) fn draw_meeting_line(&self, painter: &egui::Painter, panel: Rect, radius: f32, alpha: f32, now: i64) {
-        let Some((start, end)) = self.office.meeting.filter(|(start, end)| end > start) else { return; };
+    pub(crate) fn draw_meeting_line(&mut self, painter: &egui::Painter, panel: Rect, radius: f32, alpha: f32, now: i64, hovered: bool) {
+        let Some((start, end, title)) = &self.office.meeting else { return; };
+        let (start, end) = (*start, *end);
+        if !(start..end).contains(&now) { return; }
         let share = ((now - start) as f32 / (end - start) as f32).clamp(0.0, 1.0);
         let inset = radius.min(panel.height() / 2.0) + 2.0;
         let line = if self.side() {
@@ -375,6 +378,37 @@ impl App {
         let color = if end - now <= 300 { Color32::from_rgb(255, 176, 64) } else { theme::LINK_SOFT };
         painter.rect_filled(line, 1.0, Color32::from_white_alpha(34).gamma_multiply(alpha));
         painter.rect_filled(Rect::from_min_size(line.min, egui::vec2(line.width() * share, line.height())), 1.0, color.gamma_multiply(alpha));
+        if self.open || alpha < 0.99 { return; }
+        let dock = self.dock();
+        self.office.progress_hit = Some((dock, line.expand2(Vec2::new(0.0, 2.0)).intersect(panel)));
+        if !hovered || painter.ctx().input(|i| i.pointer.any_down()) { return; }
+
+        use crate::model::Dock;
+        use egui::Align2;
+        let (pivot, pos) = match dock {
+            Dock::Top => (Align2::CENTER_TOP, panel.center_bottom() + Vec2::new(0.0, 5.0)),
+            Dock::Bottom => (Align2::CENTER_BOTTOM, panel.center_top() - Vec2::new(0.0, 5.0)),
+            Dock::Left => (Align2::LEFT_BOTTOM, panel.right_bottom() + Vec2::new(5.0, 0.0)),
+            Dock::Right => (Align2::RIGHT_BOTTOM, panel.left_bottom() - Vec2::new(5.0, 0.0)),
+        };
+        let title = if self.office_protecting() { crate::tr!("日程进行中", "Event in progress") }
+            else if title.trim().is_empty() { crate::tr!("未命名日程", "Untitled event") }
+            else { title.trim() };
+        let seconds = end - now;
+        let left = if seconds < 60 {
+            crate::tr!("还剩 {seconds} 秒", "{seconds} sec left";)
+        } else {
+            let minutes = (seconds + 59) / 60;
+            crate::tr!("还剩 {minutes} 分钟", "{minutes} min left";)
+        };
+        egui::Area::new(egui::Id::new("office-event-progress")).order(egui::Order::Tooltip)
+            .interactable(false).pivot(pivot).fixed_pos(pos).constrain_to(painter.clip_rect()).show(painter.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(240.0);
+                    ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate());
+                    ui.label(left);
+                });
+            });
     }
 
     fn chip(&self, c: &Card, x: f32, y: f32, w: f32, label: &str, id: &str, active: bool) -> egui::Response {

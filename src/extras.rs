@@ -2355,7 +2355,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::Language, ("界面语言", "Language"), NO_SEARCH_ALIAS),
             #[cfg(windows)]
             (Target::TrayButton, ("在岛上显示托盘按钮", "Show tray button on the island"), NO_SEARCH_ALIAS),
-            (Target::OfficeMode, ("工作台", "Workbench"), ("办公模式|办公|快捷输入|演示保护|共享屏幕|下班收尾|下班时间|日报", "Office mode|Quick input|Presentation guard|Screen sharing|Wrap up|Off work|Daily report")),
+            (Target::OfficeMode, ("工作台", "Workbench"), ("办公模式|办公|快捷输入|日程进度条|会议进度条|演示保护|共享屏幕|下班收尾|下班时间|日报", "Office mode|Quick input|Event progress bar|Meeting progress|Presentation guard|Screen sharing|Wrap up|Off work|Daily report")),
             #[cfg(windows)]
             (Target::OpenIsland, ("呼出岛仔", "Open Daozai"), ("快捷键|临时细线|临时隐藏", "Shortcut|Shortcuts|Toggle strip")),
             #[cfg(windows)]
@@ -4119,7 +4119,7 @@ impl App {
                         settings_label(ui, crate::tr!("工作台", "Workbench"));
                         settings_card(ui, |ui| {
                             use crate::office::Size;
-                            let before = (self.settings.office_merged, self.settings.office_size, self.settings.office_auto_protect, self.settings.office_wrap, self.settings.office_off_work, self.settings.office_hotkey.clone());
+                            let before = (self.settings.office_merged, self.settings.office_size, self.settings.office_auto_protect, self.settings.office_event_progress, self.settings.office_wrap, self.settings.office_off_work, self.settings.office_hotkey.clone());
                             let mut on = self.office_on();
                             settings_search_focus::row(ui, Target::OfficeMode, |ui| setting_row(ui, crate::tr!("工作台", "Workbench"),
                                 crate::tr!("多一个独立的页面，日程、待办、文件和剪贴板都能在里面直接用。", "Adds a page for your schedule, tasks, files and clipboard."), &mut on));
@@ -4133,6 +4133,9 @@ impl App {
                                 settings_control_row_right(ui, crate::tr!("页面大小", "Size"), |ui| {
                                     settings_segmented(ui, &mut self.settings.office_size, &[(Size::Standard, crate::tr!("标准", "Standard")), (Size::Full, crate::tr!("加大", "Large"))], 62.0);
                                 });
+                                ui.separator();
+                                setting_row(ui, crate::tr!("日程进度条", "Event progress bar"),
+                                    crate::tr!("收起时在岛底显示日程进度，悬停查看名称和剩余时间。", "Show progress along the bottom of the collapsed island. Hover to see the event and time left."), &mut self.settings.office_event_progress);
                                 ui.separator();
                                 settings_hint(ui, crate::tr!("这些功能工作台里都有。打开后不再单独占一页，提醒和同步照常。", "These are already in the workbench. Turn on to hide their separate pages. Alerts and sync keep working."));
                                 for (slot, page, label) in [
@@ -4168,7 +4171,7 @@ impl App {
                                     settings_control_row_right(ui, crate::tr!("下班时间", "Off work at"), |ui| { time_stepper(ui, &mut self.settings.office_off_work, "office-off-work"); });
                                 }
                             }
-                            if before != (self.settings.office_merged, self.settings.office_size, self.settings.office_auto_protect, self.settings.office_wrap, self.settings.office_off_work, self.settings.office_hotkey.clone()) {
+                            if before != (self.settings.office_merged, self.settings.office_size, self.settings.office_auto_protect, self.settings.office_event_progress, self.settings.office_wrap, self.settings.office_off_work, self.settings.office_hotkey.clone()) {
                                 self.settings.save();
                                 ctx.request_repaint_of(egui::ViewportId::ROOT);
                             }
