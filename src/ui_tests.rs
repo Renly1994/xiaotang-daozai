@@ -5435,6 +5435,24 @@ fn resident_layout_gallery(){
 }
 
 #[test]
+fn trae_client_logout_replaces_the_reading_instead_of_keeping_it(){
+    use crate::quota::{Account,Event,Provider,Snapshot,Window};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let id="trae-logout".to_owned();
+    h.app.quota.config.accounts.push(Account{id:id.clone(),provider:Provider::TraeCn,alias:"Trae CN".into(),source:"storage.json".into(),slot:Some("a".repeat(64)),enabled:true,pinned:true});
+    let reading=Snapshot{windows:vec![Window{label:"本周".into(),seconds:Some(604800),remaining:100.0,reset:None,amount:None}],at:chrono::Utc::now().timestamp(),..Default::default()};
+    h.app.quota_event(Event{id:id.clone(),result:Ok(reading.clone())});
+    h.app.quota_event(Event{id:id.clone(),result:Err(crate::quota::trae::LOGIN_ERROR.into())});
+    assert_eq!(h.app.quota.rows.get(&id).and_then(|row|row.as_ref().err()).map(String::as_str),Some(crate::quota::trae::LOGIN_ERROR),"客户端里退出登录后卡片必须显示已退出");
+    assert!(!h.app.quota.stale.contains_key(&id),"退出登录的提示不能挂在旧读数下面");
+    h.app.quota_event(Event{id:id.clone(),result:Ok(reading)});
+    h.app.quota_event(Event{id:id.clone(),result:Err("网络不可用".into())});
+    assert!(matches!(h.app.quota.rows.get(&id),Some(Ok(_))),"接口临时失败仍保留上次读数");
+    assert!(h.app.quota.stale.contains_key(&id));
+}
+
+#[test]
 fn quota_text_stays_inside_the_inner_ring_at_zero_and_full_usage() {
     use crate::quota::{Event,Snapshot,Window};
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
