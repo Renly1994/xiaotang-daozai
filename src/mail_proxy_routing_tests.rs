@@ -73,6 +73,7 @@ fn gmail_proxy_routes_connection_test_background_mail_and_management() {
     service.test(account.clone(), password.into());
     service.sync(std::slice::from_ref(&account), 120);
     service.manage(Request {
+        graph_ids: Default::default(),
         account: account.clone(), folder: Folder::Inbox, validity: None,
         known: vec![], extra: vec![], action: Action::Load,
     });

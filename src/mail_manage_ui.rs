@@ -2,7 +2,7 @@
 use crate::{app::{App,Cmd},mail::{Account,Item},mail_manage::{Action,Folder,Request,Snapshot,Completed}};
 use std::collections::{HashMap,HashSet};
 #[derive(Clone,Default,serde::Serialize,serde::Deserialize)]
-struct LocalFlags{seen:Option<bool>,removed:bool}
+struct LocalFlags{seen:Option<bool>,removed:bool,#[serde(default,skip_serializing_if="Option::is_none")] graph_id:Option<String>}
 fn identity(account:&Account)->String{
     let value=format!("{}:{}",account.provider.key(),account.credential_key());
     ring::digest::digest(&ring::digest::SHA256,value.as_bytes()).as_ref().iter().map(|b|format!("{b:02x}")).collect()
@@ -97,6 +97,11 @@ impl App{
             let Some(k)=self.mail_local_key(item)else{self.mail.manage.local=before;self.mail.manage.message=crate::tr!("请等待邮件状态同步完成", "Wait for mail to finish syncing").into();return;};
             let seen=self.mail_seen(item,folder);
             let flags=self.mail.manage.local.entry(k).or_default();
+            if matches!(action,Action::Move{..}){
+                flags.graph_id=if folder==Folder::Inbox{
+                    self.mail.manage.data.get(&(item.account.to_ascii_lowercase(),folder)).and_then(|s|s.graph_ids.get(&item.uid)).cloned()
+                }else{None};
+            }
             match action{Action::Read{seen,..}=>flags.seen=Some(seen),Action::ReadAll=>flags.seen=Some(true),Action::Move{..}=>{flags.removed=folder==Folder::Inbox;if flags.seen.is_none(){flags.seen=seen;}},Action::Load=>{}}
         }
         if let Err(error)=self.save_local_mail(){self.mail.manage.local=before;self.mail.manage.message=error;return;}
@@ -133,8 +138,22 @@ impl App{
                 extra=self.mail.manage.local.iter().filter(|(_,f)|f.removed).filter_map(|(k,_)|{let(v,uid)=k.strip_prefix(&prefix)?.split_once(':')?;Some((v.parse().ok()?,uid.parse().ok()?))}).collect();
                 extra.sort_unstable_by(|a,b|b.1.cmp(&a.1));extra.truncate(60);
             }
+            let mut graph_ids=HashMap::new();
+            if account.provider==crate::mail::Provider::Microsoft {
+                if let Action::Read{uid,..}|Action::Move{uid}=action{
+                    if let Some(id)=self.mail.manage.data.get(&(email.clone(),folder)).and_then(|s|s.graph_ids.get(&uid)){
+                        graph_ids.insert(uid,id.clone());
+                    }
+                }
+                let prefix=identity(&account);
+                for (v,uid) in &extra{
+                    if let Some(id)=self.mail.manage.local.get(&format!("{prefix}:{v}:{uid}")).and_then(|f|f.graph_id.as_ref()){
+                        graph_ids.insert(*uid,id.clone());
+                    }
+                }
+            }
             self.mail.manage.pending.insert(email);
-            self.pending.push(Cmd::MailManage(Request{account,folder,validity,known,extra,action:action.clone()}));
+            self.pending.push(Cmd::MailManage(Request{account,folder,validity,known,extra,graph_ids,action:action.clone()}));
         }
     }
     pub(crate) fn mail_reload_local(&mut self){
@@ -234,13 +253,13 @@ impl App{
     }
     #[test]fn local_trash_keeps_its_own_limit_when_inbox_also_has_recent_mail(){
         let ctx=eframe::egui::Context::default();let mut app=App::new(&ctx,Default::default());let a=account();app.mail.accounts=vec![a.clone()];app.settings.mail_sync_operations=false;app.mail.recent.clear();
-        for uid in 1..=60{app.mail.manage.local.insert(format!("{}:7:{uid}",identity(&a)),LocalFlags{seen:Some(false),removed:true});}
+        for uid in 1..=60{app.mail.manage.local.insert(format!("{}:7:{uid}",identity(&a)),LocalFlags{seen:Some(false),removed:true,graph_id:None});}
         let items=(1..=80).map(|uid|Item{html:String::new().into(),account:a.email.clone(),from:String::new(),subject:String::new(),time:String::new(),code:None,received_unix:None,summary:"".into(),links:vec![],meeting:None,uid}).collect();
-        app.mail_managed(Completed{request:Request{account:a,folder:Folder::Inbox,validity:None,known:vec![],extra:(1..=60).map(|uid|(7,uid)).collect(),action:Action::Load},result:Ok(Snapshot{validity:7,entries:(1..=80).map(|uid|(uid,false)).collect(),items})});
+        app.mail_managed(Completed{request:Request{graph_ids:Default::default(),account:a,folder:Folder::Inbox,validity:None,known:vec![],extra:(1..=60).map(|uid|(7,uid)).collect(),action:Action::Load},result:Ok(Snapshot{graph_ids:Default::default(),validity:7,entries:(1..=80).map(|uid|(uid,false)).collect(),items})});
         assert_eq!(app.mail.recent.len(),20);assert_eq!(app.mail.manage.trash.len(),60,"本机回收站不能被收件箱的显示上限截断");
     }
     #[test]fn read_state_is_separate_for_each_folder_and_account(){
-        let mut state=State::default();state.data.insert(("test@example.com".into(),Folder::Inbox),Snapshot{validity:1,entries:vec![(42,true)],items:vec![]});
+        let mut state=State::default();state.data.insert(("test@example.com".into(),Folder::Inbox),Snapshot{graph_ids:Default::default(),validity:1,entries:vec![(42,true)],items:vec![]});
         let item=Item{html:String::new().into(),account:"test@example.com".into(),from:String::new(),subject:String::new(),time:String::new(),code:None,received_unix:None,summary:"".into(),links:vec![],meeting:None,uid:42};
         assert_eq!(state.seen(&item,Folder::Inbox),Some(true));assert_eq!(state.seen(&item,Folder::Trash),None);
         let mut other=item;other.account="other@example.com".into();assert_eq!(state.seen(&other,Folder::Inbox),None);

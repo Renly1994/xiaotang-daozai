@@ -18,8 +18,15 @@ mod mail_proxy;
 #[path="mail_proxy_routing_tests.rs"]
 mod proxy_routing_tests;
 
+#[cfg(windows)]
+#[path="mail_microsoft.rs"]
+pub(crate) mod microsoft;
+#[cfg(windows)]
+#[path="mail_graph.rs"]
+pub(crate) mod graph;
+
 pub const SERVICE: &str = "Daozai.Mail";
-pub const MICROSOFT_UNSUPPORTED: &str = "Outlook、Hotmail、Live 和 Microsoft 365 云邮箱需要 OAuth 授权，岛仔暂不支持密码直连。";
+pub const MICROSOFT_LOGIN_HINT: &str = "请在邮箱服务中选择 Outlook / Hotmail，使用 Microsoft 登录。支持个人账号和 Microsoft 365 云邮箱，无需填写邮箱密码。";
 
 // ---------------------------------------------------------------- 邮箱类型
 
@@ -74,7 +81,7 @@ impl Provider {
             Provider::Exmail => crate::tr!("腾讯企业邮", "Tencent Exmail"),
             Provider::ICloud => crate::tr!("iCloud 邮箱", "iCloud Mail"),
             Provider::Gmail => "Gmail",
-            Provider::Microsoft => crate::tr!("Outlook / Hotmail（暂不支持）", "Outlook / Hotmail (Unsupported)"),
+            Provider::Microsoft => "Outlook / Hotmail",
             Provider::Custom => crate::tr!("自定义 IMAP", "Custom IMAP"),
         }
     }
@@ -106,9 +113,9 @@ impl Provider {
         match self {
             Provider::Microsoft => {
                 if crate::locale::is_english() {
-                    "Outlook, Hotmail, Live, and cloud Microsoft 365 accounts require OAuth. Daozai cannot connect to them using a password."
+                    "Choose Outlook / Hotmail and sign in with Microsoft for personal or Microsoft 365 cloud mailboxes."
                 } else {
-                    MICROSOFT_UNSUPPORTED
+                    MICROSOFT_LOGIN_HINT
                 }
             }
             Provider::Custom => crate::tr!("向学校或单位管理员确认 IMAP 主机、TLS 端口及用户名。仅支持连接即加密的 IMAP over TLS（通常 993）与 LOGIN/应用专用密码。严格校验证书；不支持明文、STARTTLS、OAuth2 或网页登录/SSO。修改服务器或用户名必须重新输入该目标的授权码。", "Ask your administrator for the IMAP host, TLS port, and username. Daozai requires IMAP over TLS from the start of the connection (usually on port 993) and uses LOGIN with an app password. Daozai validates server certificates. Plaintext, STARTTLS, OAuth2, web sign-in, and SSO are unsupported. Enter a new app password when you change the server or username."),
@@ -128,7 +135,7 @@ impl Provider {
             Provider::Exmail => (crate::tr!("打开腾讯企业邮网页版", "Open Tencent Exmail"), "https://exmail.qq.com/"),
             Provider::ICloud => (crate::tr!("打开 Apple 账户", "Open Apple Account"), "https://account.apple.com/"),
             Provider::Gmail => (crate::tr!("打开应用专用密码", "Open App Passwords"), "https://myaccount.google.com/apppasswords"),
-            Provider::Microsoft => (crate::tr!("打开 Outlook 网页版", "Open Outlook on the Web"), "https://outlook.live.com/mail/"),
+            Provider::Microsoft => (crate::tr!("打开微软应用注册", "Open Microsoft app registrations"), "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"),
             Provider::Custom => ("", ""),
         }
     }
@@ -211,6 +218,7 @@ impl Account {
     }
     /// Custom secrets are bound to the TLS endpoint and exact login identity.
     pub fn credential_key(&self)->String{
+        if self.provider==Provider::Microsoft{return format!("graph-{}",key(self));}
         if self.provider!=Provider::Custom{return key(self);}
         let identity=match self.endpoint(){Ok((host,port,user))=>format!("{}\0{host}\0{port}\0{user}",key(self)),Err(_)=>"invalid-custom-endpoint".into()};
         let digest=ring::digest::digest(&ring::digest::SHA256,identity.as_bytes());
@@ -986,7 +994,9 @@ mod service {
                     let _ = std::thread::Builder::new()
                         .name("daozai-mail-test".into())
                         .spawn(move || {
-                            let result = net::probe(&account, &password);
+                            let result = if account.provider==Provider::Microsoft{
+                                microsoft::request(&account,"GET",graph::PROBE,"").map(|_|())
+                            }else{net::probe(&account, &password)};
                             let _ = ev.send(Event::Test {
                                 account: account.email,
                                 ok: result.is_ok(),
@@ -1001,7 +1011,7 @@ mod service {
         }
     }
 
-    fn sleep_stop(stop: &AtomicBool, secs: u64) -> bool {
+    pub(super) fn sleep_stop(stop: &AtomicBool, secs: u64) -> bool {
         sleep_until_stop(stop,Instant::now()+Duration::from_secs(secs))
     }
 
@@ -1083,6 +1093,9 @@ mod service {
     }
 
     fn worker(account: Account, stop: Arc<AtomicBool>, interval: Arc<AtomicU64>, ev: Sender<Event>) {
+        if account.provider==Provider::Microsoft{
+            return graph::monitor(&account,&stop,&interval,&ev);
+        }
         if let Err(error)=account.endpoint(){
             let _=ev.send(Event::Status{account:account.email,status:Status::Failed(error)});return;
         }
@@ -1858,11 +1871,11 @@ END:VCALENDAR\r\n";
 
 #[cfg(test)]
 mod custom_endpoint_tests {
- #[test] fn microsoft_cloud_accounts_report_unsupported_before_connecting(){
+ #[test] fn microsoft_cloud_accounts_never_use_imap_passwords(){
   let a=Account{email:"test@hotmail.com".into(),provider:Provider::Microsoft,custom:None,enabled:true,use_windows_proxy:false};
-  let error=a.endpoint().expect_err("尚未支持的微软邮箱不能发起连接");
-  assert!(error.contains("OAuth")&&error.contains("暂不支持"));
-  assert!(Provider::Microsoft.label().contains("暂不支持"));
+  let error=a.endpoint().expect_err("微软云邮箱不能发起密码连接");
+  assert!(error.contains("Microsoft 登录"));
+  assert_ne!(a.credential_key(),key(&a));
   for host in ["outlook.office365.com"," IMAP-MAIL.OUTLOOK.COM ","outlook.live.com","imap.outlook.com"]{
    let b=Account{email:"student@example.edu".into(),provider:Provider::Custom,custom:Some(CustomImap{host:host.into(),port:993,username:String::new()}),..a.clone()};
    assert_eq!(b.endpoint().unwrap_err(),error,"微软云主机应显示同一提示");

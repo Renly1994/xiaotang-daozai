@@ -712,6 +712,10 @@ pub(crate) struct MailState {
 
 #[derive(Default)]
 pub(crate) struct MailForm {
+    #[cfg(windows)]
+    pub microsoft_login: Option<mail::microsoft::Login>,
+    pub microsoft_id:String,
+    pub microsoft_email:Option<String>,
     pub provider: mail::Provider,
     pub custom: mail::CustomImap,
     pub use_windows_proxy: bool,

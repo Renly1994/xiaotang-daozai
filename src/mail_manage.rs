@@ -5,9 +5,9 @@ pub enum Folder{#[default] Inbox,Trash}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Action{Load,Read{uid:u32,seen:bool},ReadAll,Move{uid:u32}}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Request{pub account:Account,pub folder:Folder,pub validity:Option<u32>,pub known:Vec<u32>,pub extra:Vec<(u32,u32)>,pub action:Action}
+pub struct Request{pub graph_ids:std::collections::HashMap<u32,String>,pub account:Account,pub folder:Folder,pub validity:Option<u32>,pub known:Vec<u32>,pub extra:Vec<(u32,u32)>,pub action:Action}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Snapshot{pub validity:u32,pub entries:Vec<(u32,bool)>,pub items:Vec<Item>}
+pub struct Snapshot{pub graph_ids:std::collections::HashMap<u32,String>,pub validity:u32,pub entries:Vec<(u32,bool)>,pub items:Vec<Item>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Completed{pub request:Request,pub result:Result<Snapshot,String>}
 
@@ -94,9 +94,10 @@ mod protocol{
             if request.validity==Some(validity)&&request.known.contains(uid){continue;}
             if let Some(item)=crate::mail::fetch::item(session,*uid,&request.account).map_err(|_|"读取邮件失败，请刷新后重试")?{items.push(item);}
         }
-        Ok(Snapshot{validity,entries,items})
+        Ok(Snapshot{validity,entries,items,graph_ids:Default::default()})
     }
     pub(super) fn run(request:&Request)->Result<Snapshot,String>{
+        if request.account.provider==crate::mail::Provider::Microsoft{return crate::mail::graph::manage(request);}
         let password=crate::mail::secrets::load(&request.account.credential_key())?;
         let mut session=crate::mail::net::connect(&request.account,&password)?;
         let result=execute(&mut session,request);let _=session.logout();result
@@ -108,7 +109,7 @@ mod protocol{
         impl Read for Wire{fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{self.input.read(b)}}
         impl Write for Wire{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.out.lock().unwrap().extend_from_slice(b);Ok(b.len())}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
         fn session(replies:&str)->(imap::Session<Wire>,Arc<Mutex<Vec<u8>>>){let out=Arc::new(Mutex::new(Vec::new()));let wire=Wire{input:Cursor::new(format!("a1 OK login\r\n{replies}").into_bytes()),out:out.clone()};(imap::Client::new(wire).login("test","test").unwrap(),out)}
-        fn request(action:Action)->Request{Request{account:Account{email:"test@example.com".into(),provider:crate::mail::Provider::Qq,custom:None,enabled:true,use_windows_proxy:false},folder:Folder::Inbox,validity:Some(7),known:vec![42],extra:vec![],action}}
+        fn request(action:Action)->Request{Request{graph_ids:Default::default(),account:Account{email:"test@example.com".into(),provider:crate::mail::Provider::Qq,custom:None,enabled:true,use_windows_proxy:false},folder:Folder::Inbox,validity:Some(7),known:vec![42],extra:vec![],action}}
         #[test]fn changed_uid_validity_blocks_all_writes(){
             let(mut s,out)=session("* OK [UIDVALIDITY 8] changed\r\na2 OK select\r\n");
             assert!(execute(&mut s,&request(Action::Read{uid:42,seen:true})).is_err());
