@@ -3076,6 +3076,68 @@ impl LocalPlugins {
         let mut submit = false;
         #[cfg(windows)]
         let mut authorize = false;
+        #[cfg(windows)]
+        let mijia = companion::Service::download_for(manifest) == Some(companion::Service::Mijia);
+        #[cfg(windows)]
+        let mut source_card = |ui: &mut egui::Ui, drafts: &mut Values| {
+            settings_label(ui, crate::tr!("数据来源", "Data source"));
+            settings_card(ui, |ui| {
+                let label = if manifest.supports_codex_reader() {crate::tr!("统计助手（可选）", "Usage helper (optional)")}
+                    else if let Some(source) = &manifest.attribution {source.label.as_str()}
+                    else if mijia {crate::tr!("读取状态、控制设备和场景", "Read status, control devices and run scenes")}
+                    else if !manifest.write_sources.is_empty() {crate::tr!("本机数据与操作", "Local data and actions")}
+                    else if manifest.https_post() {crate::tr!("发送内容", "Submit content")}
+                    else {crate::tr!("只读数据源", "Read-only data sources")};
+                ui.horizontal(|ui| {
+                    if let Some(url) = manifest.attribution.as_ref().and_then(|source| source.url.as_deref()) {
+                        ui.hyperlink_to(label, url);
+                    } else {
+                        ui.label(label);
+                    }
+                    if record.source_grant().is_some() {
+                        ui.colored_label(ok_color(ui), crate::tr!("已授权", "Authorized"));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        authorize = ui.button(if record.source_grant().is_some() {
+                            crate::tr!("管理授权", "Manage access")
+                        } else {
+                            crate::tr!("连接", "Connect")
+                        }).clicked();
+                    });
+                });
+                if mijia {
+                    settings_hint(ui, if record.source_grant().is_some() {
+                        crate::tr!("重新配对时，在米家桥接中复制新配对码，再点「管理授权」。", "To pair again, copy a new code from the Mi Home bridge and select Manage access.")
+                    } else {
+                        crate::tr!("点「连接」下载桥接，解压后运行 MijiaBridge.exe。扫码登录或体验演示后，点「复制配对码」，回到岛仔粘贴并授权。", "Select Connect to download the bridge. Extract and run MijiaBridge.exe. Sign in by QR code or try the demo, then copy the pairing code and paste it in Daozai to authorize.")
+                    });
+                }
+                if record.source_grant().is_some() && record.network().is_some() {
+                    match self.source_fetch.get(id) {
+                        Some(fetch) if fetch.last_success.is_some() => {
+                            let time = fetch.last_success.as_ref().unwrap();
+                            settings_hint(ui, &crate::tr!("最近成功读取 {}", "Last read {}"; time.format("%m-%d %H:%M")));
+                        }
+                        Some(_) => { ui.colored_label(warn_color(ui), crate::tr!("暂未取到数据", "No data received yet")); }
+                        None if record.enabled && !record.status_page_disabled => settings_hint(ui, crate::tr!("等待读取", "Waiting for data")),
+                        None => {}
+                    }
+                }
+                if let Some(min) = record.network().and_then(|network| network.min_refresh_seconds) {
+                    ui.separator();
+                    let draft = drafts.entry(source_https::REFRESH_FIELD.into())
+                        .or_insert_with(|| record.refresh_interval().as_secs().to_string());
+                    let mut seconds = draft.parse::<u32>().unwrap_or(min);
+                    settings_control_row(ui, crate::tr!("刷新间隔", "Refresh interval"), 80., |ui| {
+                        ui.add_sized([105.0, 27.0], egui::DragValue::new(&mut seconds)
+                            .range(min..=source_https::MAX_REFRESH_SECONDS).suffix(crate::tr!(" 秒", " sec")))
+                    });
+                    *draft = seconds.to_string();
+                }
+            });
+        };
+        #[cfg(windows)]
+        if mijia { source_card(ui, drafts); }
         for ((section, heading), fields) in sections {
             if grouped {
                 settings_label(ui, heading);
@@ -3112,55 +3174,19 @@ impl LocalPlugins {
             });
         }
         if manifest.settings_info.is_some() {
-            settings_card(ui, |ui| settings_info::show(ui, package));
-        }
-        #[cfg(windows)]
-        if record.source_kind().is_some() {
-            settings_label(ui, crate::tr!("数据来源", "Data source"));
             settings_card(ui, |ui| {
-                let label = if manifest.supports_codex_reader() {crate::tr!("统计助手（可选）", "Usage helper (optional)")}
-                    else {manifest.attribution.as_ref().map_or(crate::tr!("只读数据源", "Read-only data sources"), |source| source.label.as_str())};
-                ui.horizontal(|ui| {
-                    if let Some(url) = manifest.attribution.as_ref().and_then(|source| source.url.as_deref()) {
-                        ui.hyperlink_to(label, url);
-                    } else {
-                        ui.label(label);
-                    }
-                    if record.source_grant().is_some() {
-                        ui.colored_label(ok_color(ui), crate::tr!("已授权", "Authorized"));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        authorize = ui.button(if record.source_grant().is_some() {
-                            crate::tr!("管理授权", "Manage access")
-                        } else {
-                            crate::tr!("连接", "Connect")
-                        }).clicked();
-                    });
-                });
-                if record.source_grant().is_some() && record.network().is_some() {
-                    match self.source_fetch.get(id) {
-                        Some(fetch) if fetch.last_success.is_some() => {
-                            let time = fetch.last_success.as_ref().unwrap();
-                            settings_hint(ui, &crate::tr!("最近成功读取 {}", "Last read {}"; time.format("%m-%d %H:%M")));
-                        }
-                        Some(_) => { ui.colored_label(warn_color(ui), crate::tr!("暂未取到数据", "No data received yet")); }
-                        None if record.enabled && !record.status_page_disabled => settings_hint(ui, crate::tr!("等待读取", "Waiting for data")),
-                        None => {}
-                    }
+                // 1.5.4 附带的说明仍指向旧授权入口，保留原文供展开查看。
+                #[cfg(windows)]
+                if mijia && manifest.version == "1.5.4"
+                    && package.data.get("guide.json").is_some_and(|s| s.contains("「授权数据源」")) {
+                    settings_info::folding_section(ui, crate::tr!("插件附带说明（旧版入口）", "Plugin guide (older controls)"), true, |ui| settings_info::show(ui, package));
+                    return;
                 }
-                if let Some(min) = record.network().and_then(|network| network.min_refresh_seconds) {
-                    ui.separator();
-                    let draft = drafts.entry(source_https::REFRESH_FIELD.into())
-                        .or_insert_with(|| record.refresh_interval().as_secs().to_string());
-                    let mut seconds = draft.parse::<u32>().unwrap_or(min);
-                    settings_control_row(ui, crate::tr!("刷新间隔", "Refresh interval"), 80., |ui| {
-                        ui.add_sized([105.0, 27.0], egui::DragValue::new(&mut seconds)
-                            .range(min..=source_https::MAX_REFRESH_SECONDS).suffix(crate::tr!(" 秒", " sec")))
-                    });
-                    *draft = seconds.to_string();
-                }
+                settings_info::show(ui, package);
             });
         }
+        #[cfg(windows)]
+        if !mijia && record.source_kind().is_some() { source_card(ui, drafts); }
         #[cfg(windows)]
         if authorize {
             self.open_source_dialog(ui, id);

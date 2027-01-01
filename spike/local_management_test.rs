@@ -1858,7 +1858,17 @@ fn first_use_mijia_explains_pairing_before_authorization() -> Result<()> {
     let root = std::env::temp_dir().join(format!("daozai-mijia-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
     fs::create_dir_all(&root)?;
     let id = "isle.mijia";
-    let m = companion::mijia_test_manifest();
+    let mut m = companion::mijia_test_manifest();
+    m["api"] = json!(2);
+    m["version"] = json!("1.5.4");
+    m["capabilities"].as_array_mut().unwrap().push(json!("settings"));
+    m["settings"] = json!([{"key":"free_mix","label":"启用自由搭配","type":"switch","default":"true"}]);
+    m["data"] = json!(["guide.json"]);
+    m["settingsInfo"] = json!([{
+        "title": "首次使用引导", "collapsed": false,
+        "source": {"file": "guide.json"}, "labelField": "step"
+    }]);
+    fs::write(root.join("guide.json"), r#"[{"step":"点「授权数据源」"}]"#)?;
     let path = root.join("plugin.json");
     fs::write(&path, serde_json::to_vec(&m)?)?;
     fs::write(root.join("main.js"), include_bytes!("examples/canvas-demo/main.js"))?;
@@ -1896,6 +1906,21 @@ fn first_use_mijia_explains_pairing_before_authorization() -> Result<()> {
     click(&ctx, "取消", &mut draw);
     assert!(host.source_grant(id).is_none() && !host.records[id].enabled);
     assert!(host.first_use.is_none());
+    host.enable(id, true)?;
+    let mut settings = |ui: &mut egui::Ui| host.standalone_settings(ui, id);
+    let view = frame(&ctx, vec![], &mut settings);
+    assert!(!has_text(&view, "只读数据源") && has_text(&view, "读取状态、控制设备和场景"));
+    assert!(!has_text(&view, "点「授权数据源」") && has_text(&view, "插件附带说明（旧版入口）"));
+    let top = |label: &str| view.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().top()),
+        _ => None,
+    }).unwrap();
+    assert!(top("连接") < top("启用自由搭配"), "先连接，再设置设备");
+    click(&ctx, "插件附带说明（旧版入口）", &mut settings);
+    assert!(has_text(&frame(&ctx, vec![], &mut settings), "点「授权数据源」"));
+    click(&ctx, "连接", &mut settings);
+    assert!(has_text(&frame(&ctx, vec![], &mut settings), "连接米家"));
+    assert!(host.source_grant(id).is_none());
     drop(host);
     fs::remove_dir_all(root)?;
     Ok(())
