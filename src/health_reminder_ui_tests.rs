@@ -163,6 +163,46 @@ fn health_badges_confirm_independently_and_do_not_record_water(){
 }
 
 #[test]
+fn health_badge_logs_one_custom_serving_only_when_enabled(){
+    use crate::model::Dock;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (dock,open) in [(Dock::Top,false),(Dock::Top,true),(Dock::Left,true),(Dock::Right,true)] {
+        let mut h=due();
+        assert!(!h.app.settings.water_badge_records);
+        h.app.settings.water_badge_records=true;
+        h.app.settings.serving_ml=375;
+        h.app.settings.dock=dock;
+        h.app.settings.save();
+        assert!(crate::model::Settings::load().water_badge_records);
+        if open {
+            h.app.show_page(crate::app::WATER_PAGE);
+            h.hover(H::local(280.0,80.0),1.0);
+        }
+        click_badge(&mut h,"water");
+        h.app.acknowledge_health_badge(crate::extras::HealthReminder::Water);
+        assert_eq!(h.app.water.drunk_ml,375,"重复的确认事件不能再记一杯");
+        assert_eq!(h.app.last_drink.map(|(amount,_)|amount),Some(375));
+        assert!((h.app.last_reminder-h.t).abs()<0.1);
+        assert!(h.app.health_pending[1]);
+        click_badge(&mut h,"sit");
+        assert_eq!(h.app.water.drunk_ml,375);
+        assert_eq!(h.app.health_pending,[false,false]);
+    }
+}
+
+#[test]
+fn health_badge_setting_preserves_banner_dismissal(){
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.frame(vec![]);
+    h.app.settings.water_badge_records=true;
+    h.app.alert("喝水时间到了","喝点水吧",2,false);
+    for _ in 0..60{h.frame(vec![]);}
+    h.click_text("知道了");
+    assert!(!h.app.health_pending[0]);
+    assert_eq!(h.app.water.drunk_ml,0);
+}
+
+#[test]
 fn health_pending_survives_restart_and_day_change(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=due();
     h.app=App::new(&h.ctx,Options{fetch_lyrics:false,pet_idle:1e9});h.frame(vec![]);

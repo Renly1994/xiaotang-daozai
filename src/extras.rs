@@ -367,6 +367,21 @@ impl App {
             && (match kind {HealthReminder::Water=>self.water.remind,HealthReminder::Sit=>self.settings.sit_remind})
             && (self.open || !self.notice.as_ref().is_some_and(|a|a.health()==Some(*kind)))).collect()
     }
+    pub(crate) fn acknowledge_health_badge(&mut self,kind:HealthReminder) {
+        if !self.health_pending[kind as usize]{return;}
+        if kind==HealthReminder::Water && self.settings.water_badge_records {
+            self.drink_water();
+        } else {
+            self.confirm_health_reminder(kind);
+        }
+    }
+    pub(crate) fn health_badge_hint(&self,kind:HealthReminder)->String {
+        if kind==HealthReminder::Water && self.settings.water_badge_records {
+            crate::tr!("{} · 点击记录 {} ml", "{} · Click to log {} mL";kind.label(),self.settings.serving_ml)
+        } else {
+            crate::tr!("{} · 点击确认，重新计时", "{} · Click to acknowledge and reset";kind.label())
+        }
+    }
     pub(crate) fn confirm_health_reminder(&mut self,kind:HealthReminder) {
         self.health_pending[kind as usize]=false;
         crate::model::save_health_pending(self.health_pending);
@@ -2308,6 +2323,7 @@ const NO_SEARCH_ALIAS: SettingsText = ("", "");
 const LYRICS_SECTION: SettingsText = ("歌词", "Lyrics");
 const ISLAND_LYRICS_LABEL: SettingsText = ("岛上歌词", "Lyrics on the Island");
 const EXPANDED_LYRICS_LABEL: SettingsText = ("展开时显示歌词", "Lyrics in Expanded View");
+const LYRICS_TRANSLATION_LABEL: SettingsText = ("双语歌词", "Bilingual Lyrics");
 const LYRICS_OFFSET_LABEL: SettingsText = ("时间偏移", "Timing Offset");
 #[cfg(feature="sdk-js")]
 const ISLAND_LYRIC_STYLE_LABEL: SettingsText = ("岛上歌词样式", "Island lyric styling");
@@ -2366,6 +2382,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
         1 => &[
             (Target::IslandLyrics, ISLAND_LYRICS_LABEL, NO_SEARCH_ALIAS),
             (Target::ExpandedLyrics, EXPANDED_LYRICS_LABEL, NO_SEARCH_ALIAS),
+            (Target::LyricsTranslation, LYRICS_TRANSLATION_LABEL, ("歌词翻译|歌词译文|译文", "Lyric translations|Translation")),
             (Target::LyricsOffset, LYRICS_OFFSET_LABEL, ("歌词|歌词延迟|歌词偏移|歌词不同步", "Lyrics|Lyrics delay|Lyrics offset|Lyrics out of sync")),
             (Target::BrowserAudio, ("浏览器媒体", "Browser media"), ("网页播放|网页音乐|浏览器音乐","Web audio|Browser music")),
         ],
@@ -2378,6 +2395,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::WaterInterval, ("提醒间隔", "Interval"), ("喝水间隔|饮水间隔", "Hydration interval")),
             (Target::WaterBanner, ("喝水提醒时长", "Alert length"), ("喝水弹窗|饮水提醒时长", "Water alert duration|Hydration banner duration")),
             (Target::ServingSize, ("每次记录", "Serving Size"), ("每次饮水量", "")),
+            (Target::WaterBadge, ("点击图标记一杯", "Log Water on Icon Click"), ("喝水图标|一键喝水|饮水记录", "Drink reminder icon")),
             (Target::WaterGoal, ("每日目标", "Daily Goal"), ("饮水目标|喝水目标", "Hydration goal")),
             (Target::StandUp, ("久坐提醒", "Stand-up Alerts"), NO_SEARCH_ALIAS),
             (Target::SittingLimit, ("久坐时长", "Sitting Limit"), NO_SEARCH_ALIAS),
@@ -4375,6 +4393,8 @@ impl App {
                                 ui.separator();
                                 settings_search_focus::row(ui, Target::ExpandedLyrics, |ui| setting_row(ui,settings_text(EXPANDED_LYRICS_LABEL),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled));
                                 self.show_lyrics=self.settings.lyrics_enabled;
+                                ui.separator();
+                                settings_search_focus::row(ui, Target::LyricsTranslation, |ui| setting_row(ui,settings_text(LYRICS_TRANSLATION_LABEL),crate::tr!("来源提供译文时，在岛上和音乐页的当前歌词下方显示","Show available translations below the current line on the island and music page"),&mut self.settings.lyrics_translation));
                                 #[cfg(feature="sdk-js")]
                                 {
                                     settings_search_focus::row(ui, Target::LyricsPicker, |ui| self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Lyrics,None));
@@ -4439,6 +4459,7 @@ impl App {
                                         });
                                     });
                                     settings_search_focus::row(ui, Target::ServingSize, |ui| setting_number(ui,crate::tr!("每次记录", "Serving Size"),&mut self.settings.serving_ml,50,1000," ml",25.0));
+                                    settings_search_focus::row(ui, Target::WaterBadge, |ui| setting_row(ui,crate::tr!("点击图标记一杯", "Log Water on Icon Click"),crate::tr!("点常驻水滴图标记录一次饮水，点横幅「知道了」只确认提醒", "Click the water icon to log one serving. Got it only dismisses the alert."),&mut self.settings.water_badge_records));
                                     if settings_search_focus::row(ui, Target::WaterGoal, |ui| setting_number(ui,crate::tr!("每日目标", "Daily Goal"),&mut self.water.goal_ml,500,6000," ml",50.0)){self.water.save();}
                                 });
                                 ui.separator();

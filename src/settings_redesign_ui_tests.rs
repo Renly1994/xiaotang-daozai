@@ -806,7 +806,7 @@ fn settings_search_selected_rows_have_native_vertical_padding() {
             let (plate, clip) = ui.sidebar_highlight(selected).expect("搜索选中底板");
             assert!(clip.contains_rect(plate), "{name} {kind} 选中圆角须完整");
             let icons = ui.search_icons();
-            assert_eq!(icons.len(), 5);
+            assert_eq!(icons.len(), 6);
             let icon = icons[index];
             let content_top = icon.top();
             assert_eq!(content_top, [51.0, 86.0][index]);
@@ -909,7 +909,7 @@ fn settings_search_locates_music_rows_and_restores_dividers() {
         ui.h.app.settings_tab = 1;
         ui.frame(vec![]);
         let original = ui.body_dividers();
-        assert_eq!(original.len(), 2);
+        assert_eq!(original.len(), 3);
         let before = format!("{:?}", ui.h.app.settings);
         let settings_path = crate::model::config_dir().join("settings.txt");
         let settings_on_disk = std::fs::read(&settings_path).ok();
@@ -917,6 +917,7 @@ fn settings_search_locates_music_rows_and_restores_dividers() {
         for (target, label, position, muted, corners) in [
             (Target::IslandLyrics, crate::tr!("岛上歌词", "Lyrics on the Island"), "first", 1, [10,10,0,0]),
             (Target::ExpandedLyrics, crate::tr!("展开时显示歌词", "Lyrics in Expanded View"), "middle", 2, [0,0,0,0]),
+            (Target::LyricsTranslation, crate::tr!("双语歌词", "Bilingual Lyrics"), "translation", 2, [0,0,0,0]),
             (Target::LyricsOffset, crate::tr!("时间偏移", "Timing Offset"), "last", 1, [0,0,10,10]),
         ] {
             let body_before = ui.h.shapes.iter().find_map(|s| match &s.shape {
@@ -933,7 +934,15 @@ fn settings_search_locates_music_rows_and_restores_dividers() {
                 _ => None,
             });
             assert!(body_before.is_some());
-            assert_eq!(body_before, body_after, "可见时不应滚动");
+            // 小窗口中第四行的说明位于视口外，定位后按滚动距离核对分隔线。
+            let mut expected=original.clone();
+            if size==[600,450] && target==Target::LyricsOffset {
+                let shift=body_after.unwrap().y-body_before.unwrap().y;
+                assert!(shift<0.0);
+                for (y,_) in &mut expected {*y+=shift;}
+            } else {
+                assert_eq!(body_before, body_after, "可见时不应滚动");
+            }
             if position == "middle" {
                 ui.advance_focus_time(0.060);
                 assert!(ui.body_highlight(color.gamma_multiply(0.5)).is_some());
@@ -944,7 +953,8 @@ fn settings_search_locates_music_rows_and_restores_dividers() {
             assert!(clip.contains_rect(rect));
             assert_eq!([radius.nw,radius.ne,radius.sw,radius.se], corners);
             let peak = ui.body_dividers();
-            assert_eq!(peak.iter().map(|p| p.0).collect::<Vec<_>>(), original.iter().map(|p| p.0).collect::<Vec<_>>());
+            assert_eq!(peak.len(),expected.len());
+            assert!(peak.iter().zip(&expected).all(|(a,b)|(a.0-b.0).abs()<1.0));
             assert_eq!(peak.iter().filter(|(_, c)| c.a() == 0).count(), muted);
             if size == [1246,888] && position == "first" {
                 assert_eq!(rect.top(), 152.0);
@@ -968,7 +978,9 @@ fn settings_search_locates_music_rows_and_restores_dividers() {
             }
             ui.advance_focus_time(1.590);
             assert!(ui.h.app.settings_search_focus.is_none());
-            assert_eq!(ui.body_dividers(), original);
+            let restored=ui.body_dividers();
+            assert_eq!(restored.len(),expected.len());
+            assert!(restored.iter().zip(&expected).all(|(a,b)|(a.0-b.0).abs()<1.0 && a.1==b.1));
             assert!(ui.body_highlight(color).is_none());
             ui.capture(&format!("locate-{name}-{position}-restored.png"));
         }
@@ -1069,13 +1081,13 @@ fn settings_search_english_words_match_starts_without_internal_fragments() {
             ("key", &[("Click-through key", Some("General"))][..], &["Mouse click-through"][..]),
             ("Chat", &[("WeChat", Some("Notifications"))][..], &[][..]),
             ("WeChat", &[("WeChat", Some("Notifications"))][..], &[][..]),
-            ("lyrics", &[("Lyrics on the Island", Some("Music")), ("Lyrics in Expanded View", Some("Music")),
+            ("lyrics", &[("Lyrics on the Island", Some("Music")), ("Lyrics in Expanded View", Some("Music")), ("Bilingual Lyrics", Some("Music")),
                 ("Timing Offset", Some("Music"))][..], &[][..]),
             ("auto sync", &[("Auto Sync", Some("Calendar")), ("Auto Sync Tasks", Some("Tasks & Shelf"))][..], &[][..]),
             ("A I Usage", &[("AI Usage", None)][..], &[][..]),
         ][..]),
         (Chinese, "zh-CN", &[
-            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("时间偏移", Some("音乐"))][..], &[][..]),
+            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("双语歌词", Some("音乐")), ("时间偏移", Some("音乐"))][..], &[][..]),
             ("暗色模式", &[("主题", Some("通用"))][..], &[][..]),
             ("时区", &[("时区", Some("通用"))][..], &[][..]),
             ("12 小时", &[("时间制式", Some("通用"))][..], &[][..]),
@@ -1129,13 +1141,14 @@ fn settings_search_v077_keywords_and_module_visibility() {
             ("时光岛", &[("时光岛", None), ("快捷入口", Some("时光岛"))][..]),
             ("快捷入口", &[("快捷入口", Some("时光岛"))][..]),
             ("翻译", &[("服务地址", Some("待办与置物"))][..]),
+            ("歌词翻译", &[("双语歌词", Some("音乐"))][..]),
             ("润色", &[("服务地址", Some("待办与置物"))][..]),
             ("自备 API", &[("服务地址", Some("待办与置物"))][..]),
             ("模型", &[("模型", Some("待办与置物"))][..]),
             ("API 密钥", &[("API 密钥", Some("待办与置物"))][..]),
             ("保存 API", &[][..]),
             ("清除配置", &[][..]),
-            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("时间偏移", Some("音乐"))][..]),
+            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("双语歌词", Some("音乐")), ("时间偏移", Some("音乐"))][..]),
         ][..]),
         (English, "en", "Time Isle", "Shortcut", &[
             ("Time Isle", &[("Time Isle", None), ("Shortcut", Some("Time Isle"))][..]),
@@ -1415,7 +1428,7 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
             ("处理器", &[("系统性能", None)]),
             ("显卡", &[("系统性能", None)]),
             ("自动 同步", &[("自动同步", Some("日程")), ("自动同步待办", Some("待办与置物"))]),
-            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("时间偏移", Some("音乐"))]),
+            ("音乐 歌词", &[("岛上歌词", Some("音乐")), ("展开时显示歌词", Some("音乐")), ("双语歌词", Some("音乐")), ("时间偏移", Some("音乐"))]),
             ("音乐 时间偏移", &[("时间偏移", Some("音乐"))]),
             ("音乐设置", &[("音乐", None)]),
             ("音乐 不存在", &[]),
@@ -1433,7 +1446,7 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
             ("Light", &[("Theme", Some("General"))]),
             ("Lyrics delay", &[("Timing Offset", Some("Music"))]),
             ("Music lyrics delay", &[("Timing Offset", Some("Music"))]),
-            ("Music lyrics", &[("Lyrics on the Island", Some("Music")), ("Lyrics in Expanded View", Some("Music")), ("Timing Offset", Some("Music"))]),
+            ("Music lyrics", &[("Lyrics on the Island", Some("Music")), ("Lyrics in Expanded View", Some("Music")), ("Bilingual Lyrics", Some("Music")), ("Timing Offset", Some("Music"))]),
             ("Music settings", &[("Music", None)]),
             ("AIUsage", &[("AI Usage", None)]),
             ("CPU temperature", &[("Temperature monitoring", Some("Performance"))]),
@@ -1710,7 +1723,7 @@ fn settings_search_matches_visual_geometry_and_supports_native_editing() {
         assert_eq!(field(&ui), initial);
 
         let icons = ui.search_icons();
-        let tops = [51.0, 86.0, 138.0, 190.0, 242.0];
+        let tops = [51.0, 86.0, 138.0, 190.0, 242.0, 294.0];
         assert_eq!(icons.len(), tops.len());
         assert!(ui.text("浏览器媒体", true).is_some());
         for (icon, top) in icons.iter().zip(tops) {
@@ -1754,7 +1767,7 @@ fn settings_search_matches_visual_geometry_and_supports_native_editing() {
         }
         let selected_fill = if theme == Light { egui::Color32::from_rgb(214,221,232) }
             else { egui::Color32::from_rgb(43,43,46) };
-        for (index, y, edge) in [(0, 47.0, "first"), (3, 233.0, "last")] {
+        for (index, y, edge) in [(0, 47.0, "first"), (5, 337.0, "last")] {
             ui.click_at(Pos2::new(165.0, y));
             ui.frame(vec![egui::Event::PointerGone]);
             assert!(ui.h.app.settings_search_selection.is_some(), "候选内边距应可点击");

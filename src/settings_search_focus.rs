@@ -3,11 +3,11 @@ use eframe::egui::{self, Rect};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Target {
     ResidentOnly, Language, OpenIsland, ClickThroughKey, Theme, Autostart, Fullscreen, FullscreenStrip, FullscreenGame,
-    ExpandSpeed, HoverSwitchPages, AutoAvoid, IslandLyrics, ExpandedLyrics, LyricsOffset, BrowserAudio,
+    ExpandSpeed, HoverSwitchPages, AutoAvoid, IslandLyrics, ExpandedLyrics, LyricsTranslation, LyricsOffset, BrowserAudio,
     #[cfg(feature="sdk-js")] LyricsPicker,
     #[cfg(feature="sdk-js")] IslandLyricStyle,
     #[cfg(feature="sdk-js")] ExpandedLyricStyle,
-    FocusTime, BreakTime, Hydration, WaterInterval, WaterBanner, ServingSize, WaterGoal, StandUp,
+    FocusTime, BreakTime, Hydration, WaterInterval, WaterBanner, ServingSize, WaterBadge, WaterGoal, StandUp,
     SittingLimit, AlertHours, PauseAtLunch, LunchTime, SyncTasks, AutoSyncTasks,
     ClipboardHistory, ClipboardTip, OpenClipboard, TimeIsleShortcut,
     #[cfg(windows)] ShelfApiUrl,
