@@ -14,6 +14,7 @@ pub(super) enum BatteryProtocol {
     CompX,
     CompXKeyboard,
     VgnV98Pro,
+    Fa70Windows,
     BeitongKp40e,
     RapooVt9MaxV2,
     AulaSc580,

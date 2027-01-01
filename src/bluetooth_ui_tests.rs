@@ -1115,6 +1115,17 @@ fn wireless_compat_settings_follow_install_and_switch() {
     assert!(!texts(&h).iter().any(|s|s.contains("曾核对 · 迈从 K99 V3")));
     action(&mut h,"收起");
     h.app.wireless_devices.clear();
+    action(&mut h,"一键智能适配");
+    h.app.wireless_compat_store().take_match_request().unwrap().send(vec![
+        crate::bt::Candidate{id:r"usb:USB\VID_25A7&PID_FA70\PRIVATE".into(),usb:"25A7:FA70".into(),
+            name:"25A7:FA70 2.4G 键盘接收器".into(),known:true,route:"Fa70Windows".into(),hid:vec![]},
+    ]).unwrap();
+    for _ in 0..3 {frame(&mut h,wireless);}
+    assert!(texts(&h).iter().any(|s|s.contains("达尔优 EK810 等键盘共用此编号")));
+    assert_eq!(texts(&h).iter().filter(|s|s.contains("25A7:FA70")).count(),1);
+    assert!(!texts(&h).iter().any(|s|s=="核对电量" || s=="0%"));
+    save_preview(&h,"wireless-smart-fa70.png");
+    action(&mut h,"收起");
     h.app.plugins.test_market_install_wireless_compat().unwrap();
     let store=h.app.wireless_compat_store();
     assert!(store.package().is_none(),"安装后的插件默认停用");

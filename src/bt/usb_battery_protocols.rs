@@ -66,6 +66,7 @@ fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option
         }
         BatteryProtocol::CompXKeyboard => compx_keyboard::read(instance),
         BatteryProtocol::VgnV98Pro => read_v98_pro(instance),
+        BatteryProtocol::Fa70Windows => usb_hid::fa70_keyboard_level(instance).map(|level| (level, None)),
         BatteryProtocol::BeitongKp40e => read_kp40e(instance),
         BatteryProtocol::RapooVt9MaxV2 | BatteryProtocol::AulaSc580 | BatteryProtocol::AulaL9
         | BatteryProtocol::MachenikeM721 | BatteryProtocol::AresonFa7c | BatteryProtocol::IkfV11
