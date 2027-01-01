@@ -34,7 +34,8 @@ try {
     $data = Join-Path $targetDir 'settings.json'
     Set-Content -LiteralPath $data -Value 'keep-user-data'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    foreach ($case in @('transient-lock','persistent-lock','missing-target','blocked-restore','crash','fallback','outside','success','linked-profile','linked-install','inherited-shell','no-restart','bad-hash','bad-hash-no-restart','linked-work','wrong-version','traversal')) {
+    $automaticCases = @('auto-restart','quit-during-update','cancel-before-restart')
+    foreach ($case in $automaticCases + @('transient-lock','persistent-lock','missing-target','blocked-restore','crash','fallback','outside','success','linked-profile','linked-install','inherited-shell','no-restart','bad-hash','bad-hash-no-restart','linked-work','wrong-version','traversal')) {
         $env:LOCALAPPDATA = if ($case -eq 'linked-profile') {$profileLink} else {$localDir}
         $target = if ($case -eq 'linked-install') { Join-Path $installLink 'daozai.exe' } else { Join-Path $targetDir 'daozai.exe' }
         Remove-Item -LiteralPath (Join-Path $targetDir 'started.txt') -ErrorAction SilentlyContinue
@@ -79,7 +80,7 @@ try {
             [IO.File]::WriteAllText($fault, $script.Replace($replace, $failure), [Text.UTF8Encoding]::new($true))
             & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $fault -WorkPath $work -TargetExe $target -NoRestart
             $code = $LASTEXITCODE
-        } elseif ($case -in @('inherited-shell','no-restart','transient-lock','persistent-lock')) {
+        } elseif ($case -in $automaticCases -or $case -in @('inherited-shell','no-restart','transient-lock','persistent-lock')) {
             # 模拟应用继承 PowerShell 7 的模块路径，绕过交互式 shell 对子进程环境的自动修正。
             $start = [Diagnostics.ProcessStartInfo]::new($shell)
             $start.UseShellExecute = $false
@@ -90,13 +91,14 @@ try {
             $lock = $null
             try {
                 $start.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$installer`" -WorkPath `"$work`" -TargetExe `"$target`""
-                if ($case -eq 'no-restart') {
+                if ($case -in $automaticCases -or $case -eq 'no-restart') {
                     $wait = [Diagnostics.ProcessStartInfo]::new($shell, '-NoProfile -NonInteractive -Command "[Console]::ReadLine() | Out-Null"')
                     $wait.UseShellExecute = $false
                     $wait.CreateNoWindow = $true
                     $wait.RedirectStandardInput = $true
                     $parent = [Diagnostics.Process]::Start($wait)
-                    $start.Arguments += " -ParentProcessId $($parent.Id) -NoRestart"
+                    $mode = if ($case -eq 'no-restart') {'-NoRestart'} else {'-Automatic'}
+                    $start.Arguments += " -ParentProcessId $($parent.Id) $mode"
                 }
                 if ($case -like '*-lock') {
                     $lock = [IO.File]::Open($target, 'Open', 'Read', 'Read')
@@ -115,6 +117,12 @@ try {
                     while (-not (Test-Path -LiteralPath $ready) -and -not $process.HasExited -and $timer.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 50 }
                     if (-not (Test-Path -LiteralPath $ready) -or $parent.HasExited -or $process.HasExited) { throw '自动更新未就绪或提前退出' }
                     if ((Get-FileHash -LiteralPath $target).Hash -ne $before) { throw '自动更新在应用退出前替换了程序' }
+                    if ($case -eq 'auto-restart') { [IO.File]::WriteAllText((Join-Path $work 'restart'), 'ok') }
+                    if ($case -eq 'cancel-before-restart') {
+                        Remove-Item -LiteralPath $ready
+                        if (-not $process.WaitForExit(5000)) { throw '取消后更新程序没有退出' }
+                        if (Get-ChildItem -LiteralPath $targetDir -Filter 'daozai-update-*.exe') { throw '取消后残留待安装程序' }
+                    }
                     $parent.StandardInput.Close()
                     if (-not $parent.WaitForExit(5000)) { throw '测试父进程未能正常退出' }
                 }
@@ -130,10 +138,10 @@ try {
             & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer -WorkPath $work -TargetExe $target -ParentProcessId 0 @modeArgs
             $code = $LASTEXITCODE
         }
-        if ($case -in @('fallback','success','linked-profile','linked-install','inherited-shell','no-restart','transient-lock')) {
+        if ($case -in @('fallback','success','linked-profile','linked-install','inherited-shell','no-restart','auto-restart','quit-during-update','transient-lock')) {
             if ($code -ne 0) { throw "更新安装失败：$case（$code），$(Get-Content -LiteralPath (Join-Path $work 'error.txt') -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)" }
             if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $fixture).Hash) { throw '未替换为新版程序' }
-            if ($case -in @('no-restart','transient-lock')) {
+            if ($case -in @('no-restart','quit-during-update','transient-lock')) {
                 Start-Sleep -Milliseconds 500
                 if (Test-Path -LiteralPath (Join-Path $targetDir 'started.txt')) { throw '退出时安装后意外重启' }
             } else {

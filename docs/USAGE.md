@@ -91,6 +91,8 @@ Grok Bot、Gemini、豆包提供各自的连接入口；会话过期时重新连
 
 打开「设置 → 关于」检查更新，按提示下载并重启。也可以到 [GitHub](https://github.com/Renly1994/xiaotang-daozai/releases/latest)、[Gitee](https://gitee.com/xiaotangtoken/xiaotang-daozai/releases) 或 [夸克网盘](https://pan.quark.cn/s/0a39b4e1f332) 下载最新版本。
 
+Windows 正式版可在「设置 → 关于」开启「自动更新」。更新包在后台下载并通过校验后，岛仔会自动重启完成安装，保留设置和记录。正在编辑、拖动、专注计时、使用其他设置页或全屏隐藏时，岛仔会等操作结束再重启。更新就绪后若从托盘主动退出，安装完成后不会重新打开。
+
 双击新版 `Daozai-Setup-v版本号-x64.exe`，可通过路径输入框或「浏览…」选择安装文件夹，勾选「创建桌面快捷方式」和「开机自启」，再点击「一键安装」。首次安装默认创建桌面快捷方式、不开机自启；升级默认保留现有选择。安装位置默认为 `%LOCALAPPDATA%\Programs\Daozai`，可改为其他有写入权限的文件夹，用户数据仍保存在 `%APPDATA%\Daozai`。
 
 升级安装保留数据。若提示岛仔正在运行，先从托盘退出，再点击重试。

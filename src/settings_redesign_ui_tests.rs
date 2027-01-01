@@ -453,6 +453,32 @@ fn settings_sidebar_keeps_icons_separated_when_resized() {
 }
 
 #[test]
+fn auto_update_waits_for_input_focus_drag_and_fullscreen_but_allows_about() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    assert!(h.app.can_restart_for_update());
+    h.app.open_settings();
+    h.app.settings_tab = 0;
+    assert!(!h.app.can_restart_for_update());
+    h.app.settings_tab = crate::extras::SETTINGS_TAB_ABOUT;
+    assert!(h.app.can_restart_for_update());
+    h.app.settings_open = false;
+    h.app.settings_editing = true;
+    assert!(!h.app.can_restart_for_update());
+    h.app.settings_editing = false;
+    h.app.pomo.running = true;
+    assert!(!h.app.can_restart_for_update());
+    h.app.pomo.running = false;
+    h.app.drag_hot = true;
+    assert!(!h.app.can_restart_for_update());
+    h.app.drag_hot = false;
+    h.app.fullscreen_hidden = true;
+    assert!(!h.app.can_restart_for_update());
+    h.app.fullscreen_hidden = false;
+    assert!(h.app.can_restart_for_update());
+}
+
+#[test]
 fn settings_redraw_reuses_unchanged_lists_without_saving_external_updates() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ui = SettingsSearchUi::new(crate::locale::Language::Chinese);

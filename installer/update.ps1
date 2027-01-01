@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$WorkPath, [Parameter(Mandatory=$true)][string]$TargetExe, [int]$ParentProcessId, [switch]$NoRestart)
+param([Parameter(Mandatory=$true)][string]$WorkPath, [Parameter(Mandatory=$true)][string]$TargetExe, [int]$ParentProcessId, [switch]$NoRestart, [switch]$Automatic)
 $ErrorActionPreference = 'Stop'
 # 更新只使用当前 PowerShell 自带模块，避免继承其他终端版本的模块路径。
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
@@ -107,9 +107,19 @@ try {
     $actual = [Diagnostics.FileVersionInfo]::GetVersionInfo($staged).FileVersion
     if ($actual -ne $version -and $actual -ne "$version.0") { throw '安装包版本不匹配。' }
     $newHash = Invoke-WithFileRetry { (Get-FileHash -LiteralPath $staged).Hash }
-    Set-Content -LiteralPath (Join-Path $workRoot 'ready') -Value 'ok'
+    $ready = Join-Path $workRoot 'ready'
+    Set-Content -LiteralPath $ready -Value 'ok'
     if ($ParentProcessId -gt 0) {
         $parent = Get-Process -Id $ParentProcessId -ErrorAction SilentlyContinue
+        if ($Automatic) {
+            # 准备期间用户可能开始编辑。只有岛仔主动请求重启时才重新打开，托盘退出则只安装。
+            $restart = Join-Path $workRoot 'restart'
+            while ($parent -and -not [IO.File]::Exists($restart)) {
+                if ($parent.WaitForExit(500)) { break }
+                if (-not [IO.File]::Exists($ready)) { throw '自动更新已取消。' }
+            }
+            $NoRestart = -not [IO.File]::Exists($restart)
+        }
         if ($parent -and -not $parent.WaitForExit(60000)) { throw '岛仔尚未退出，请稍后重试。' }
     }
     $exited = $true

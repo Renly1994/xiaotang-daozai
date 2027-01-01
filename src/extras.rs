@@ -2276,6 +2276,7 @@ fn setting_choices(ui:&mut egui::Ui,title:&str,value:&mut u32,values:[u32;3],uni
     settings_control_row_right(ui,title,|ui|{settings_segmented(ui,value,&options,62.0);});
 }
 /// 设置页分页序号。岛上入口和测试按序号跳转。
+pub(crate) const SETTINGS_TAB_ABOUT: usize = 9;
 pub(crate) const SETTINGS_TAB_APPEARANCE: usize = 13;
 pub(crate) const SETTINGS_TAB_POSITION: usize = 14;
 pub(crate) const SETTINGS_TAB_PAGES: usize = 10;
@@ -2307,7 +2308,7 @@ fn settings_groups()->[(&'static str,usize,usize,&'static str);16 + cfg!(feature
         (crate::tr!("无线设备", "Wireless Devices"),SETTINGS_TAB_WIRELESS,SETTINGS_TAB_WIRELESS,""),
         #[cfg(feature="sdk-js")]
         (crate::tr!("插件", "Plugins"),SETTINGS_TAB_PLUGINS,SETTINGS_TAB_PLUGINS,""),
-        (crate::tr!("关于", "About"),9,9,""),
+        (crate::tr!("关于", "About"),SETTINGS_TAB_ABOUT,SETTINGS_TAB_ABOUT,""),
     ]
 }
 const SETTINGS_BOTTOM_ROWS: usize = if cfg!(feature="sdk-js") { 2 } else { 1 };
@@ -2444,7 +2445,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::CalendarSync, ("自动同步", "Auto Sync"), ("日程自动同步|自动同步日程", "Calendar auto sync|Auto sync calendar")),
             (Target::MeetingLead, ("会议提前", "Alert Lead"), ("会议提醒", "Meeting alert")),
         ],
-        9 => &[
+        SETTINGS_TAB_ABOUT => &[
             (Target::AutomaticUpdates, ("自动更新", "Automatic updates"), ("自动升级", "Auto update")),
             (Target::CheckUpdates, ("检查更新", "Check for updates"), ("手动检查更新", "Manual update check")),
             (Target::ProjectLinks, ("提交反馈", "Feedback"), ("GitHub|作者主页|问题反馈|项目主页", "GitHub|Issues|Author|Report issue")),
@@ -3401,6 +3402,12 @@ impl App {
         self.plugins.release_market_images();
     }
 
+    pub(crate) fn can_restart_for_update(&self) -> bool {
+        // 用户可留在「关于」查看下载进度，其他设置页可能还有尚未保存的输入。
+        (!self.settings_open || self.settings_tab == SETTINGS_TAB_ABOUT) && !self.is_editing()
+            && !self.pomo.running && !self.fullscreen_hidden && !self.drag_hot && !self.needs_drag_input()
+    }
+
     pub fn settings_ui(&mut self,ctx:&egui::Context,autostart:impl Into<crate::model::AutostartState>){
         let autostart=autostart.into();
         // 设置弹窗独立于页面的灰显区域。模块关掉后撤下弹窗，避免继续操作。
@@ -3423,7 +3430,7 @@ impl App {
             self.music_picker.open=false;
             self.weather_source.close();
         }
-        self.updates.poll(ctx);
+        self.updates.poll(ctx, self.can_restart_for_update());
         self.updates.dialog_ui(ctx);
         if !self.settings_open{return;}
         let id=Self::settings_viewport_id();
@@ -5018,7 +5025,7 @@ impl App {
                                 if toggle.changed() {
                                     self.updates.set_auto_update(self.settings.auto_update);
                                 }
-                                toggle.on_hover_text(crate::tr!("后台下载，从托盘退出岛仔时安装，下次打开即生效。", "Download updates in the background and install when you quit from the tray."))
+                                toggle.on_hover_text(crate::tr!("后台下载并校验更新，空闲时自动重启岛仔完成安装。", "Download and verify updates in the background, then restart Daozai automatically when idle."))
                                     .on_disabled_hover_text(crate::tr!("自动更新仅在 Windows 正式版中可用。", "Automatic updates are available in Windows release builds."));
                                 ui.vertical(|ui|self.updates.ui(ui));
                             }));
