@@ -882,7 +882,7 @@
     },
     "pinnedOutput": {
       "type": "object",
-      "dependentRequired": {"side_canvas": ["canvas"]},
+      "dependentRequired": {"side_canvas": ["canvas"], "inline_actions": ["canvas"]},
       "oneOf": [
         {"required": ["text"], "not": {"required": ["canvas"]}},
         {"required": ["canvas"], "not": {"anyOf": [{"required": ["text"]}, {"required": ["value"]}, {"required": ["icon"]}]}}
@@ -895,6 +895,7 @@
         "sensitive": {"type": "boolean"},
         "primary": {"$ref": "#/$defs/pinnedPrimary"},
         "side_canvas": {"$ref": "#/$defs/pinnedCanvas"},
+        "inline_actions": {"type": "boolean"},
         "canvas": {"oneOf": [
           {"$ref": "#/$defs/pinnedCanvas"},
           {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/pinnedCanvas"}}

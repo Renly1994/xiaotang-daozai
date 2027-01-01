@@ -203,6 +203,22 @@ action 接收按钮 ID 和表单值，event 接收事件名和事件数据。两
 
 每张轮播画布和专用侧边画布都可单独设置 `primary`，省略时继承 `pinned.primary`。按下胶囊时锁定当时显示的目标。敏感值被遮盖时，胶囊只保留原来的普通页面入口。画布常驻样例的金额卡打开今日累计，便签卡复制便签内容。[查看样例](../../spike/examples/canvas-pinned-demo/main.js)
 
+#### 并排显示快捷动作
+
+例如喝水和活动提醒同时到期时，可让两个按钮共用一个常驻位，各自响应点击。仅在宿主支持时输出 `inline_actions`，旧宿主仍能轮播同一组画布。
+
+```js
+const pinned = {
+  canvas: [
+    {width: 26, nodes: cupNodes, primary: {action: "drink", label: "喝水"}},
+    {width: 26, nodes: chairNodes, primary: {action: "move", label: "活动"}}
+  ]
+};
+if (input.supports_pinned_inline_actions) pinned.inline_actions = true;
+```
+
+横向常驻位可并排显示 2 至 3 张画布。每张都要单独指定与本次 `status.actions` 匹配的动作，动作 ID 不能重复。按声明宽度排列，间隔 6 点，合计最多 156 点。空间不足、停靠侧边或不满足上述条件时沿用原来的显示方式。敏感内容仍会遮盖，遮盖时不能执行快捷动作。
+
 ## 4. 关闭后会发生什么
 
 「已安装」的开关保存用户对插件的启用选择，只表示插件自己，不随模块状态变色。「页面管理」独立保存所属模块的启用选择，独立模块也遵循这条规则。两个开关都开启时，插件才有运行资格。安装后默认停用。
