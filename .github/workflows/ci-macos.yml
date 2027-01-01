@@ -1,0 +1,33 @@
+name: macOS 检查
+
+on:
+  push:
+    paths:
+      - 'macos/**'
+      - '.github/workflows/ci-macos.yml'
+  pull_request:
+    paths:
+      - 'macos/**'
+      - '.github/workflows/ci-macos.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust stable 与 x86_64 目标
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-apple-darwin
+      - name: 测试（默认特性）
+        run: cargo test --locked --lib --bin daozai --tests -- --test-threads=1
+      - name: 脚本语法检查
+        run: bash -n scripts/package-macos.sh scripts/sign-macos.sh scripts/smoke-macos.sh scripts/build-media.sh

@@ -1,0 +1,296 @@
+//! 启动错误与 Rust 异常保存在本机，不自动上传账号或应用数据。
+
+use std::path::{Path, PathBuf};
+
+fn write_report(directory: &Path, title: &str, details: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(directory)?;
+    let path = directory.join("last-error.log");
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    std::fs::write(&path, format!(
+        "岛仔 {}\n系统：{} / {}\n时间（Unix 秒）：{timestamp}\n{title}\n{details}\n",
+        env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH,
+    ))?;
+    Ok(path)
+}
+
+fn message(directory: &Path, title: &str, details: &str) -> String {
+    match write_report(directory, title, details) {
+        Ok(path) => format!("{title}\n\n请将以下日志发给开发者，帮助定位问题：\n{}", path.display()),
+        Err(error) => format!("{title}\n\n{details}\n\n日志无法保存：{error}\n请截图反馈。"),
+    }
+}
+
+pub fn report(title: &str, details: &str) {
+    let text = message(&daozai::model::config_dir().join("diagnostics"), title, details);
+    eprintln!("{text}");
+}
+
+/// 仅记录最近一次启动停留的阶段，不记录账号或用户内容。
+pub fn startup(stage:&str) {
+    let directory=daozai::model::config_dir().join("diagnostics");
+    if std::fs::create_dir_all(&directory).is_ok() {
+        let _=std::fs::write(directory.join("last-startup.log"),format!(
+            "岛仔 {}\n进程：{}\n启动阶段：{stage}\n",env!("CARGO_PKG_VERSION"),std::process::id()));
+    }
+}
+
+/// 记录实际使用的图形设备，避免把电脑里的显卡列表误当作当前渲染设备。
+pub fn graphics(cc:&eframe::CreationContext<'_>) {
+    use eframe::glow::HasContext;
+    let details=if let Some(gl)=&cc.gl {unsafe{format!("厂商：{}\n渲染器：{}\nOpenGL：{}\n",
+        gl.get_parameter_string(eframe::glow::VENDOR),gl.get_parameter_string(eframe::glow::RENDERER),gl.get_parameter_string(eframe::glow::VERSION))}}
+    else if let Some(state)=&cc.wgpu_render_state {
+        let info=state.adapter.get_info();format!("渲染器：{}\n图形后端：{:?}\n设备类型：{:?}\n",info.name,info.backend,info.device_type)
+    }else{return;};
+    let directory=daozai::model::config_dir().join("diagnostics");
+    if std::fs::create_dir_all(&directory).is_ok(){let _=std::fs::write(directory.join("last-graphics.log"),&details);}
+    let _ = GRAPHICS.set(details);
+}
+
+static GRAPHICS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn diagnostics_dir() -> PathBuf { daozai::model::config_dir().join("diagnostics") }
+
+/// 自动重启的频率限制：本次至少运行 30 秒（避免启动即崩的死循环），且一小时内最多 3 次。
+fn restart_allowed(history: &str, now: u64, uptime: std::time::Duration) -> bool {
+    if uptime < std::time::Duration::from_secs(30) { return false; }
+    let recent = history.lines().filter_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+        .filter(|at| now.saturating_sub(*at) < 3600).count();
+    recent < 3
+}
+
+/// 启动一个新的岛仔：它会先等当前进程退出，再走正常的单实例启动流程。
+pub fn spawn_replacement() -> bool {
+    spawn_replacement_with_args(&[])
+}
+
+pub fn spawn_replacement_with_args(args: &[&str]) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut command = std::process::Command::new(exe);
+    command.arg("--restart-after").arg(std::process::id().to_string()).args(args).env_remove("DAOZAI_TEST_CRASH");
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) { command.current_dir(dir); }
+    command.spawn().is_ok()
+}
+
+/// 异常退出后自动重新拉起（受频率限制）；返回是否已安排重启。
+fn relaunch_after_failure(reason: &str) -> bool {
+    let uptime = STARTED.get().map(|at| at.elapsed()).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let path = diagnostics_dir().join("auto-restart.log");
+    let history = std::fs::read_to_string(&path).unwrap_or_default();
+    if !restart_allowed(&history, now, uptime) { return false; }
+    // 只保留最近 20 条，避免常驻程序无限累积。
+    let mut lines: Vec<&str> = history.lines().collect();
+    if lines.len() > 19 { lines.drain(..lines.len() - 19); }
+    let reason: String = reason.chars().filter(|c| !c.is_control()).take(160).collect();
+    let entry = format!("{now} 运行 {} 秒后{reason}，已自动重启", uptime.as_secs());
+    lines.push(&entry);
+    let _ = std::fs::create_dir_all(diagnostics_dir());
+    let _ = std::fs::write(&path, lines.join("\n") + "\n");
+    spawn_replacement()
+}
+
+/// 兼容渲染为换显卡或换后端主动重启：记进自动重启记录，诊断里能看到原因。
+pub fn note_renderer_restart(reason: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let uptime = STARTED.get().map(|at| at.elapsed().as_secs()).unwrap_or(0);
+    let reason: String = reason.chars().filter(|c| !c.is_control()).take(160).collect();
+    daozai::resources::append_log(&diagnostics_dir(), "auto-restart", &format!("{now} 运行 {uptime} 秒后{reason}，已自动重启"));
+}
+
+/// 换屏后为换用显卡而重启，10 分钟内最多一次：新显卡用不了时不会反复重启。
+pub fn display_adapter_restart_allowed() -> bool {
+    let path = diagnostics_dir().join("display-adapter-restart.txt");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let last = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u64>().ok());
+    if last.is_some_and(|last| now.saturating_sub(last) < 600) { return false; }
+    let _ = std::fs::create_dir_all(diagnostics_dir());
+    std::fs::write(path, now.to_string()).is_ok()
+}
+
+const WGPU_RESOURCE_CREATION_FAILED: &str = "Creation of a resource failed for a reason other than running out of memory.";
+
+fn present_cause<'a>(location: &str, message: &'a str) -> Option<&'a str> {
+    let file = location.rsplit(['/', '\\']).next()?;
+    if !file.starts_with("wgpu_core.rs:") || !message.starts_with("Error in Surface::present:") {
+        return None;
+    }
+    Some(message.split_once("Caused by:\n").and_then(|(_, causes)| causes.lines().next()).unwrap_or("").trim())
+}
+
+/// wgpu 因内存耗尽而出错（#351 中 DX12 涨到几十 GB 后建缓冲失败）。只检查，不把内容写进日志。
+fn wgpu_out_of_memory(location: &str, message: &str) -> bool {
+    if let Some(cause) = present_cause(location, message) {
+        return cause == "Not enough memory left.";
+    }
+    location.contains("wgpu") && message.lines().any(|line| {
+        line.trim() != WGPU_RESOURCE_CREATION_FAILED
+            && (line.contains("OutOfMemory") || line.contains("out of memory") || line.contains("Not enough memory"))
+    })
+}
+
+/// 自动重启的新进程：等上一个岛仔退出（最多 15 秒）再继续，避免单实例检查把自己挡住。
+pub fn wait_for_previous_instance() {
+    let mut args = std::env::args_os();
+    if !args.any(|arg| arg == "--restart-after") { return; }
+    if let Some(pid) = args.next().and_then(|arg| arg.to_str()?.parse::<libc::pid_t>().ok()) {
+        wait_for_exit(pid);
+    }
+}
+
+fn wait_for_exit(pid: libc::pid_t) {
+    use std::time::{Duration, Instant};
+    if pid <= 0 || pid == std::process::id() as libc::pid_t { return; }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // SAFETY: 只探测单个正 PID，信号 0 不会向目标进程发送信号。
+    while Instant::now() < deadline && unsafe { libc::kill(pid, 0) } == 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn panic_details(location: &str, message: &str, graphics: &str, backtrace: impl std::fmt::Display) -> String {
+    let mut details = format!("代码位置：{location}\n");
+    if let Some(cause) = present_cause(location, message) {
+        // 仅写固定类别，原始错误可能含有应用内容或纹理标签。
+        let reason = match cause {
+            "Parent device is lost" => "图形设备丢失",
+            "Not enough memory left." => "图形内存不足",
+            "Surface is invalid" => "呈现表面无效",
+            "Surface is not configured for presentation" => "呈现表面尚未配置",
+            "Surface image is already acquired" => "呈现图像已获取",
+            "Texture has been destroyed" => "呈现纹理已销毁",
+            WGPU_RESOURCE_CREATION_FAILED => "图形资源创建失败",
+            cause if cause.starts_with("Device with '") && cause.ends_with("' label is invalid.") => "图形设备已失效",
+            _ => "未识别的呈现错误",
+        };
+        details.push_str(&format!("图形操作：Surface::present\n错误类别：{reason}\n{graphics}"));
+    }
+    format!("{details}调用栈：\n{backtrace}")
+}
+
+pub fn install() {
+    let _ = STARTED.set(std::time::Instant::now());
+    std::panic::set_hook(Box::new(|info| {
+        // 不写入 panic 的数据载荷，避免把邮件、凭据或登录信息带进日志。
+        let location = info.location().map(|p| format!("{}:{}:{}", p.file(), p.line(), p.column()))
+            .unwrap_or_else(|| "未知".into());
+        let message = info.payload_as_str().unwrap_or_default();
+        let graphics = GRAPHICS.get().map(String::as_str).unwrap_or_default();
+        let mut details = panic_details(&location, message, graphics, std::backtrace::Backtrace::force_capture());
+        if wgpu_out_of_memory(&location, message) {
+            details.push_str("\n图形渲染时内存不足。\n");
+        }
+        // 主线程出错会让整个岛仔退出：记下原因后直接自动重启，不弹窗打断。后台线程出错不影响主界面，仍按原样提示。
+        if std::thread::current().name() == Some("main") && relaunch_after_failure("程序异常") {
+            let _ = write_report(&diagnostics_dir(), "岛仔发生异常，已自动重新启动。", &details);
+            return;
+        }
+        report("岛仔发生异常，请重新启动。", &details);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("daozai-diagnostics-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn only_actual_wgpu_memory_exhaustion_triggers_backend_fallback() {
+        let source = "wgpu_core.rs:3494:38";
+        let error = |cause: &str| format!("Error in Surface::present: Validation Error\n\nCaused by:\n  {cause}\n");
+        assert!(!wgpu_out_of_memory(source, &error("Creation of a resource failed for a reason other than running out of memory.")));
+        assert!(wgpu_out_of_memory(source, &error("Not enough memory left.")));
+        assert!(!wgpu_out_of_memory(source, &error("Parent device is lost")));
+        assert!(!wgpu_out_of_memory(source, &error("Device with 'out of memory' label is invalid.")));
+        assert!(wgpu_out_of_memory(source, "Error in Device::poll: OutOfMemory"));
+        assert!(!wgpu_out_of_memory("src/main.rs:1:1", "OutOfMemory"));
+    }
+
+    #[test]
+    fn present_failure_records_only_the_error_category_and_actual_graphics_device() {
+        let location = r"cargo\registry\src\wgpu-24.0.5\src\backend\wgpu_core.rs:3494:38";
+        let graphics = "渲染器：Test GPU\n图形后端：Vulkan\n";
+        for (cause, expected) in [
+            ("Parent device is lost", "图形设备丢失"),
+            ("Not enough memory left.", "图形内存不足"),
+            ("Surface is not configured for presentation", "呈现表面尚未配置"),
+            ("Device with 'unknown sensitive value' label is invalid.", "图形设备已失效"),
+            ("Surface is invalid", "呈现表面无效"),
+            ("Surface image is already acquired", "呈现图像已获取"),
+            ("Creation of a resource failed for a reason other than running out of memory.", "图形资源创建失败"),
+            ("Texture has been destroyed", "呈现纹理已销毁"),
+            ("unknown sensitive value", "未识别的呈现错误"),
+        ] {
+            let message = format!("Error in Surface::present: Validation Error\n\nCaused by:\n  {cause}\n");
+            let details = panic_details(location, &message, graphics, "stack");
+            assert!(details.contains(expected) && details.contains(graphics), "{details}");
+            assert!(!details.contains("unknown sensitive value"));
+        }
+        for (source, message) in [
+            (location, "Error in Device::poll: unknown sensitive value"),
+            ("src/main.rs:1:1", "Error in Surface::present: unknown sensitive value"),
+        ] {
+            assert_eq!(panic_details(source, message, graphics, "stack"),
+                format!("代码位置：{source}\n调用栈：\nstack"));
+        }
+    }
+
+    #[test]
+    fn failure_creates_a_report_and_exposes_its_location() {
+        let directory = directory("report");
+        let text = message(&directory, "启动失败", "OpenGL 初始化失败");
+        let path = directory.join("last-error.log");
+        assert!(text.contains(&path.display().to_string()));
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains(env!("CARGO_PKG_VERSION")));
+        assert!(content.contains("OpenGL 初始化失败"));
+        // 重复失败只保留最后一份，避免常驻程序无限累积日志。
+        write_report(&directory, "第二次失败", "新的错误").unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("OpenGL"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn restart_waits_for_previous_process_to_exit() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("0.2").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        // 父进程负责回收子进程，避免已退出的僵尸进程仍占着 PID。
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
+        wait_for_exit(pid);
+        let still_alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(reaper.join().unwrap().success());
+        assert!(!still_alive);
+        for invalid in [0, -1, std::process::id() as libc::pid_t] {
+            wait_for_exit(invalid);
+        }
+    }
+
+    #[test]
+    fn auto_restart_is_rate_limited() {
+        use std::time::Duration;
+        let now = 10_000;
+        assert!(restart_allowed("", now, Duration::from_secs(60)));
+        assert!(!restart_allowed("", now, Duration::from_secs(10)), "启动不到 30 秒就崩溃不自动重启，避免死循环");
+        let three = "9000 a\n9500 b\n9900 c\n";
+        assert!(!restart_allowed(three, now, Duration::from_secs(600)), "一小时内最多 3 次");
+        let old = "1000 a\n2000 b\n9900 c\n";
+        assert!(restart_allowed(old, now, Duration::from_secs(600)), "一小时前的重启不计入");
+        assert!(restart_allowed("乱码\n\n", now, Duration::from_secs(600)), "记录损坏时仍可重启");
+    }
+
+    #[test]
+    fn unwritable_log_keeps_the_error_visible() {
+        let path = directory("blocked");
+        std::fs::write(&path, b"test").unwrap();
+        let text = message(&path, "启动失败", "OpenGL 初始化失败");
+        assert!(text.contains("OpenGL 初始化失败"));
+        assert!(text.contains("日志无法保存"));
+        std::fs::remove_file(path).unwrap();
+    }
+}

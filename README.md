@@ -19,6 +19,8 @@
 
 [安装步骤](#下载安装) · [使用指南](docs/USAGE.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/Renly1994/xiaotang-daozai/issues)
 
+**macOS 用户**：本仓库 `macos/` 目录提供岛仔的 Mac 版本（支持 Apple 芯片与 Intel Mac），说明见 [macOS 版说明](macos/README.md)。
+
 </div>
 
 ![收起时看微信和 QQ 未读提醒，展开后点击对应账号打开窗口](docs/images/readme/notifications.webp)

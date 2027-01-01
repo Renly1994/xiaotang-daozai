@@ -1,0 +1,108 @@
+[package]
+name = "daozai"
+version = "0.6.82"
+edition = "2021"
+license = "MIT"
+description = "岛仔 macOS 桌面伙伴与信息岛"
+repository = "https://github.com/Renly1994/xiaotang-daozai"
+default-run = "daozai"
+autobins = false
+
+[workspace]
+
+[lib]
+name = "daozai"
+path = "src/lib.rs"
+
+[[bin]]
+name = "daozai"
+path = "src/main.rs"
+
+# 无窗口演示录制器：脚本驱动 + 软件光栅化，输出 RGBA 帧流给 ffmpeg。
+[[bin]]
+name = "daozai-record"
+path = "src/bin/daozai-record/main.rs"
+required-features = ["record"]
+
+[features]
+record = []
+sdk-js = []
+# 保留插件 SDK 的材质声明，macOS 不启用原生材质渲染。
+sdk-material = []
+sdk-wasm = ["dep:wasmi"]
+
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
+egui = { path = "vendor/egui" }
+egui-wgpu = { path = "vendor/egui-wgpu" }
+egui-winit = { path = "vendor/egui-winit" }
+wgpu-hal = { path = "vendor/wgpu-hal" }
+ureq = { path = "vendor/ureq" }
+imap = { path = "vendor/imap" }
+imap-proto = { path = "vendor/imap-proto" }
+
+[dependencies]
+# 读取字体度量（上升量 / 下行量 / 行间隙），用于对齐中英文混排的基线。
+ab_glyph = "0.2"
+eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
+egui_extras = { version = "0.31", default-features = false, features = ["svg", "image"] }
+svgtypes = "0.13"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+digest_auth = "0.3.1"
+flate2 = "1"
+zip = { version = "9.7", default-features = false, features = ["deflate-flate2"] }
+zstd = { version = "0.13.3", default-features = false }
+ring = "0.17"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+raw-window-handle = "0.6"
+# MIME 解析与验证码打分保持跨平台。
+mailparse = "0.18"
+regex = "1"
+roxmltree = "0.19"
+url = "2"
+chrono = "0.4"
+chrono-tz = { version = "0.10", features = ["serde"] }
+iana-time-zone = "0.1"
+rrule = "0.14.0"
+rquickjs = "0.8"
+wasmi = { version = "=0.46.0", optional = true, default-features = false, features = ["std"] }
+
+# macOS 外壳：与 winit 0.30 共用同一套 objc2 版本，避免引入第二份 AppKit 绑定。
+[target.'cfg(target_os = "macos")'.dependencies]
+imap = "2.4"
+imap-proto = "0.10.2"
+native-tls = "0.2"
+security-framework = "3"
+objc2 = { version = "0.5.3", features = ["relax-sign-encoding"] }
+block2 = "0.5"
+objc2-app-kit = { version = "0.2.2", features = [
+  "NSAlert", "NSApplication", "NSBitmapImageRep", "NSButton", "NSCell", "NSColor", "NSControl",
+  "NSCursor", "NSEvent", "NSGraphics", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem",
+  "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSOpenPanel", "NSPanel", "NSPasteboard",
+  "NSPasteboardItem", "NSResponder", "NSRunningApplication",
+  "NSSavePanel", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "libc",
+  "NSWindow", "NSWindowScripting", "NSWorkspace", "block2",
+] }
+objc2-foundation = { version = "0.2.2", features = [
+  "NSArray", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError",
+  "NSGeometry", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSThread", "NSURL",
+  "NSValue", "NSOperation", "block2",
+] }
+core-graphics = "0.23"
+core-foundation = "0.9"
+# 性能采集用 host_processor_info / host_statistics64 读 CPU 与内存。
+libc = "0.2"
+
+# Linux 仅供无窗口录制和测试，winit 要求启用一个窗口后端。
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
