@@ -106,6 +106,7 @@ struct Shell {
     material_source: Option<String>,
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
     material_failed: bool,
+    material_guard_warned: bool,
     #[cfg(windows)]
     tray: Option<daozai::tray::Tray>,
     #[cfg(windows)]
@@ -489,6 +490,7 @@ impl Shell {
             material_source: None,
             #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
             material_failed: false,
+            material_guard_warned: false,
             #[cfg(windows)]
             tray,
             #[cfg(windows)]
@@ -1367,6 +1369,10 @@ impl eframe::App for Shell {
             match material.finish(ctx, window, &mut out, env.t, env.desktop_cursor, env.interaction_interval) {
                 Ok(delay) => {
                     self.app.material_capture_forced |= material.capture_ready();
+                    if material.guard_exhausted() && !self.material_guard_warned {
+                        self.material_guard_warned = true;
+                        self.app.say(daozai::tr!("材质因性能保护持续超限，已维持普通绘制，可在设置中重新启用", "Material exceeded the performance guard repeatedly; standard rendering kept. Re-enable it in Settings."));
+                    }
                     if let Some(delay) = delay { schedule_repaint(ctx, delay); }
                 }
                 Err(error) => {

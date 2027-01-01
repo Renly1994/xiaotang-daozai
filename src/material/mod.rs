@@ -231,6 +231,51 @@ impl Budget {
         self.0 >= 120
     }
 }
+/// 性能保护停用与有限退避重试（#701）。预算连续超限后，材质临时退回普通绘制，
+/// 保留用户选择，按退避间隔有限次尝试恢复；持续超限则维持普通绘制并保留选择，
+/// 不再清空选择或重启进程。
+const MAX_GUARD_RETRIES: u32 = 3;
+#[derive(Default, Clone, Copy)]
+struct Guard {
+    disabled: bool,
+    retries: u32,
+    retry_at: Option<Instant>,
+    exhausted: bool,
+}
+impl Guard {
+    fn schedule(&mut self, now: Instant) {
+        let backoff = match self.retries {
+            0 => Duration::from_secs(30),
+            1 => Duration::from_secs(60),
+            _ => Duration::from_secs(120),
+        };
+        self.retry_at = Some(now + backoff);
+    }
+    /// 预算超限：首次进入保护停用并安排首次重试；已停用时不再改变状态。
+    fn trip(&mut self, now: Instant) {
+        if self.exhausted || self.disabled { return; }
+        self.disabled = true;
+        self.schedule(now);
+    }
+    /// 每帧检查：返回 true 表示仍处于保护停用（应跳过材质绘制）。
+    /// 到达重试时刻则尝试恢复；连续超限达到上限后彻底维持普通绘制。
+    fn tick(&mut self, now: Instant) -> bool {
+        if !self.disabled || self.exhausted { return self.disabled; }
+        if let Some(at) = self.retry_at {
+            if now >= at {
+                self.disabled = false;
+                self.retries += 1;
+                if self.retries >= MAX_GUARD_RETRIES {
+                    self.exhausted = true;
+                    self.disabled = true;
+                } else {
+                    self.schedule(now);
+                }
+            }
+        }
+        self.disabled
+    }
+}
 
 struct Motion {
     expansion: Option<f32>,
@@ -288,6 +333,7 @@ pub struct Runtime {
     ready: bool,
     capture_ready: bool,
     has_drawn: bool,
+    guard: Guard,
 }
 
 impl Runtime {
@@ -316,6 +362,7 @@ impl Runtime {
             ready: false,
             capture_ready: false,
             has_drawn: false,
+            guard: Guard::default(),
         })
     }
 
@@ -335,6 +382,11 @@ impl Runtime {
 
     pub fn capture_ready(&self) -> bool {
         self.capture_ready
+    }
+
+    /// 性能保护重试已耗尽，材质维持普通绘制（用户选择仍保留，可手动恢复）。
+    pub fn guard_exhausted(&self) -> bool {
+        self.guard.exhausted
     }
 
     pub fn appearance(&self) -> Appearance {
@@ -373,6 +425,7 @@ impl Runtime {
             self.registrations.clear();
             self.cadence = Cadence::default();
             self.budget = Budget::default();
+            self.guard = Guard::default();
             self.last_frame = None;
             self.motion.expansion = None;
             self.motion.morph = 0.0;
@@ -400,6 +453,15 @@ impl Runtime {
             return Ok(Some(Duration::from_millis(20)));
         }
         let started = Instant::now();
+        // 保护性停用期间：跳过材质通道，按节拍调度；到达重试时刻则尝试恢复。
+        if self.guard.disabled {
+            if self.guard.tick(started) {
+                let interval = self.cadence.interval(started, out.animating);
+                return Ok(Some(self.options.repaint_delay(self.cadence.remaining(started, interval))));
+            }
+            // 刚恢复：重置预算，继续正常材质绘制。
+            self.budget = Budget::default();
+        }
         let was_ready = self.ready;
         let needs_backdrop = self.needs_backdrop();
         if needs_backdrop && window.ensure_material_capture_exclusion()? {
@@ -526,7 +588,9 @@ impl Runtime {
         self.ready = !needs_backdrop || has_plate;
         if let Some(shape) = shape {
             if self.budget.exceeded(started.elapsed()) {
-                return Err("材质通道连续 120 帧超过 4 ms".into());
+                self.guard.trip(started);
+                let interval = self.cadence.interval(started, out.animating);
+                return Ok(Some(self.options.repaint_delay(self.cadence.remaining(started, interval))));
             }
             // 有底片时，透镜接管旧底色的位置，让边缘透明处直接接到桌面。
             let slot = if self.options.builtin_lens && has_plate {
@@ -641,6 +705,33 @@ mod tests {
             assert!(!budget.exceeded(slow));
         }
         assert!(budget.exceeded(slow));
+    }
+    #[test]
+    fn guard_trips_retries_with_backoff_then_exhausts() {
+        let mut g = Guard::default();
+        let t0 = Instant::now();
+        g.trip(t0);
+        assert!(g.disabled && !g.exhausted);
+        assert_eq!(g.retry_at, Some(t0 + Duration::from_secs(30)));
+        // 未到重试时刻：仍停用
+        assert!(g.tick(t0 + Duration::from_secs(10)));
+        // 首次重试：恢复，retries=1
+        assert!(!g.tick(t0 + Duration::from_secs(30)));
+        assert_eq!(g.retries, 1);
+        // 再次超限：退避 60s
+        g.trip(t0 + Duration::from_secs(31));
+        assert!(g.disabled);
+        // 第二次重试：恢复，retries=2
+        assert!(!g.tick(t0 + Duration::from_secs(92)));
+        assert_eq!(g.retries, 2);
+        // 第三次超限：退避 120s
+        g.trip(t0 + Duration::from_secs(93));
+        assert!(g.disabled);
+        // 第三次重试：达到上限，耗尽并维持停用
+        assert!(g.tick(t0 + Duration::from_secs(214)));
+        assert!(g.exhausted && g.disabled);
+        // 耗尽后保持停用，不再重试
+        assert!(g.tick(t0 + Duration::from_secs(1000)));
     }
 
     #[test]
