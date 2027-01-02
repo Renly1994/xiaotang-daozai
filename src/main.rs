@@ -129,6 +129,12 @@ struct Shell {
     cal_sig: Option<(Vec<daozai::calendar::Config>, bool)>,
     task_cal: Option<daozai::calendar::Service>,
     task_cal_sig: Option<(Vec<daozai::calendar::Config>, bool, bool)>,
+    dida: Option<daozai::dida_sync::Service>,
+    dida_cfg_sig: Option<daozai::dida_sync::SyncConfig>,
+    dida_at: PollClock,
+    dida_dirty_at: Option<Instant>,
+    dida_last_fp: u64,
+    dida_initial_synced: bool,
     /// 置物架模块开启且记录剪贴板时才监听系统剪贴板。
     clipboard_watch: Option<daozai::clipboard::Watcher>,
     quota: daozai::quota::Service,
@@ -150,10 +156,44 @@ impl Shell {
             self.task_cal = tasks_on.then(daozai::calendar::Service::start);
             self.task_cal_sig = None;
         }
+        let dida_on = self.app.dida_service_needed();
+        if dida_on != self.dida.is_some() {
+            self.dida = dida_on.then(daozai::dida_sync::Service::start);
+            self.dida_cfg_sig = None;
+            self.dida_initial_synced = false;
+            self.dida_dirty_at = None;
+            self.dida_last_fp = self.app.dida_local_fingerprint();
+        }
         let clipboard_on=self.app.clipboard_active();
         if clipboard_on!=self.clipboard_watch.is_some() {
             self.clipboard_watch=if clipboard_on {let ctx=ctx.clone();daozai::clipboard::watch(self.app.clipboard.clone(),move||ctx.request_repaint())}else{None};
         }
+    }
+
+    // 验证密钥也会触发首次同步，三种入口共用快照、指纹和轮询时钟。
+    fn send_dida_snapshot(&mut self, token: Option<String>) {
+        let Some(service) = &self.dida else {
+            if token.is_some() {
+                self.app.dida_event(daozai::dida_sync::Event::Failed {
+                    message: module_off().into(), auth_failed: false,
+                });
+            }
+            self.app.say(module_off());
+            return;
+        };
+        let cfg = self.app.dida_sync_config();
+        self.dida_cfg_sig = Some(cfg.clone());
+        let snap = self.app.prepare_dida_snapshot();
+        self.dida_last_fp = self.app.dida_local_fingerprint();
+        if let Some(token) = token {
+            service.test_and_save_token(token, cfg, snap);
+        } else {
+            self.app.dida_begin_sync();
+            service.sync(cfg, snap);
+        }
+        self.dida_at = PollClock::now();
+        self.dida_dirty_at = None;
+        self.dida_initial_synced = true;
     }
 
     #[cfg(windows)]
@@ -519,6 +559,12 @@ impl Shell {
             cal_sig: None,
             task_cal: None,
             task_cal_sig: None,
+            dida: None,
+            dida_cfg_sig: None,
+            dida_at: PollClock::default(),
+            dida_dirty_at: None,
+            dida_last_fp: 0,
+            dida_initial_synced: false,
             clipboard_watch: None,
             quota: daozai::quota::Service::start(), quota_sig: None, quota_at: PollClock::default(),
         }
@@ -1132,6 +1178,29 @@ impl eframe::App for Shell {
             }
             while let Some(event) = service.try_recv() { self.app.task_calendar_event(event); }
         }
+        if let Some(service) = &self.dida {
+            while let Some(ev) = service.try_recv() {
+                if self.app.dida_event(ev) {
+                    self.dida_last_fp = self.app.dida_local_fingerprint();
+                }
+            }
+            if !cal_demo && self.app.dida_sync_active() {
+                let fp = self.app.dida_local_fingerprint();
+                if fp != self.dida_last_fp {
+                    self.dida_last_fp = fp;
+                    self.dida_dirty_at = Some(Instant::now());
+                }
+                if !self.app.dida_is_busy() {
+                    let cfg_changed = self.dida_cfg_sig.as_ref() != Some(&self.app.dida_sync_config());
+                    let interval = Duration::from_secs(u64::from(self.app.settings.dida_interval_secs.clamp(20, 3600)));
+                    let dirty_ready = self.dida_dirty_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2));
+                    let periodic_ready = !self.dida_initial_synced || self.dida_at.ready(interval);
+                    if cfg_changed || (self.app.settings.dida_auto_sync && (periodic_ready || dirty_ready)) {
+                        self.send_dida_snapshot(None);
+                    }
+                }
+            }
+        }
         #[cfg(feature="record")] let quota_demo=std::env::var("DAOZAI_QUOTA_DEMO").is_ok();
         #[cfg(not(feature="record"))] let quota_demo=false;
         if !quota_demo {
@@ -1580,6 +1649,35 @@ impl eframe::App for Shell {
                 Cmd::CalendarSync=>match &self.cal {Some(cal)=>cal.sync_now(),None=>self.app.say(module_off())},
                 Cmd::TaskCalendarTest(id,cfg,password)=>match &self.task_cal {Some(cal)=>cal.test_tasks(id,cfg,password),None=>self.app.say(module_off())},
                 Cmd::TaskCalendarSync=>match &self.task_cal {Some(cal)=>cal.sync_now(),None=>self.app.say(module_off())},
+                Cmd::DidaSyncNow => {
+                    if !cal_demo && !self.app.dida_is_busy() {
+                        self.send_dida_snapshot(None);
+                    }
+                }
+                Cmd::DidaTestToken(token) => {
+                    if cal_demo {
+                        self.app.dida_event(daozai::dida_sync::Event::Failed {
+                            message: daozai::tr!("演示模式下无法验证滴答清单密钥", "Cannot verify a Dida365 token in demo mode").into(),
+                            auth_failed: false,
+                        });
+                    } else {
+                        self.send_dida_snapshot(Some(token));
+                    }
+                }
+                Cmd::DidaDisconnect => match &self.dida {
+                    Some(service) => {
+                        // 断开结果返回前，阻止自动同步再次入队。
+                        self.app.dida_begin_sync();
+                        service.disconnect();
+                        self.dida_cfg_sig = None;
+                        self.dida_dirty_at = None;
+                        self.dida_initial_synced = false;
+                    }
+                    None => {
+                        daozai::dida_sync::secrets::delete();
+                        self.app.dida_event(daozai::dida_sync::Event::Disconnected);
+                    }
+                },
                 Cmd::CalendarMonth(month)=>if let Some(cal)=&self.cal {cal.view_month(month);},
                 Cmd::CalendarForget=>{
                     if let Err(error)=daozai::calendar::forget_config(){self.app.say(&error);continue;}

@@ -299,6 +299,9 @@ pub enum Cmd {
     CalendarSync,
     TaskCalendarSync,
     TaskCalendarTest(u64, calendar::Config, String),
+    DidaSyncNow,
+    DidaTestToken(String),
+    DidaDisconnect,
     CalendarMonth(chrono::NaiveDate),
     /// 断开并删除日历配置（凭据由界面删除）。
     CalendarForget,
@@ -1287,6 +1290,8 @@ pub struct App {
     /// v0.5.6：日历（CalDAV）配置、未来 24 小时事件与设置表单。
     pub(crate) calendar: CalendarState,
     pub(crate) task_calendar: TaskCalendarState,
+    pub(crate) dida: crate::dida_sync::UiState,
+    dida_rev: u64,
     pub(crate) quota: crate::quota_ui::State,
     /// 天气页的当前数据与后台拉取状态。
     pub(crate) weather: crate::weather::State,
@@ -1537,6 +1542,8 @@ impl App {
             mail_lines_cache: Vec::new(),
             calendar: CalendarState::load(),
             task_calendar: TaskCalendarState::load(),
+            dida: crate::dida_sync::UiState::load(),
+            dida_rev: 0u64,
             quota: crate::quota_ui::State::load(),
             weather,
             weather_source,
@@ -1970,6 +1977,160 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    pub fn dida_service_needed(&self) -> bool {
+        self.module_on(TODO_PAGE) || self.module_on(CALENDAR_PAGE)
+    }
+
+    pub fn dida_sync_active(&self) -> bool {
+        self.dida_service_needed() && self.settings.dida_enabled && self.dida.connected
+    }
+
+    pub fn dida_sync_config(&self) -> crate::dida_sync::SyncConfig {
+        crate::dida_sync::SyncConfig {
+            default_project: self.settings.dida_default_project.clone(),
+            timezone: crate::dida_sync::default_timezone(),
+            todo_scope: self.settings.dida_todo_scope,
+            excluded_projects: self.settings.dida_excluded_projects.clone(),
+        }
+    }
+
+    fn dida_local_events(&self) -> Vec<crate::dida_sync::LocalEvent> {
+        self.calendar.local.iter().map(crate::dida_sync::LocalEvent::from_entry).collect()
+    }
+
+    pub fn dida_local_fingerprint(&self) -> u64 {
+        crate::dida_sync::local_fingerprint(&self.todos.items, &self.dida_local_events())
+    }
+
+    pub fn prepare_dida_snapshot(&mut self) -> crate::dida_sync::LocalSnapshot {
+        let mut assigned = false;
+        for item in &mut self.todos.items {
+            if item.sync_id.is_none() && !crate::dida_sync::is_completed_one_off(item) {
+                item.sync_id = Some(crate::dida_sync::generate_local_todo_id());
+                assigned = true;
+            }
+        }
+        if assigned { self.todos.save(); }
+        self.dida_rev = self.dida_rev.wrapping_add(1);
+        crate::dida_sync::LocalSnapshot {
+            rev: self.dida_rev,
+            todos: self.todos.items.clone(),
+            events: self.dida_local_events(),
+            today: chrono::Local::now().format("%Y-%m-%d").to_string(),
+        }
+    }
+
+    pub fn dida_begin_sync(&mut self) {
+        self.dida.syncing = true;
+        self.dida.error.clear();
+    }
+
+    pub fn dida_is_busy(&self) -> bool {
+        self.dida.syncing || self.dida.testing
+    }
+
+    /// 仅当本地数据有变化时，外壳才需要刷新指纹，避免把远端更新再推回去。
+    pub fn dida_event(&mut self, ev: crate::dida_sync::Event) -> bool {
+        use crate::dida_sync::Event;
+        match ev {
+            Event::TokenTested { ok, message, projects } => {
+                self.dida.testing = false;
+                if ok {
+                    self.dida.connected = true;
+                    self.dida.editing_token = false;
+                    self.dida.show_token = false;
+                    self.dida.token_input.clear();
+                    self.dida.projects = projects;
+                    self.dida.status = message;
+                    // 验证成功后工作线程会直接执行首次同步。
+                    self.dida_begin_sync();
+                } else {
+                    self.dida.error = message;
+                    self.dida.syncing = false;
+                }
+            }
+            Event::Synced { base_rev: _, delta, projects, status, at } => {
+                self.dida.syncing = false;
+                self.dida.testing = false;
+                self.dida.projects = projects;
+                self.dida.last_sync = at;
+                self.dida.status = status;
+                self.dida.error.clear();
+                return self.apply_dida_delta(delta);
+            }
+            Event::Failed { message, auth_failed } => {
+                self.dida.syncing = false;
+                self.dida.testing = false;
+                self.dida.error = message;
+                if auth_failed { self.dida.connected = false; }
+            }
+            Event::Disconnected => {
+                self.dida = crate::dida_sync::UiState {
+                    status: crate::tr!("已断开滴答清单", "Disconnected from Dida365").into(),
+                    ..Default::default()
+                };
+                self.settings.dida_enabled = false;
+                self.settings.save();
+            }
+        }
+        false
+    }
+
+    fn apply_dida_delta(&mut self, delta: crate::dida_sync::LocalDelta) -> bool {
+        let mut todos_changed = false;
+        if !delta.todo_deletes.is_empty() {
+            let before = self.todos.items.len();
+            let keep = |item: &model::TodoItem| {
+                item.sync_id.as_ref().is_none_or(|id| !delta.todo_deletes.contains(id))
+            };
+            self.remap_todo_editors(&keep);
+            self.todos.items.retain(keep);
+            todos_changed = self.todos.items.len() != before;
+        }
+        for upsert in delta.todo_upserts {
+            if let Some(item) = self.todos.items.iter_mut().find(|item| {
+                upsert.sync_id.is_some() && item.sync_id == upsert.sync_id
+            }) {
+                if item.text == upsert.text && item.done_on == upsert.done_on
+                    && item.due == upsert.due && item.repeat == upsert.repeat
+                {
+                    continue;
+                }
+                if item.due != upsert.due {
+                    item.reminded = false;
+                    item.reminded_on = None;
+                }
+                item.text = upsert.text;
+                item.done_on = upsert.done_on;
+                item.due = upsert.due;
+                item.repeat = upsert.repeat;
+            } else {
+                self.todos.items.push(upsert);
+            }
+            todos_changed = true;
+        }
+        if todos_changed { self.todos.save(); }
+
+        let mut events_changed = false;
+        if !delta.event_deletes.is_empty() {
+            let before = self.calendar.local.len();
+            self.calendar.local.retain(|entry| !delta.event_deletes.contains(&entry.event.uid));
+            events_changed = self.calendar.local.len() != before;
+        }
+        for ev in delta.event_upserts {
+            let entry = ev.to_entry();
+            if let Some(current) = self.calendar.local.iter_mut().find(|e| e.event.uid == entry.event.uid) {
+                if current.event == entry.event && current.reminder == entry.reminder { continue; }
+                *current = entry;
+            } else {
+                self.calendar.local.push(entry);
+            }
+            events_changed = true;
+        }
+        if events_changed { let _ = crate::local_calendar::save(&self.calendar.local); }
+        todos_changed || events_changed
     }
 
     /// 所有已连接的平台都参与同步，设置标签只决定正在编辑的账号。
@@ -2643,6 +2804,14 @@ impl App {
                     self.wireless_offset=0;
                 }
                 _=>{}
+            }
+            if matches!(page, TODO_PAGE | CALENDAR_PAGE) && !self.dida_service_needed() {
+                self.pending.retain(|cmd| !matches!(cmd, Cmd::DidaSyncNow | Cmd::DidaTestToken(_) | Cmd::DidaDisconnect));
+                self.dida.testing = false;
+                self.dida.syncing = false;
+                self.dida.editing_token = false;
+                self.dida.show_token = false;
+                self.dida.token_input.clear();
             }
             self.clear_module_reminders(page);
         }
@@ -7045,4 +7214,68 @@ impl App {
             self.buf.clear();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dida_delta_preserves_local_rows_and_is_idempotent() {
+    use crate::dida_sync::{Event, LocalDelta, LocalEvent};
+    use crate::model::TodoItem;
+
+    let _lock = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct TestDir(PathBuf, Option<std::ffi::OsString>);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(old) => std::env::set_var("DAOZAI_DATA_DIR", old),
+                None => std::env::remove_var("DAOZAI_DATA_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(crate::dida_sync::generate_local_todo_id());
+    std::fs::create_dir(&dir).unwrap();
+    let data = TestDir(dir, std::env::var_os("DAOZAI_DATA_DIR"));
+    std::env::set_var("DAOZAI_DATA_DIR", &data.0);
+    let mut app = App::new(&egui::Context::default(), Options { fetch_lyrics: false, ..Default::default() });
+    app.todos.items = vec![TodoItem::new("same"), TodoItem {
+        reminded: true, reminded_on: Some("2026-12-30".into()), request_id: Some("local".into()),
+        message_id: Some(42), source_image: Some("source.png".into()), ..TodoItem::new("same")
+    }, TodoItem { done_on: Some("2026-12-29".into()), ..TodoItem::new("history") }];
+    let snap = app.prepare_dida_snapshot();
+    assert_ne!(snap.todos[0].sync_id, snap.todos[1].sync_id);
+    assert!(snap.todos[2].sync_id.is_none());
+    let saved = model::TodoList::load();
+    assert_eq!(saved.items[1].sync_id, snap.todos[1].sync_id);
+    assert!(saved.items[2].sync_id.is_none());
+    app.todos.items.push(TodoItem::new("added after snapshot"));
+    app.editing = Some(1);
+    let event = LocalEvent {
+        uid: "event".into(), title: "meeting".into(), start: 1_800_000_000, end: 1_800_003_600,
+        all_day: false, reminder: Some(15), join: None,
+    };
+    let synced = || Event::Synced {
+        base_rev: snap.rev, projects: vec![], status: String::new(), at: String::new(),
+        delta: LocalDelta {
+            todo_deletes: vec![snap.todos[0].sync_id.clone().unwrap()],
+            todo_upserts: vec![TodoItem {
+                sync_id: snap.todos[1].sync_id.clone(), due: Some("2026-12-31 09:00".into()),
+                ..TodoItem::new("updated")
+            }],
+            event_upserts: vec![event.clone()], ..Default::default()
+        },
+    };
+    assert!(app.dida_event(synced()));
+    assert_eq!(app.editing, Some(0));
+    let item = &app.todos.items[0];
+    assert_eq!(item.text, "updated");
+    assert_eq!(item.request_id.as_deref(), Some("local"));
+    assert_eq!(item.message_id, Some(42));
+    assert_eq!(item.source_image, snap.todos[1].source_image);
+    assert!(!item.reminded && item.reminded_on.is_none());
+    assert_eq!(app.todos.items[1].text, "history");
+    assert_eq!(app.todos.items[1].done_on.as_deref(), Some("2026-12-29"));
+    assert_eq!(app.todos.items[2].text, "added after snapshot");
+    assert_eq!(app.dida_local_events(), vec![event.clone()]);
+    assert!(!app.dida_event(synced()));
 }

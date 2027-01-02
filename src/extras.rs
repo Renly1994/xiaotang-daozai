@@ -1315,6 +1315,29 @@ impl App {
         if self.page!=crate::app::OFFICE_PAGE {self.show_page(4);}
         self.task_dialog=Some(TaskDraft{index:None,source_image,original:String::new(),text,due:due.unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:0,picker});
     }
+    // 两种编辑器都用行号定位。同步删除前面的行后，保存时仍须指向原来的待办。
+    pub(crate) fn remap_todo_editors(&mut self, keep: impl Fn(&crate::model::TodoItem) -> bool) {
+        let items = &self.todos.items;
+        let remap = |index: usize| -> Option<usize> {
+            if !keep(items.get(index)?) { return None; }
+            Some(items[..index].iter().filter(|item| keep(item)).count())
+        };
+        if let Some(index) = self.editing {
+            self.editing = remap(index);
+            if self.editing.is_none() {
+                self.buf.clear();
+                self.todo_input_rect = None;
+                self.todo_input_focused = false;
+            }
+        }
+        if let Some(draft) = &mut self.task_dialog {
+            if let Some(index) = draft.index {
+                draft.index = remap(index);
+                if draft.index.is_none() { self.task_dialog = None; }
+            }
+        }
+    }
+
     pub(crate) fn open_task_dialog(&mut self,index:usize){
         if let Some(task)=self.todos.items.get(index){
             let draft=TaskDraft{index:Some(index),source_image:None,original:task.text.clone(),text:task.text.clone(),due:task.due.clone().unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:task.repeat,picker:crate::task_picker::ReminderPicker::new(task.due.as_deref())};
@@ -3071,6 +3094,144 @@ impl App {
         if close || modal.should_close() { self.close_task_calendar_form(); }
     }
 
+    fn dida_sync_settings(&mut self, ui: &mut egui::Ui) {
+        settings_label(ui, crate::tr!("滴答清单", "Dida365"));
+        settings_card(ui, |ui| {
+            setting_row(ui, crate::tr!("同步滴答清单", "Sync Dida365"),
+                crate::tr!("与岛仔待办和本机日程双向同步", "Two-way sync with Daozai tasks and local calendar"),
+                &mut self.settings.dida_enabled);
+            ui.separator();
+            if !self.dida.connected || self.dida.editing_token {
+                settings_hint(ui, crate::tr!(
+                    "密钥只保存在 Windows 凭据管理器中，不会写入本地文件或日志",
+                    "Your token is saved only in Windows Credential Manager, never in local files or logs"
+                ));
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x - 54.0).max(80.0);
+                    ui.add_sized([width, 30.0], egui::TextEdit::singleline(&mut self.dida.token_input)
+                        .vertical_align(egui::Align::Center)
+                        .password(!self.dida.show_token)
+                        .hint_text(crate::tr!("粘贴滴答清单 API 密钥", "Paste Dida365 API token")));
+                    let label = if self.dida.show_token { crate::tr!("隐藏", "Hide") } else { crate::tr!("显示", "Show") };
+                    if ui.add_sized([54.0, 30.0], egui::Button::new(label)).clicked() {
+                        self.dida.show_token = !self.dida.show_token;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let can_test = !self.dida.testing && !self.dida.token_input.trim().is_empty();
+                    if ui.add_enabled(can_test, egui::Button::new(crate::tr!("测试并保存", "Test and Save"))).clicked() {
+                        self.dida.testing = true;
+                        self.dida.error.clear();
+                        self.pending.push(Cmd::DidaTestToken(self.dida.token_input.trim().to_string()));
+                    }
+                    if self.dida.connected && ui.add_enabled(!self.dida.testing,
+                        egui::Button::new(crate::tr!("取消", "Cancel"))).clicked()
+                    {
+                        self.dida.token_input.clear();
+                        self.dida.show_token = false;
+                        self.dida.editing_token = false;
+                        self.dida.error.clear();
+                    }
+                });
+            } else {
+                settings_hint(ui, crate::tr!("已连接滴答清单", "Connected to Dida365"));
+                let busy = self.dida_is_busy();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(self.settings.dida_enabled && !busy,
+                        egui::Button::new(crate::tr!("立即同步", "Sync Now"))).clicked()
+                    {
+                        self.pending.push(Cmd::DidaSyncNow);
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(crate::tr!("更换密钥", "Change Token"))).clicked() {
+                        self.dida.editing_token = true;
+                        self.dida.show_token = false;
+                        self.dida.token_input.clear();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(crate::tr!("断开连接", "Disconnect"))).clicked() {
+                        self.pending.push(Cmd::DidaDisconnect);
+                    }
+                });
+            }
+            if self.dida.connected {
+                ui.separator();
+                ui.add_enabled_ui(self.settings.dida_enabled, |ui| {
+                    setting_row(ui, crate::tr!("自动同步", "Auto Sync"),
+                        crate::tr!("定时刷新，自动同步本地改动", "Refresh on schedule and push local changes automatically"),
+                        &mut self.settings.dida_auto_sync);
+                    ui.add_enabled_ui(self.settings.dida_auto_sync, |ui| {
+                        settings_control_row_right(ui, crate::tr!("同步间隔", "Sync Interval"), |ui| {
+                            settings_segmented(ui, &mut self.settings.dida_interval_secs, &[
+                                (30u32, crate::tr!("30 秒", "30s")),
+                                (60u32, crate::tr!("1 分钟", "1 min")),
+                                (300u32, crate::tr!("5 分钟", "5 min")),
+                            ], 62.0);
+                        });
+                    });
+                    let inbox = crate::tr!("收集箱", "Inbox");
+                    let projects = self.dida.projects.iter().filter(|p| !p.closed && p.kind != "NOTE" && p.id != "inbox");
+                    settings_control_row_right(ui, crate::tr!("默认清单", "Default List"), |ui| {
+                        let selected = projects.clone().find(|p| p.id == self.settings.dida_default_project)
+                            .map_or(inbox, |p| p.name.as_str());
+                        egui::ComboBox::from_id_salt("dida_default_project")
+                            .selected_text(selected).width(ui.available_width().min(240.0)).truncate()
+                            .show_ui(ui, |ui| {
+                                let value = &mut self.settings.dida_default_project;
+                                ui.selectable_value(value, String::new(), inbox);
+                                for project in projects.clone() {
+                                    ui.selectable_value(value, project.id.clone(), &project.name);
+                                }
+                            });
+                    });
+                    settings_control_row_right(ui, crate::tr!("待办范围", "Task Scope"), |ui| {
+                        if settings_segmented(ui, &mut self.settings.dida_todo_scope, &[
+                            (crate::dida_sync::TodoScope::Today, crate::tr!("仅今天", "Today")),
+                            (crate::dida_sync::TodoScope::All, crate::tr!("全部", "All")),
+                        ], 68.0) {
+                            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    });
+                    ui.label(crate::tr!("同步清单", "Synced Lists"));
+                    ui.horizontal_wrapped(|ui| {
+                        let excluded = &mut self.settings.dida_excluded_projects;
+                        let lists = std::iter::once(("inbox", inbox))
+                            .chain(projects.map(|p| (p.id.as_str(), p.name.as_str())));
+                        for (id, name) in lists {
+                            let mut checked = !excluded.iter().any(|item| item == id);
+                            if ui.checkbox(&mut checked, name).changed() {
+                                if checked {
+                                    excluded.retain(|item| item != id);
+                                } else {
+                                    excluded.push(id.to_owned());
+                                }
+                                excluded.sort_unstable();
+                                excluded.dedup();
+                                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                        }
+                    });
+                    settings_hint(ui, crate::tr!(
+                        "取消勾选清单或选择「仅今天」时，任务只在岛仔里隐藏，不会从滴答清单删除",
+                        "Unchecking a list or using Today only hides items in Daozai and never deletes them in Dida365"
+                    ));
+                });
+            }
+            if !self.dida.error.is_empty() {
+                let color = settings_color(ui.ctx(), Color32::from_rgb(255,125,125), Color32::from_rgb(184,34,34));
+                ui.add(egui::Label::new(egui::RichText::new(&self.dida.error).color(color)).wrap());
+            } else if self.dida.testing {
+                settings_hint(ui, crate::tr!("正在测试连接…", "Testing connection…"));
+            } else if self.dida.syncing {
+                settings_hint(ui, crate::tr!("正在同步…", "Syncing…"));
+            } else {
+                match (self.dida.last_sync.as_str(), self.dida.status.as_str()) {
+                    ("", "") => {}
+                    ("", text) | (text, "") => settings_hint(ui, text),
+                    (at, status) => settings_hint(ui, &format!("{at} · {status}")),
+                }
+            }
+        });
+    }
+
     fn settings_tab_visible(&self, tab: usize) -> bool {
         settings_tab_module(tab).is_none_or(|page| !self.settings.hidden_settings_pages[page])
     }
@@ -4514,6 +4675,8 @@ impl App {
                     4=>{
                         let on=self.settings_feature_header(ui,crate::app::TODO_PAGE,crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),|_,_|{});
                         ui.add_enabled_ui(on, |ui| self.task_calendar_settings(ui));
+                        ui.add_space(10.0);
+                        ui.add_enabled_ui(self.dida_service_needed(), |ui| self.dida_sync_settings(ui));
                         #[cfg(feature="sdk-js")] self.plugins.settings(ui,"tasks",on);
                         ui.add_space(12.0);
                         let on=self.settings_feature_header(ui,crate::app::SHELF_PAGE,crate::tr!("临时收纳文件与剪贴板", "Temporary file shelf and clipboard"),|_,_|{});
